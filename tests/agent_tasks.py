@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from http.client import HTTPException
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler
 
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -161,7 +161,7 @@ def chat_turn(events, turn):
         require(event["object"] == "chat.completion.chunk")
     tail = events.pop()
     require(tail["choices"] == [], "missing_usage")
-    turn["usage"] = usage(tail.get("usage"), "chat", turn["limit"])
+    counts = usage(tail.get("usage"), "chat", turn["limit"])
     choices = []
     for event in events:
         (choice,) = event["choices"]
@@ -202,6 +202,7 @@ def chat_turn(events, turn):
     if reason != "length":
         require(("name" in turn) == (reason == "tool_calls"))
     turn.update(finish=reason, payload=payload(parts))
+    return counts
 
 
 def responses_turn(events, turn):
@@ -232,14 +233,11 @@ def responses_turn(events, turn):
         end.get("incomplete_details")
         == ({"reason": "max_output_tokens"} if cut else None)
     )
-    turn.update(
-        id=identifier(end["id"]),
-        finish=status,
-        usage=usage(end.get("usage"), "responses", turn["limit"]),
-    )
+    counts = usage(end.get("usage"), "responses", turn["limit"])
+    turn.update(id=identifier(end["id"]), finish=status)
     if cut and end["output"] == [] and not body:
         turn["payload"] = ""
-        return
+        return counts
     (item,) = end["output"]
     added, *middle, closed = body
     require(
@@ -277,6 +275,7 @@ def responses_turn(events, turn):
     require(all(e["type"] == kind + ".delta" for e in middle))
     turn["payload"] = payload(e["delta"] for e in middle)
     require(turn["payload"] == final)
+    return counts
 
 
 def schema(fields):
@@ -374,15 +373,15 @@ def exchange(api, body, send, turn):
     try:
         with send(ROUTES[api], body) as stream:
             events = read_stream(stream, api, turn, start)
-        (chat_turn if api == "chat" else responses_turn)(events, turn)
+        parse = chat_turn if api == "chat" else responses_turn
+        counts = parse(events, turn)
         # A tool requires TOOL_CALL, a name and ARGS. Nonempty output
         # adds at least one token, and every completed strict turn counts EOS.
         minimum = 3 if "name" in turn else 0
         minimum += bool(turn["payload"])
         minimum += turn["finish"] not in ("length", "incomplete")
-        if turn["usage"]["output_tokens"] < minimum:
-            del turn["usage"]
-            raise Failure("invalid_usage")
+        require(counts["output_tokens"] >= minimum, "invalid_usage")
+        turn["usage"] = counts
     except (
         KeyError,
         TypeError,
@@ -397,6 +396,11 @@ def exchange(api, body, send, turn):
         raise Failure(f"http_{exc.code}") from None
     except TimeoutError:
         raise Failure("timeout") from None
+    except URLError as exc:
+        reason = (
+            "timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
+        )
+        raise Failure(reason) from None
     except (OSError, HTTPException):
         raise Failure("transport_error") from None
     finally:
@@ -845,6 +849,23 @@ class Offline(unittest.TestCase):
                     self.assertEqual(row["usage"]["output_tokens"], 8 * index)
                     self.assertIsNone(summarize([row])["output_tokens_s"])
 
+    def test_malformed_stream_cannot_publish_usage(self):
+        for api in ROUTES:
+            with self.subTest(api=api):
+                frames = fixture(api, self.lookup, "lookup")
+                if api == "chat":
+                    frames[-2]["usage"].update(completion_tokens=1, total_tokens=21)
+                    frames[-3]["choices"][0]["finish_reason"] = "stop"
+                else:
+                    end = frames[-1]["response"]
+                    end["usage"].update(output_tokens=1, total_tokens=21)
+                    end["output"] = [dict(end["output"][0], arguments="{}")]
+                row, _ = self.run_script(api, "lookup", frames)
+                self.assertEqual(row["failure"], "malformed_stream")
+                self.assertNotIn("usage", row["requests"][0])
+                self.assertEqual(row["usage"]["output_tokens"], 0)
+                self.assertIsNone(summarize([row])["output_tokens_s"])
+
     def test_invalid_calls_never_execute(self):
         for api in ("chat", "responses"):
             valid = fixture(api, self.lookup, "lookup")
@@ -947,6 +968,8 @@ class Offline(unittest.TestCase):
             (lambda *_: io.BytesIO(b"x" * 65537), "stream_too_large"),
             (lambda *_: io.BytesIO(b"data: [DONE]\n"), "incomplete_stream"),
             (Mock(side_effect=TimeoutError("secret")), "timeout"),
+            (Mock(side_effect=URLError(TimeoutError("secret"))), "timeout"),
+            (Mock(side_effect=URLError(OSError("secret"))), "transport_error"),
             (
                 Mock(side_effect=HTTPError("private", 403, "secret", {}, None)),
                 "http_403",

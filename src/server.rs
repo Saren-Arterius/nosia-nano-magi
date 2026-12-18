@@ -491,7 +491,10 @@ impl Request {
     }
 
     fn validate_options(&self, chat: bool) -> Result<(Vec<String>, Decoding)> {
-        ensure!(self.n.unwrap_or(1) == 1, "only n=1 is supported");
+        ensure!(
+            (1..=4).contains(&self.n.unwrap_or(1)),
+            "expected n in 1..=4"
+        );
         ensure!(
             chat || !self.chat.has_tool_options(),
             "tools require the chat endpoint"
@@ -544,7 +547,7 @@ impl Request {
     }
 
     fn complete(
-        mut self,
+        self,
         tok: &Tekken,
         queue: &Queue,
         chat: bool,
@@ -552,6 +555,15 @@ impl Request {
         check_peer: impl Fn() -> io::Result<()>,
     ) -> Result<()> {
         let (stops, mut decoding) = self.validate_options(chat)?;
+        let n = self.n.unwrap_or(1);
+        ensure!(
+            n <= queue.sessions,
+            "n exceeds the configured session count"
+        );
+        ensure!(
+            n == 1 || http.responses.is_none(),
+            "Responses supports a single output"
+        );
         let ids: Arc<[u32]> = self.tokens(tok, chat)?.into();
         let limit = self
             .max_completion_tokens
@@ -572,112 +584,166 @@ impl Request {
         );
         decoding.min_tokens = if self.ignore_eos { limit } else { min };
         let score = self.score_prompt();
-        let grammar = Grammar::compile(
-            tok,
-            self.controls.response_format.as_ref(),
-            chat.then_some(&self.chat),
-        )?;
+        let buffered_prompt = if score || self.echo { ids.len() } else { 0 };
         ensure!(
-            grammar.is_none() || (stops.is_empty() && !self.ignore_eos && min == 0),
-            "structured generation requires EOS, no stop strings and min_tokens=0"
+            limit + buffered_prompt <= CONTEXT / n,
+            "combined output across choices exceeds context"
         );
         let top = self.generated_scores(chat)?;
         if !self.stream || http.responses.is_some() {
-            crate::generation::check_buffered_scores(limit, top)?;
+            crate::generation::check_buffered_scores(n * limit, top)?;
         }
-        let generation = self.controls.prepare(&ids, decoding, grammar, top)?;
-        let mut reply = Reply::new(chat, chat && self.chat.tools_enabled(), stops);
-        let response = Completion::new(chat);
+        let mut response = Completion::new(chat);
         let echo = if self.echo {
             decode_prompt(tok, &ids)?
         } else {
             String::new()
         };
 
+        let mut requests = Vec::with_capacity(n);
+        let mut replies = Vec::with_capacity(n);
+        let offset = echo.chars().count();
+        for index in 0..n {
+            // Choice zero reproduces the n=1 seed. An odd stride gives
+            // distinct 64-bit Philox keys even when the seed wraps.
+            let mut draw = decoding;
+            draw.seed = draw
+                .seed
+                .wrapping_add((index as u64).wrapping_mul(0x9e3779b97f4a7c15));
+            let grammar = Grammar::compile(
+                tok,
+                self.controls.response_format.as_ref(),
+                chat.then_some(&self.chat),
+            )?;
+            ensure!(
+                grammar.is_none() || (stops.is_empty() && !self.ignore_eos && min == 0),
+                "structured generation requires EOS, no stop strings and min_tokens=0"
+            );
+            let generation = self.controls.prepare(&ids, draw, grammar, top)?;
+            requests.push(scheduler::Request {
+                prompt: scheduler::Prompt {
+                    ids: ids.clone(),
+                    cache_salt: self.cache_salt.clone(),
+                    client: None,
+                },
+                decoding: draw,
+                generation,
+                limit,
+                score,
+            });
+            replies.push(ChoiceReply {
+                reply: Reply::new(chat, chat && self.chat.tools_enabled(), stops.clone()),
+                sent: StreamPosition::default(),
+                probabilities: OutputScores::new(chat, offset),
+                generated: 0,
+                cached: 0,
+                scores: Vec::new(),
+                reason: None,
+            });
+        }
         http.error_status = "503 Service Unavailable";
-        let output = queue.submit(scheduler::Request {
-            prompt: scheduler::Prompt {
-                ids: ids.clone(),
-                cache_salt: self.cache_salt.take(),
-                client: None,
-            },
-            decoding,
-            generation,
-            limit,
-            score,
-        })?;
+        let output = queue.submit_all(requests)?;
         http.error_status = "500 Internal Server Error";
         if self.stream {
             http.start_stream()?;
-            if chat {
-                http.event(response.chunk(json!({"role":"assistant"}), None))?;
-            } else if !echo.is_empty() {
-                http.event(response.chunk(json!(echo), None))?;
+            for index in 0..n {
+                response.index = index;
+                if chat {
+                    http.event(response.chunk(json!({"role":"assistant"}), None))?;
+                } else if !echo.is_empty() {
+                    http.event(response.chunk(json!(echo), None))?;
+                }
             }
         }
-
-        let mut generated = 0;
-        let mut eos = false;
-        let mut sent = StreamPosition::default();
-        let mut probabilities = OutputScores::new(chat, echo.chars().count());
-        let (cached, scores) = receive(output, check_peer, |id, selection| {
-            generated += 1;
-            eos = id == EOS && !self.ignore_eos && generated >= min;
-            if let Some(info) = selection
-                && reply.content_token(id)
-            {
-                probabilities.push(tok, info)?;
+        receive(output, n, check_peer, |chunk| {
+            response.index = chunk.index;
+            let state = &mut replies[chunk.index];
+            state.cached = chunk.cached_tokens;
+            if !chunk.scores.is_empty() {
+                state.scores = chunk.scores;
             }
-            reply.push(id, tok.piece(id)?, generated >= min);
-            if self.stream {
-                response.emit(http, &reply, &mut sent, &mut probabilities)?;
+            let mut eos = false;
+            for id in chunk.ids {
+                state.generated += 1;
+                eos = id == EOS && !self.ignore_eos && state.generated >= min;
+                if let Some(info) = chunk.selection.as_ref()
+                    && state.reply.content_token(id)
+                {
+                    state.probabilities.push(tok, info)?;
+                }
+                state.reply.push(id, tok.piece(id)?, state.generated >= min);
+                if self.stream {
+                    state.emit(&response, http)?;
+                }
+                if state.reply.stopped {
+                    break;
+                }
             }
-            Ok(reply.stopped)
+            let stopped = state.reply.stopped;
+            if stopped || chunk.finished {
+                let reason = state.reply.finish(eos)?;
+                if chat && reason != "length" {
+                    self.chat.validate_reply(&state.reply)?;
+                }
+                state.reason = Some(reason);
+                if self.stream {
+                    state.emit(&response, http)?;
+                    let empty = if chat { json!({}) } else { json!("") };
+                    http.event(response.chunk(empty, Some(reason)))?;
+                }
+            }
+            Ok(stopped)
         })?;
-        let reason = reply.finish(eos)?;
-        if chat && reason != "length" {
-            self.chat.validate_reply(&reply)?;
-        }
+        let generated: usize = replies.iter().map(|r| r.generated).sum();
+        let reasoning: usize = replies.iter().map(|r| r.reply.reasoning_tokens).sum();
+        // A fork made within this request is not a cache hit on input.
+        let cached = replies.iter().map(|r| r.cached).min().unwrap_or(0);
         let usage = json!({
             "prompt_tokens":ids.len(), "completion_tokens":generated, "total_tokens":ids.len()+generated,
             "prompt_tokens_details":{"cached_tokens":cached},
-            "completion_tokens_details":{"reasoning_tokens":reply.reasoning_tokens}
+            "completion_tokens_details":{"reasoning_tokens":reasoning}
         });
         if self.stream {
-            response.emit(http, &reply, &mut sent, &mut probabilities)?;
-            let empty = if chat { json!({}) } else { json!("") };
-            http.event(response.chunk(empty, Some(reason)))?;
             if self.stream_options["include_usage"] == true {
                 http.event(response.envelope(true, vec![], Some(usage)))?;
             }
             return http.done();
         }
-        let mut choice = json!({"index":0, "finish_reason":reason, "logprobs":null});
-        if chat {
-            choice["message"] = reply.message();
-        } else {
-            choice["text"] = Value::String(echo + &reply.content);
-        }
-        if score {
-            self.attach_scores(tok, &ids, &scores, &mut choice)?;
-        }
-        if top.is_some() {
-            let generated = probabilities.take();
-            if self.echo {
-                for key in ["tokens", "token_logprobs", "text_offset", "top_logprobs"] {
-                    choice["logprobs"][key]
-                        .as_array_mut()
-                        .unwrap()
-                        .extend(generated[key].as_array().unwrap().iter().cloned());
-                }
+        let mut choices = Vec::with_capacity(n);
+        for (index, state) in replies.into_iter().enumerate() {
+            let ChoiceReply {
+                reply,
+                reason,
+                scores,
+                mut probabilities,
+                ..
+            } = state;
+            let reason = reason.context("missing finish reason")?;
+            let mut choice = json!({"index":index, "finish_reason":reason, "logprobs":null});
+            if chat {
+                choice["message"] = reply.message();
             } else {
-                choice["logprobs"] = generated;
+                choice["text"] = Value::String(format!("{echo}{}", reply.content));
             }
+            if score {
+                self.attach_scores(tok, &ids, &scores, &mut choice)?;
+            }
+            if top.is_some() {
+                let generated = probabilities.take();
+                if self.echo {
+                    for key in ["tokens", "token_logprobs", "text_offset", "top_logprobs"] {
+                        choice["logprobs"][key]
+                            .as_array_mut()
+                            .unwrap()
+                            .extend(generated[key].as_array().unwrap().iter().cloned());
+                    }
+                } else {
+                    choice["logprobs"] = generated;
+                }
+            }
+            choices.push(choice);
         }
-        http.json(
-            "200 OK",
-            response.envelope(false, vec![choice], Some(usage)),
-        )
+        http.json("200 OK", response.envelope(false, choices, Some(usage)))
     }
 
     fn attach_scores(
@@ -712,14 +778,31 @@ impl Request {
     }
 }
 
-// A matched stop string ends generation successfully. A failed write or a
+struct ChoiceReply {
+    reply: Reply,
+    sent: StreamPosition,
+    probabilities: OutputScores,
+    generated: usize,
+    cached: usize,
+    scores: Vec<f32>,
+    reason: Option<&'static str>,
+}
+
+impl ChoiceReply {
+    fn emit(&mut self, response: &Completion, http: &mut Http) -> Result<()> {
+        response.emit(http, &self.reply, &mut self.sent, &mut self.probabilities)
+    }
+}
+
+// A matched stop string ends one choice successfully. A failed write or a
 // disconnected peer drops the output and cancels the job.
 fn receive(
     output: scheduler::Output,
+    n: usize,
     check_peer: impl Fn() -> io::Result<()>,
-    mut emit: impl FnMut(u32, Option<&Selection>) -> Result<bool>,
-) -> Result<(usize, Vec<f32>)> {
-    let mut scores = Vec::new();
+    mut emit: impl FnMut(scheduler::Chunk) -> Result<bool>,
+) -> Result<()> {
+    let mut done = vec![false; n];
     let mut next_check = Instant::now() + PEER_CHECK;
     loop {
         let wait = next_check.saturating_duration_since(Instant::now());
@@ -735,17 +818,19 @@ fn receive(
                 bail!("generation interrupted or client too slow")
             }
         };
-        if !chunk.scores.is_empty() {
-            scores = chunk.scores;
+        let index = chunk.index;
+        ensure!(index < n, "unknown choice index");
+        if done[index] {
+            continue;
         }
-        for id in chunk.ids {
-            if emit(id, chunk.selection.as_ref())? {
-                output.stop();
-                return Ok((chunk.cached_tokens, scores));
-            }
+        let finished = chunk.finished;
+        let stopped = emit(chunk)?;
+        if stopped {
+            output.stop(index);
         }
-        if chunk.finished {
-            return Ok((chunk.cached_tokens, scores));
+        done[index] = finished || stopped;
+        if done.iter().all(|v| *v) {
+            return Ok(());
         }
     }
 }
@@ -850,6 +935,7 @@ impl OutputScores {
 }
 
 struct Completion {
+    index: usize,
     id: String,
     created: u64,
     chat: bool,
@@ -866,6 +952,7 @@ impl Completion {
         let prefix = if chat { "chatcmpl" } else { "cmpl" };
         Self {
             id: format!("{prefix}-{created}-{number}"),
+            index: 0,
             created,
             chat,
         }
@@ -885,7 +972,7 @@ impl Completion {
         let key = if self.chat { "delta" } else { "text" };
         self.envelope(
             true,
-            vec![json!({"index":0,(key):delta,"finish_reason":finish,"logprobs":null})],
+            vec![json!({"index":self.index,(key):delta,"finish_reason":finish,"logprobs":null})],
             None,
         )
     }
@@ -1140,6 +1227,7 @@ mod tests {
                 "seed":-5, "stream":true, "top_p":1, "min_tokens":400, "ignore_eos":true,
                 "chat_template_kwargs":{"enable_thinking":true}}),
                 json!({"temperature":2.0,"n":1}),
+                json!({"temperature":0.7,"n":2}),
             ] {
                 let req: Request = serde_json::from_value(value).unwrap();
                 assert!(req.validate_options(chat).is_ok());
@@ -1147,7 +1235,8 @@ mod tests {
             for (value, field) in [
                 (json!({"temperature":-0.01}), "temperature"),
                 (json!({"temperature":2.01}), "temperature"),
-                (json!({"temperature":0.7,"n":2}), "n=1"),
+                (json!({"temperature":0.7,"n":0}), "n"),
+                (json!({"temperature":0.7,"n":5}), "n"),
                 (json!({"temperature":0.7,"top_p":-0.1}), "top_p"),
                 (json!({"temperature":0.7,"top_k":262145}), "top_k"),
                 (json!({"top_p":1.01}), "top_p"),
@@ -1406,8 +1495,10 @@ mod tests {
                     handle(tok, &queue, Ok(request), &mut out, || Ok(()))?;
                     Ok(String::from_utf8(out)?)
                 });
-                if let Ok(job) = rx.recv() {
-                    job.replay(&mut engine, ids)?;
+                if let Ok(jobs) = rx.recv() {
+                    for job in jobs {
+                        job.replay(&mut engine, ids)?;
+                    }
                 }
                 worker.join().unwrap()
             })
@@ -1463,6 +1554,131 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn multiple_choices_preserve_indices_usage_and_seed_streams() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+        ))?;
+        let mut words = vec![];
+        tok.encode("abc", &mut words)?;
+        assert_eq!(words.len(), 1);
+        for chat in [true, false] {
+            for stream in [true, false] {
+                let mut body =
+                    json!({"temperature":0.7,"seed":-1,"n":2,"stream":stream,"max_tokens":3});
+                let path = if chat {
+                    body["messages"] = json!([{"role":"user","content":"Hello"}]);
+                    "chat/completions"
+                } else {
+                    body["prompt"] = json!([1, 1000, 1001]);
+                    "completions"
+                };
+                if stream {
+                    body["stream_options"] = json!({"include_usage":true});
+                }
+                let req = (
+                    format!("POST /v1/{path}"),
+                    serde_json::to_vec(&body)?,
+                    Client::default(),
+                );
+                let (q, rx) = scheduler::queue_for(2);
+                let tok = &tok;
+                let (text, prompt) = thread::scope(|s| -> Result<_> {
+                    let worker = s.spawn(move || -> Result<_> {
+                        let mut out = vec![];
+                        handle(tok, &q, Ok(req), &mut out, || Ok(()))?;
+                        Ok(String::from_utf8(out)?)
+                    });
+                    let jobs = rx.recv_timeout(Duration::from_secs(3))?;
+                    assert_eq!(jobs.len(), 2);
+                    let prompt = jobs[0].prompt_length();
+                    assert_eq!(jobs[0].seed(), u64::MAX);
+                    assert_ne!(jobs[1].seed(), jobs[0].seed());
+                    // Finish choice 1 first to exercise ordering independently of arrival.
+                    jobs[1].fixture(&[words[0], words[0], EOS], prompt)?;
+                    jobs[0].fixture(&[words[0], EOS], 0)?;
+                    Ok((worker.join().unwrap()?, prompt))
+                })?;
+                let body = text.split_once("\r\n\r\n").unwrap().1;
+                let usage = if stream {
+                    assert_eq!(body.matches("data: [DONE]").count(), 1);
+                    let frames = body
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .filter(|s| *s != "[DONE]")
+                        .map(serde_json::from_str::<Value>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert!(frames.iter().all(|v| v["id"] == frames[0]["id"]));
+                    assert_eq!(frames.iter().filter(|v| !v["usage"].is_null()).count(), 1);
+                    for index in 0..2 {
+                        let frames = frames
+                            .iter()
+                            .map(|f| &f["choices"][0])
+                            .filter(|c| c["index"] == index)
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            frames
+                                .iter()
+                                .filter(|f| f["finish_reason"] == "stop")
+                                .count(),
+                            1
+                        );
+                        let text = frames
+                            .iter()
+                            .filter_map(|f| {
+                                if chat {
+                                    f["delta"]["content"].as_str()
+                                } else {
+                                    f["text"].as_str()
+                                }
+                            })
+                            .collect::<String>();
+                        assert_eq!(text, "abc".repeat(index + 1));
+                    }
+                    frames.last().unwrap()["usage"].clone()
+                } else {
+                    let data: Value = serde_json::from_str(body)?;
+                    for index in 0..2 {
+                        let c = &data["choices"][index];
+                        assert_eq!(c["index"], index);
+                        assert_eq!(
+                            if chat {
+                                &c["message"]["content"]
+                            } else {
+                                &c["text"]
+                            },
+                            &json!("abc".repeat(index + 1))
+                        );
+                    }
+                    data["usage"].clone()
+                };
+                assert_eq!(usage["prompt_tokens"], prompt);
+                assert_eq!(usage["completion_tokens"], 5);
+                assert_eq!(usage["total_tokens"], prompt + 5);
+                assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+            }
+        }
+        for (n, max) in [(3, 1), (2, CONTEXT / 2 + 1)] {
+            let (q, rx) = scheduler::queue_for(2);
+            let body = json!({"prompt":[1,1000],"max_tokens":max,"n":n,"stream":true});
+            let mut out = vec![];
+            handle(
+                &tok,
+                &q,
+                Ok((
+                    "POST /v1/completions".into(),
+                    serde_json::to_vec(&body)?,
+                    Client::default(),
+                )),
+                &mut out,
+                || Ok(()),
+            )?;
+            assert!(out.starts_with(b"HTTP/1.1 400 ") && rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn disconnect_is_detected_before_any_output_arrives() {
         let (queue, _pending) = scheduler::queue();
         let output = queue
@@ -1480,8 +1696,9 @@ mod tests {
             .unwrap();
         let error = receive(
             output,
+            1,
             || Err(io::ErrorKind::ConnectionAborted.into()),
-            |_, _| panic!("no tokens expected"),
+            |_| panic!("no tokens expected"),
         )
         .unwrap_err();
         assert_eq!(

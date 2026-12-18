@@ -72,6 +72,7 @@ pub struct Request {
 }
 
 pub struct Chunk {
+    pub index: usize,
     pub ids: Vec<u32>,
     pub selection: Option<Selection>,
     pub cached_tokens: usize,
@@ -85,24 +86,25 @@ const STOP_STRING: u8 = 2;
 
 pub struct Output {
     pub rx: Receiver<Result<Chunk>>,
-    state: Arc<AtomicU8>,
+    states: Vec<Arc<AtomicU8>>,
 }
 
 impl Output {
-    pub fn stop(&self) {
-        self.state.store(STOP_STRING, Ordering::Relaxed);
+    pub fn stop(&self, index: usize) {
+        self.states[index].store(STOP_STRING, Ordering::Relaxed);
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        let _ = self
-            .state
-            .compare_exchange(OPEN, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
+        for state in &self.states {
+            let _ = state.compare_exchange(OPEN, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 }
 
 pub struct Job {
+    index: usize,
     request: Request,
     _permit: Option<Permit>,
     interactive: bool,
@@ -112,6 +114,28 @@ pub struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub fn seed(&self) -> u64 {
+        self.request.decoding.seed
+    }
+    #[cfg(test)]
+    pub fn prompt_length(&self) -> usize {
+        self.request.prompt.ids.len()
+    }
+    #[cfg(test)]
+    pub fn fixture(&self, ids: &[u32], cached_tokens: usize) -> Result<()> {
+        self.tx
+            .try_send(Ok(Chunk {
+                index: self.index,
+                ids: ids.to_vec(),
+                selection: None,
+                cached_tokens,
+                scores: vec![],
+                finished: true,
+            }))
+            .map_err(|_| anyhow!("fixture disconnected"))
+    }
+
     #[cfg(test)]
     pub fn replay(self, engine: &mut Engine, ids: &[u32]) -> Result<()> {
         let mut scheduler = Scheduler::new(1);
@@ -172,22 +196,24 @@ impl std::error::Error for QuotaExceeded {}
 
 #[derive(Clone)]
 pub struct Queue {
-    tx: SyncSender<Job>,
+    tx: SyncSender<Vec<Job>>,
+    pub sessions: usize,
     pub metrics: Metrics,
     limits: Limits,
     client: Client,
 }
 
 #[cfg(test)]
-pub fn queue() -> (Queue, Receiver<Job>) {
+pub fn queue() -> (Queue, Receiver<Vec<Job>>) {
     queue_for(SLOTS)
 }
 
-pub fn queue_for(sessions: usize) -> (Queue, Receiver<Job>) {
+pub fn queue_for(sessions: usize) -> (Queue, Receiver<Vec<Job>>) {
     let (tx, rx) = sync_channel(SLOTS);
     (
         Queue {
             tx,
+            sessions,
             metrics: Metrics::new(sessions),
             limits: Limits::default(),
             client: Client::default(),
@@ -204,15 +230,19 @@ impl Queue {
         }
     }
 
-    fn reserve(&self, tokens: usize) -> Result<Option<Permit>> {
+    fn reserve(&self, requests: &[Request]) -> Result<Vec<Option<Permit>>> {
+        let n = requests.len();
         let Some(id) = &self.client.id else {
-            return Ok(None);
+            return Ok((0..n).map(|_| None).collect());
         };
+        let charge = |r: &Request| r.prompt.ids.len() + r.limit;
+        let tokens: usize = requests.iter().map(charge).sum();
         let mut limits = self.limits.lock().unwrap();
         // A reload can lower the budget below the amount already in use.
         if tokens > self.client.max_tokens
+            || n > self.client.max_requests
             || limits.get(id).is_some_and(|usage| {
-                usage.requests >= self.client.max_requests
+                usage.requests > self.client.max_requests - n
                     || usage.tokens > self.client.max_tokens - tokens
             })
         {
@@ -220,35 +250,58 @@ impl Queue {
             return Err(QuotaExceeded.into());
         }
         let usage = limits.entry(id.clone()).or_default();
-        usage.requests += 1;
+        usage.requests += n;
         usage.tokens += tokens;
-        Ok(Some(Permit {
-            limits: self.limits.clone(),
-            id: id.clone(),
-            tokens,
-        }))
+        drop(limits);
+        Ok(requests
+            .iter()
+            .map(|r| {
+                Some(Permit {
+                    limits: self.limits.clone(),
+                    id: id.clone(),
+                    tokens: charge(r),
+                })
+            })
+            .collect())
     }
 
-    pub fn submit(&self, mut request: Request) -> Result<Output> {
+    #[cfg(test)]
+    pub fn submit(&self, request: Request) -> Result<Output> {
+        self.submit_all(vec![request])
+    }
+
+    // One channel message per HTTP request. A full input queue cannot
+    // leave a partially accepted set of choices behind.
+    pub fn submit_all(&self, requests: Vec<Request>) -> Result<Output> {
+        let n = requests.len();
+        ensure!(n > 0 && n <= self.sessions.min(4), "invalid choice count");
         ensure!(!self.metrics.drain.active(), "server is draining");
-        let permit = self.reserve(request.prompt.ids.len() + request.limit)?;
-        request.prompt.client.clone_from(&self.client.id);
-        let (tx, rx) = sync_channel(OUTPUT_CAPACITY);
-        let state = Arc::new(AtomicU8::new(OPEN));
-        let job = Job {
-            _permit: permit,
-            interactive: self.client.interactive,
-            request,
-            ticket: self.metrics.enqueue(),
-            tx,
-            state: state.clone(),
-        };
-        if let Err(error) = self.tx.try_send(job) {
-            let (TrySendError::Full(mut job) | TrySendError::Disconnected(mut job)) = error;
-            job.ticket.outcome = Outcome::Rejected;
+        let permits = self.reserve(&requests)?;
+        let (tx, rx) = sync_channel(OUTPUT_CAPACITY * n);
+        let mut states = Vec::with_capacity(n);
+        let mut jobs = Vec::with_capacity(n);
+        for (index, (mut request, permit)) in requests.into_iter().zip(permits).enumerate() {
+            request.prompt.client.clone_from(&self.client.id);
+            let state = Arc::new(AtomicU8::new(OPEN));
+            states.push(state.clone());
+            jobs.push(Job {
+                index,
+                request,
+                _permit: permit,
+                interactive: self.client.interactive,
+                ticket: self.metrics.enqueue(),
+                tx: tx.clone(),
+                state,
+            });
+        }
+        if let Err(error) = self.tx.try_send(jobs) {
+            let (TrySendError::Full(mut jobs) | TrySendError::Disconnected(mut jobs)) = error;
+            for job in &mut jobs {
+                job.ticket.outcome = Outcome::Rejected;
+            }
             return Err(anyhow!("generation queue unavailable"));
         }
-        Ok(Output { rx, state })
+        Ok(Output { rx, states })
     }
 }
 
@@ -303,6 +356,7 @@ impl Active {
             .ticket
             .emit(ids.len(), self.job.request.prompt.ids.len(), self.cached);
         let chunk = Chunk {
+            index: self.job.index,
             ids,
             selection,
             cached_tokens: self.cached,
@@ -461,7 +515,7 @@ struct Scheduler {
     decode_due: usize,
 }
 
-pub fn run(engine: &mut Engine, incoming: Receiver<Job>, sessions: usize) {
+pub fn run(engine: &mut Engine, incoming: Receiver<Vec<Job>>, sessions: usize) {
     let mut scheduler = Scheduler::new(sessions);
     while scheduler.step(engine, &incoming) {}
 }
@@ -844,7 +898,7 @@ impl Scheduler {
 
     // One engine call per step. Only one long prefill is in progress, so a
     // backlog of long prompts cannot reserve all idle slots ahead of arrivals.
-    fn step(&mut self, model: &mut impl Model, incoming: &Receiver<Job>) -> bool {
+    fn step(&mut self, model: &mut impl Model, incoming: &Receiver<Vec<Job>>) -> bool {
         let mut partial = None;
         let mut decoding = false;
         for i in 0..self.slots.len() {
@@ -863,12 +917,17 @@ impl Scheduler {
             let Ok(job) = incoming.recv() else {
                 return false;
             };
-            self.pending.push(job);
+            self.pending.extend(job);
             self.short_burst = 0;
             self.decode_due = 0;
         }
-        self.pending
-            .extend(incoming.try_iter().take(SLOTS - self.pending.len()));
+        // Take complete groups only. At most SLOTS + 3 jobs can be pending.
+        while self.pending.len() < SLOTS {
+            let Ok(group) = incoming.try_recv() else {
+                break;
+            };
+            self.pending.extend(group);
+        }
         self.pending.retain(|job| !job.cancelled());
 
         // Short prompts (including cache hits) can join the next decode batch
@@ -1105,6 +1164,49 @@ mod tests {
             max_tokens: 20,
             interactive,
         }
+    }
+
+    #[test]
+    fn multi_choice_reserves_all_or_none_and_drops_active_and_pending() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("pair", false));
+        assert!(
+            q.submit_all(vec![request(12, 4, 7), request(12, 4, 7)])
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err() && q.limits.lock().unwrap().is_empty());
+        let out = q.submit_all(vec![request(12, 4, 6), request(12, 4, 6)])?;
+        assert!(q.submit(request(77, 1, 1)).is_err());
+        let mut s = Scheduler::new(2);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(out.rx.try_recv()??.index, 0);
+        assert_eq!(s.pending.len(), 1);
+        drop(out);
+        let other = q.for_client(client("second", false));
+        let _keep = other.submit(request(12, 4, 1))?;
+        s.step(&mut m, &rx);
+        assert!(s.pending.is_empty() && s.slots.iter().all(|v| v.active.is_none()));
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_only_one_choice_and_reuse_its_verified_prompt() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let out = q.submit_all(vec![request(77, 3, 7), request(77, 3, 2)])?;
+        let mut s = Scheduler::new(2);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(out.rx.try_recv()??.index, 0);
+        out.stop(0);
+        s.step(&mut m, &rx);
+        let other = out.rx.try_recv()??;
+        assert_eq!((other.index, other.cached_tokens), (1, 3));
+        s.step(&mut m, &rx);
+        assert!(out.rx.try_recv()??.finished);
+        assert!(out.rx.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
@@ -1582,7 +1684,7 @@ mod tests {
         let output = queue.submit(request(17, 4, 100)).unwrap();
         scheduler.step(&mut model, &rx);
         assert_eq!(output.rx.try_recv().unwrap().unwrap().ids, [17]);
-        output.stop();
+        output.stop(0);
         drop(output);
         drop(queue.submit(request(19, 3, 10)).unwrap());
         scheduler.step(&mut model, &rx);

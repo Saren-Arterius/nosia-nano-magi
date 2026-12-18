@@ -104,7 +104,7 @@ def run():
         {"temperature": -1},
         {"temperature": 2.1},
         {"seed": 0.1},
-        {"n": 2},
+        {"n": 5},
         {"top_k": 2.5},
         {"top_k": -2},
         {"top_k": 262145},

@@ -37,6 +37,7 @@ const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROM
 struct Tuning {
     pairs: bool,
     partial: bool,
+    fast_top_k: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -63,6 +64,7 @@ impl Tuning {
             )? >> 20,
             pairs: flag("NANO_CONSTRAINED_MTP")?,
             partial: flag("NANO_PARTIAL_TOP_K")?,
+            fast_top_k: flag("NANO_FAST_TOP_K")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -555,7 +557,7 @@ mod tests {
                 .to_owned(),
             )
         })?;
-        assert!(all.partial && all.parallel && all.pairs && all.last_only);
+        assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
         assert_eq!(all.banks(), 2);
         assert_eq!(Tuning::default().banks(), 6);
         Ok(())

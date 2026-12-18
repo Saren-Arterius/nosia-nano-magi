@@ -1,6 +1,9 @@
 #include "filter.cuh"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -14,17 +17,171 @@
     } while (0)
 
 using namespace sampling;
+constexpr size_t bytes = 64 << 20;
+
+cudaGraphExec_t capture(Filters *ws, const float *scores, int n, bool partial = false) {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    CHECK(filter(ws, bytes, scores, n, partial));
+    CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    CHECK(cudaGraphDestroy(graph));
+    return exec;
+}
+
 template <bool Last>
 __global__ void repeat_draw(const float *logits, const Filters *ws, Candidate *scratch, int *out) {
     int i = blockIdx.y;
     draw<Last>(ws->rows[0].options, i, false, logits, scratch + i * blocks, out + i, ws->cuts);
 }
 
+template <bool Last>
+__global__ void draw_rows(const float *logits, const Filters *ws, Candidate *scratch, int *out) {
+    int i = blockIdx.y;
+    auto row = ws->rows[i];
+    draw<Last>(row.options, 101 + i, row.mask_eos, logits + i * VOCAB, scratch + i * blocks,
+               out + i, ws->cuts + i);
+}
+
+// Time filter graph replay alone, alternating order within each pair.
+void benchmark(cudaGraphExec_t (&graphs)[2], int n) {
+    const char *enabled = std::getenv("NANO_BENCH_FILTER");
+    if (!enabled || std::strcmp(enabled, "1"))
+        return;
+    constexpr int warmups = 3, runs = 9;
+    cudaEvent_t start, stop;
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&stop));
+    float us[2][runs];
+    for (int i = 0; i < warmups + runs; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            int path = (i + j) % 2;
+            CHECK(cudaEventRecord(start, cudaStreamPerThread));
+            CHECK(cudaGraphLaunch(graphs[path], cudaStreamPerThread));
+            CHECK(cudaEventRecord(stop, cudaStreamPerThread));
+            CHECK(cudaEventSynchronize(stop));
+            if (i >= warmups) {
+                float ms;
+                CHECK(cudaEventElapsedTime(&ms, start, stop));
+                us[path][i - warmups] = ms * 1000;
+            }
+        }
+    }
+    for (auto &times : us)
+        std::sort(times, times + runs);
+    std::printf("Filter graph context=%d rows=%d k=40 T=0.7 p=0.9 (%d warmups, %d runs): "
+                "min/median/max us full %.1f/%.1f/%.1f partial %.1f/%.1f/%.1f\n",
+                CONTEXT, n, warmups, runs, us[0][0], us[0][runs / 2], us[0][runs - 1],
+                us[1][0], us[1][runs / 2], us[1][runs - 1]);
+    CHECK(cudaEventDestroy(stop));
+    CHECK(cudaEventDestroy(start));
+}
+
+void check_partial(Filters *ws, float *scores, Candidate *scratch, int *out, int n) {
+    cudaGraphExec_t graphs[] = {capture(ws, scores, n), capture(ws, scores, n, true)};
+    FilterRow rows[SLOTS];
+    auto set = [&](int i, int k, double p, float t = 0.7f, bool mask = false) {
+        rows[i] = {{0xdeadbeef12345678ULL + i, t, 80 - i, k, p}, mask};
+    };
+    std::vector<float> logits(n * VOCAB), after(logits.size());
+    struct Result {
+        int ids[SLOTS][64], token[SLOTS];
+        float values[SLOTS][64];
+        double prefix[SLOTS][64];
+        Candidate cuts[SLOTS];
+    };
+    auto compare = [&](int invalid = 0) {
+        size_t size = logits.size() * sizeof(float);
+        CHECK(cudaMemcpy(scores, logits.data(), size, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(ws->rows, rows, n * sizeof(FilterRow), cudaMemcpyHostToDevice));
+        Result results[2];
+        for (int path = 0; path < 2; ++path) {
+            auto &r = results[path];
+            // Poison both outputs so a previous full sort cannot hide a missing write.
+            CHECK(cudaMemset(ws->ranks, 0xff, n * sizeof(ws->ranks[0])));
+            CHECK(cudaMemset(ws->sorted, 0xff, n * sizeof(ws->sorted[0])));
+            CHECK(cudaMemset(ws->cuts, 0xff, n * sizeof(Candidate)));
+            CHECK(cudaMemset2D(ws->prefix, sizeof(ws->prefix[0]), 0xff, sizeof(r.prefix[0]), n));
+            CHECK(cudaMemset(out, 0, n * sizeof(int)));
+            CHECK(cudaGraphLaunch(graphs[path], cudaStreamPerThread));
+            draw_rows<false><<<dim3(blocks, n), 256>>>(scores, ws, scratch, out);
+            draw_rows<true><<<dim3(1, n), 256>>>(scores, ws, scratch, out);
+            CHECK(cudaMemcpy(r.token, out, n * sizeof(int), cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(r.cuts, ws->cuts, n * sizeof(Candidate), cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy2D(r.ids, sizeof(r.ids[0]), ws->ranks, sizeof(ws->ranks[0]),
+                               sizeof(r.ids[0]), n, cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy2D(r.values, sizeof(r.values[0]), ws->sorted, sizeof(ws->sorted[0]),
+                               sizeof(r.values[0]), n, cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy2D(r.prefix, sizeof(r.prefix[0]), ws->prefix, sizeof(ws->prefix[0]),
+                               sizeof(r.prefix[0]), n, cudaMemcpyDeviceToHost));
+            int tail;
+            CHECK(cudaMemcpy(&tail, ws->ranks[0] + VOCAB - 1, sizeof(tail), cudaMemcpyDeviceToHost));
+            assert((tail == -1) == bool(path));
+        }
+        auto &a = results[0], &b = results[1];
+        for (int i = 0; i < n; ++i) {
+            assert((b.token[i] == -1) == bool(invalid & (1 << i)));
+            assert(a.token[i] == b.token[i]);
+            assert(!std::memcmp(&a.cuts[i], &b.cuts[i], sizeof(Candidate)));
+            auto opt = rows[i].options;
+            if (opt.filtered()) {
+                int k = opt.top_k;
+                assert(!std::memcmp(a.ids[i], b.ids[i], k * sizeof(int)));
+                assert(!std::memcmp(a.values[i], b.values[i], k * sizeof(float)));
+                if (opt.top_p > 0 && opt.top_p < 1)
+                    assert(!std::memcmp(a.prefix[i], b.prefix[i], k * sizeof(double)));
+            }
+        }
+        CHECK(cudaMemcpy(after.data(), scores, size, cudaMemcpyDeviceToHost));
+        assert(!std::memcmp(after.data(), logits.data(), size));
+    };
+
+    for (int i = 0; i < n * VOCAB; ++i)
+        logits[i] = float((uint32_t(i) * 2654435761u) >> 12) / 131072.f - 4.f;
+    for (int i = 0; i < n; ++i)
+        set(i, 40, 0.9);
+    compare();
+    benchmark(graphs, n);
+
+    if (n == SLOTS) {
+        // Reuse both graphs with different device settings and interleaved draws.
+        // All 64 winners in one group, then tied children of out-of-order group peaks.
+        std::fill_n(logits.data(), VOCAB, -20.f);
+        for (int j = 0; j < 64; ++j)
+            logits[VOCAB - 1 - j] = j % 3;
+        for (int j = 0; j < VOCAB; ++j)
+            logits[2 * VOCAB + j] = j % 2 ? 0.f : -0.f;
+        for (int j : {2, 16, 255, 256, 4095, VOCAB - 1})
+            logits[2 * VOCAB + j] = float(j);
+        logits[3 * VOCAB + 2] = logits[4 * VOCAB + 2] = 100.f;
+        std::fill_n(logits.data() + 7 * VOCAB, VOCAB, -1.f);
+        set(0, 64, 1);
+        set(1, VOCAB, 1);
+        set(2, 63, 1, 1, true);
+        set(3, 40, 0);
+        set(4, 7, 0.91, 1, true);
+        set(5, 0, 0, 0);
+        set(6, 2, 0.999999999);
+        set(7, 64, 0.5, 1, true);
+        compare();
+
+        // The ranker sanitizes broken scores, but the draw must still report them.
+        logits[2] = NAN;
+        logits[2 * VOCAB + 2] = INFINITY;
+        std::fill_n(logits.data() + 4 * VOCAB, VOCAB, -INFINITY);
+        set(6, 1, 1);
+        set(7, 64, std::nextafter(0.5, 1.), 1, true);
+        compare((1 << 0) | (1 << 2) | (1 << 4));
+    }
+    for (auto graph : graphs)
+        CHECK(cudaGraphExecDestroy(graph));
+}
+
 int main() {
     // Three leaders have probabilities 0.5, 0.3 and 0.2. The last row
     // exercises the whole vocabulary, including ties across tile boundaries.
     constexpr int n = SLOTS;
-    constexpr size_t bytes = 64 << 20;
     Filters *ws;
     float *scores;
     CHECK(cudaMalloc(&ws, bytes));
@@ -49,12 +206,7 @@ int main() {
     set(5, 1, 1, 1, true);
     set(6, VOCAB, 1);
     set(7, VOCAB, 0.5);
-    cudaGraph_t graph;
-    cudaGraphExec_t exec;
-    CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-    CHECK(filter(ws, bytes, scores, n));
-    CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
-    CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    auto exec = capture(ws, scores, n);
     Candidate cuts[n];
     auto replay = [&] {
         CHECK(cudaMemcpy(ws->rows, rows, sizeof(rows), cudaMemcpyHostToDevice));
@@ -121,10 +273,12 @@ int main() {
         }
         assert(cuts[i].id == last && cuts[i].score == values[last]);
     }
-    std::printf("Filters: %.4f vs 0.625; top-k, nucleus, mixed rows, EOS, ties and replay OK\n",
+    for (int width = 1; width <= n; ++width)
+        check_partial(ws, scores, scratch, out, width);
+    std::printf("Filters: %.4f vs 0.625; full/partial top-k, seeded draws, nucleus, mixed rows, "
+                "EOS, ties, errors and replay OK\n",
                 double(hits) / draws);
     cudaGraphExecDestroy(exec);
-    cudaGraphDestroy(graph);
     cudaFree(out);
     cudaFree(scratch);
     cudaFree(scores);

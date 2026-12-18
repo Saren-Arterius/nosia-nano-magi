@@ -4,6 +4,8 @@ Run the client from a clean Nano checkout with Python 3.10+ and Git.
 `python3 tests/sparkmodelbench.py --self-test` uses synthetic receipts and a
 fake server and runner. It needs no SparkModelBench checkout, network, Docker,
 GPU or credentials. `--prepare` and `--validate` are also offline.
+Add `--suite /path/to/sparkmodelbench` to `--self-test` to also exercise
+the upstream validators with synthetic data.
 
 ## Prepare one profile
 
@@ -61,6 +63,9 @@ Use an idle server with no redirects, an authenticated loopback endpoint,
 and a dedicated key with inference and metrics access. Allow the full
 request and token budgets. The pinned RigMark Quality runtime image
 `rigmark-quality-runtime:0.4` and Docker must already be available.
+During a live benchmark, upstream Quality tests generated programs in
+containers. Use only the offline modes when execution of model output is
+prohibited.
 RigMark can contact GitHub for its release check. The upstream runner
 receives the key via `OPENAI_API_KEY` in its process environment.
 
@@ -81,8 +86,25 @@ that has started cannot be resumed.
 ## Review offline
 
 ```sh
-python3 tests/sparkmodelbench.py --validate "$run"
+python3 tests/sparkmodelbench.py --validate "$run" --suite "$suite"
 ```
+
+Validation requires a trusted local checkout. The client checks the SHA-256
+of RigMark's `receipt.py` and Quality's `tasks.py` before loading them. It
+combines decode, prefill and concurrency in memory for the official validator,
+checks SSE timing and recomputes each completion gate from the saved text.
+Quality checks cover task identities, turn and tool transcripts, final answers,
+timing, usage, grading records and file diffs. The client reconstructs edits
+as text and checks file hashes. It never runs generated code or repeats tool
+calls, formatting or grading. After a recorded Go formatting step, the diff
+and digest provide the evidence for the formatted text.
+
+The client rebuilds all 16 C4 prompt hashes and matches the 24 Needles
+keys, codes and expected values against the frozen seeded workload.
+Needles stores only the last 120 characters of each response. Shorter
+responses can be graded again in full. At the limit the validator can
+check the recorded outcome against the expected value but cannot recover
+earlier text or verify which prompt the server actually received.
 
 Keep the whole directory. `manifest.json` binds the appliance, observations,
 `raw/result.json` and upstream `raw/SHA256SUMS`. The checksums detect changes;

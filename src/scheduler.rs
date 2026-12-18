@@ -9,11 +9,11 @@ use crate::{
 use anyhow::{Result, anyhow, ensure};
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Instant,
 };
@@ -260,9 +260,57 @@ impl std::fmt::Display for QuotaExceeded {
 }
 impl std::error::Error for QuotaExceeded {}
 
+#[derive(Default)]
+struct Input {
+    groups: VecDeque<Vec<Job>>,
+    closed: bool,
+}
+
+// Each group owns one wakeup, including one a waiting receiver has taken
+// but not yet used to pop the FIFO.
+pub struct Incoming {
+    input: Arc<Mutex<Input>>,
+    wake: Receiver<()>,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let mut input = self.input.lock().unwrap();
+        input.closed = true;
+        input.groups.clear();
+    }
+}
+
+impl Incoming {
+    pub fn recv(&self) -> Result<Vec<Job>, mpsc::RecvError> {
+        self.wake.recv()?;
+        Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
+    }
+
+    pub fn try_recv(&self) -> Result<Vec<Job>, mpsc::TryRecvError> {
+        // Never delay an active decode behind a submitting HTTP worker.
+        let mut input = self
+            .input
+            .try_lock()
+            .map_err(|_| mpsc::TryRecvError::Empty)?;
+        self.wake.try_recv()?;
+        Ok(input.groups.pop_front().unwrap())
+    }
+
+    #[cfg(test)]
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<Job>, mpsc::RecvTimeoutError> {
+        self.wake.recv_timeout(timeout)?;
+        Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
+    }
+}
+
 #[derive(Clone)]
 pub struct Queue {
-    tx: SyncSender<Vec<Job>>,
+    input: Arc<Mutex<Input>>,
+    wake: SyncSender<()>,
     pub sessions: usize,
     pub metrics: Metrics,
     limits: Limits,
@@ -270,21 +318,23 @@ pub struct Queue {
 }
 
 #[cfg(test)]
-pub fn queue() -> (Queue, Receiver<Vec<Job>>) {
+pub fn queue() -> (Queue, Incoming) {
     queue_for(SLOTS)
 }
 
-pub fn queue_for(sessions: usize) -> (Queue, Receiver<Vec<Job>>) {
+pub fn queue_for(sessions: usize) -> (Queue, Incoming) {
     let (tx, rx) = sync_channel(SLOTS);
+    let input = Arc::new(Mutex::new(Input::default()));
     (
         Queue {
-            tx,
+            input: input.clone(),
+            wake: tx,
             sessions,
             metrics: Metrics::new(sessions),
             limits: Limits::default(),
             client: Client::default(),
         },
-        rx,
+        Incoming { input, wake: rx },
     )
 }
 
@@ -341,8 +391,28 @@ impl Queue {
         self.submit_prepared(requests, |_| Ok(()))
     }
 
+    fn enqueue(&self, jobs: Vec<Job>) -> Result<(), Vec<Job>> {
+        let mut input = self.input.lock().unwrap();
+        if input.closed {
+            return Err(jobs);
+        }
+        // Reuse a cancelled group's wakeup, but append at the tail so no
+        // live group is overtaken. Only a growing FIFO needs a new wakeup.
+        let groups = &mut input.groups;
+        let cancelled = groups
+            .iter()
+            .position(|group| group.iter().all(Job::cancelled))
+            .and_then(|index| groups.remove(index));
+        if cancelled.is_none() && (groups.len() == SLOTS || self.wake.try_send(()).is_err()) {
+            return Err(jobs);
+        }
+        groups.push_back(jobs);
+        drop(input); // Release the lock before dropping cancelled parser states.
+        Ok(())
+    }
+
     // Charge first, prepare the independent parser states, then enqueue one
-    // message. A rejected request cannot leave partially accepted choices.
+    // group. A rejected request cannot leave partially accepted choices.
     pub fn submit_prepared(
         &self,
         mut requests: Vec<Request>,
@@ -374,8 +444,7 @@ impl Queue {
                 state,
             });
         }
-        if let Err(error) = self.tx.try_send(jobs) {
-            let (TrySendError::Full(mut jobs) | TrySendError::Disconnected(mut jobs)) = error;
+        if let Err(mut jobs) = self.enqueue(jobs) {
             for job in &mut jobs {
                 job.ticket.outcome = Outcome::Rejected;
             }
@@ -595,7 +664,7 @@ struct Scheduler {
     decode_due: usize,
 }
 
-pub fn run(engine: &mut Engine, incoming: Receiver<Vec<Job>>, sessions: usize) {
+pub fn run(engine: &mut Engine, incoming: Incoming, sessions: usize) {
     let mut scheduler = Scheduler::new(sessions);
     while scheduler.step(engine, &incoming) {}
 }
@@ -983,7 +1052,7 @@ impl Scheduler {
 
     // One engine call per step. Only one long prefill is in progress, so a
     // backlog of long prompts cannot reserve all idle slots ahead of arrivals.
-    fn step(&mut self, model: &mut impl Model, incoming: &Receiver<Vec<Job>>) -> bool {
+    fn step(&mut self, model: &mut impl Model, incoming: &Incoming) -> bool {
         let mut partial = None;
         let mut decoding = false;
         for i in 0..self.slots.len() {
@@ -1266,6 +1335,108 @@ mod tests {
         drop(new);
         assert_eq!(q.limits.lock().unwrap()["busy"].requests, 1);
         drop(s);
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_groups_free_input_while_slots_and_pending_are_full() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let group = |id| q.submit_all((0..4).map(|_| request(id, 1, 64)).collect());
+        let running = group(11)?;
+        for _ in 0..4 {
+            s.step(&mut model, &rx);
+        }
+        let waiting = [group(12)?, group(13)?];
+        s.step(&mut model, &rx);
+        assert!(s.slots.iter().all(|slot| slot.active.is_some()));
+        assert_eq!(s.pending.len(), SLOTS);
+
+        let busy = q.for_client(client("busy", false));
+        for _ in 0..SLOTS {
+            drop(busy.submit_all(vec![request(21, 4, 6), request(22, 4, 6)])?);
+        }
+        assert!(q.limits.lock().unwrap().is_empty());
+        // No scheduler step or free slot is needed to admit the next group.
+        let other = q.for_client(client("other", false));
+        let out = other.submit_all(vec![request(31, 1, 1), request(32, 1, 1)])?;
+        drop((running, waiting, busy, other, q));
+        for index in 0..2 {
+            assert!(s.step(&mut model, &rx));
+            let chunk = out.rx.try_recv()??;
+            assert_eq!(chunk.index, index);
+            assert!(chunk.finished);
+        }
+        assert!(!s.step(&mut model, &rx));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_cancelled_input_preserves_fifo_and_group_capacity() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let mut live = (0..SLOTS)
+            .map(|i| q.submit(request(10 + i as u32, 1, 1)))
+            .collect::<Result<Vec<_>>>()?;
+        drop(live.remove(1));
+        let pair = || vec![request(31, 1, 1), request(32, 1, 1)];
+        let _last = q.submit_all(pair())?;
+        assert!(q.submit_all(pair()).is_err());
+        drop(q);
+        for i in (0..SLOTS).filter(|&i| i != 1) {
+            let group = rx.try_recv()?;
+            assert_eq!(group.len(), 1);
+            assert_eq!(group[0].request.prompt.ids[0], 10 + i as u32);
+        }
+        let group = rx.recv()?;
+        assert_eq!(group.len(), 2);
+        assert_eq!((group[0].index, group[1].index), (0, 1));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_input_does_not_block_decode() -> Result<()> {
+        let (q, rx) = queue_for(1);
+        let _running = q.submit(request(11, 1, 64))?;
+        let mut s = Scheduler::new(1);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+
+        let submitting = q.input.lock().unwrap();
+        let (done, progress) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            s.step(&mut model, &rx);
+            done.send(model.batches.len()).unwrap();
+        });
+        let batches = progress.recv_timeout(std::time::Duration::from_secs(2));
+        drop(submitting);
+        worker.join().unwrap();
+        assert_eq!(batches?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_input_receiver_disconnects_outputs_and_rejects_new_groups() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        let out = q.submit(request(11, 1, 1))?;
+        // A producer can still hold the shared FIFO when the receiver exits.
+        let _submitting = rx.input.clone();
+        drop(rx);
+        assert!(matches!(
+            out.rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        drop(out);
+        assert!(
+            q.submit_all(vec![request(21, 1, 1), request(22, 1, 1)])
+                .is_err()
+        );
         assert!(q.limits.lock().unwrap().is_empty());
         Ok(())
     }
@@ -1844,10 +2015,11 @@ mod tests {
         let (queue, rx) = queue();
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
         let _failed = queue.submit(request(7, 1, 1)).unwrap();
-        for _ in 1..SLOTS {
-            drop(queue.submit(request(8, 2, 1)).unwrap());
-        }
+        let waiting: Vec<_> = (1..SLOTS)
+            .map(|_| queue.submit(request(8, 2, 1)).unwrap())
+            .collect();
         assert!(queue.submit(request(9, 1, 1)).is_err());
+        drop(waiting);
         model.fail_prefill = true;
         scheduler.step(&mut model, &rx);
         let text = queue.metrics.render();

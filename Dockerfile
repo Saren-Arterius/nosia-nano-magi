@@ -23,6 +23,7 @@ RUN --network=none case "$PROFILE" in \
 # Hosted ARM64 CI compiles CUDA with nvcc and runs CPU tests without
 # mounting a GPU, a model directory or any credentials.
 FROM build AS cpu-tests
+COPY test_sessions.py ./
 RUN --network=none cargo test --frozen && cargo test --frozen --features long-context
 
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701

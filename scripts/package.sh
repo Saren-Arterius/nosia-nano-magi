@@ -25,9 +25,11 @@ if ! LC_ALL=C readelf -h "$pkg/bin/nosia-nano" | grep -Eq 'Machine:[[:space:]]+A
     echo "Expected an AArch64 ELF executable" >&2
     exit 1
 fi
+# nvcc embeds its process ID in a temporary FILE symbol. Keep function symbols.
+strip --strip-debug "$pkg/bin/nosia-nano"
 strings "$pkg/bin/nosia-nano" > "$work/strings"
-if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' "$work/strings"; then
-    echo "Unexpected private build path in release executable" >&2
+if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' -e 'tmpxft_' "$work/strings"; then
+    echo "Unexpected build path or temporary filename in release executable" >&2
     exit 1
 fi
 cp "$src"/{README.md,CHANGELOG.md,BENCHMARK.md,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md,install.sh,model.sha256} "$pkg/"

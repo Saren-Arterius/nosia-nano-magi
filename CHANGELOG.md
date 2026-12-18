@@ -1,5 +1,24 @@
 # Nosia Nano releases
 
+## 7.6.0 — Compatibility and distribution candidate
+
+- Add independently sampled choices, indexed streaming, aggregate usage and
+  atomic admission to Completions and Chat Completions.
+- Check responses to SDK tool requests, history, interrupted streams and
+  selected draft 2020-12 schemas. Accept integral decimal size bounds.
+- Separate hosted ARM64 CPU checks from manual trusted GB10 checks.
+
+## 7.5.0 — Shared service candidate
+
+- Add reloadable inference and metrics scopes with independent credentials.
+  Partition prompt reuse by authenticated client and cache salt.
+- Account for concurrent requests and reserved tokens, return 429 on quota
+  exhaustion and balance short interactive work with older requests.
+- Expose `/ready`, aggregate quota rejections and the drain state. SIGINT
+  and SIGTERM allow admitted requests to finish up to a configured deadline.
+- Keep the single-key deployment as the default. See [shared access and
+  rotation](README.md#shared-access-and-rotation) for the Compose overlay.
+
 ## 7.4.0 — Agent performance experiments
 
 - Add a bounded, opt-in cache of compiled JSON grammars and validators.
@@ -8,6 +27,9 @@
   prefix and restore recurrent state on rejection before streaming.
 - Offer exact partial top-k selection for advanced sampling, concurrent
   mask preparation and a two-bank prefix policy for comparison.
+- Add opt-in hierarchical top-k for ordinary sampling, fused NVFP4 prefill
+  and native FP4 expert decoding. Compare against the original kernels
+  using the same seeds and prompts.
 - Export separate compilation, mask, control upload and prefix copy timings.
   Add fixed-seed token comparisons and a 500K checkpoint benchmark.
 - Existing deployments retain the 7.3 defaults. See the [startup

@@ -304,6 +304,7 @@ struct Engine {
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
+    bool native_expert = false;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
     int graph_set() const { return int(dense_only) + 2 * int(filter); }
@@ -534,6 +535,26 @@ struct Engine {
         return gemm.status;
     }
 
+    // The full decoder and single-row draft use the same packed expert panels.
+    // Keep the original launch grids for each so the reference is unchanged.
+    void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
+                     float *bank, int batch, bool draft) {
+        dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
+        dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
+        if (native_expert) {
+            expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
+                                                intermediate, 4096, 768);
+            expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
+                                                 bank, 768, 4096);
+        } else {
+            expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
+                                          intermediate, 4096, 768);
+            relu2<true><<<160 * batch, 256>>>(intermediate);
+            expert_mv<true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes, bank,
+                                           768, 4096);
+        }
+    }
+
     void propose(int i) {
         auto *r = &s->row;
         auto *index = s->step.draft_position + i;
@@ -556,11 +577,7 @@ struct Engine {
         matvec<true><<<64, 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
         top10<<<1, 512>>>(r->router, scales(w[11]), r->route, &s->errors.draft);
         matvec<<<96, 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
-        expert_mv<false><<<dim3(512, 10), 256>>>(base + w[15], base + w[16], r->latent, r->route,
-                                                 r->intermediate, 4096, 768);
-        relu2<true><<<160, 256>>>(r->intermediate);
-        expert_mv<true><<<dim3(96, 10), 256>>>(base + w[17], base + w[18], r->intermediate,
-                                               r->route, r->bank, 768, 4096);
+        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, 1, true);
         combine<<<3, 256>>>(r->bank, r->route, r->latent);
         norm<768><<<1, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
         matvec<<<D / 8, 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
@@ -842,13 +859,7 @@ struct Engine {
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
-                        expert_mv<false><<<dim3(32, 10 * Batch, 16), 256>>>(
-                            base + w[15], base + w[16], r->latent, r->route, r->intermediate, 4096,
-                            768);
-                        relu2<true><<<160 * Batch, 256>>>(r->intermediate);
-                        expert_mv<true><<<dim3(4, 10 * Batch, 24), 256>>>(
-                            base + w[17], base + w[18], r->intermediate, r->route, r->bank, 768,
-                            4096);
+                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
                         combine<<<dim3(3, n), 256>>>(r->bank, r->route, r->latent);
                         norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
                         input(r->latent, 768);
@@ -951,8 +962,9 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
 #endif
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
-                               bool fast_top_k, bool fused_prefill) {
-    if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
+                               bool fast_top_k, bool fused_prefill, bool native_expert) {
+    if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
+        (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
@@ -969,6 +981,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
 #endif
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
+    e->native_expert = native_expert;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1095,12 +1108,18 @@ static void release_graphs(Session &seq) {
 }
 extern "C" int nc_variant(Engine *e) { return e->variant; }
 // Offline comparison only, between complete, cold sets of requests.
-extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill) {
+extern "C" const char *nc_configure(Engine *e, int variant);
+extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
+    if (e->native_expert != native_expert) {
+        // Expert kernels are captured in both verifier and draft graphs.
+        e->native_expert = native_expert;
+        return nc_configure(e, e->variant);
+    }
     return nullptr;
 }
 extern "C" const char *nc_pair_limit(Engine *e, int limit) {

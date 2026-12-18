@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset NANO_API_KEY_FILE NANO_CLIENT_KEYS_FILE NANO_BASE_URL
+for client in agents compatibility performance prefix_bench; do
+    python3 "tests/$client.py" --self-test
+done
+shellcheck scripts/*.sh scripts/nosia-nano install.sh check.sh tests/*.sh
+bash tests/install.sh

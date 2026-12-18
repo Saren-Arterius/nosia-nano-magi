@@ -95,9 +95,15 @@ unsafe extern "C" {
         banks: i32,
         fast_top_k: bool,
         fused_prefill: bool,
+        native_expert: bool,
     ) -> *const c_char;
     #[cfg(test)]
-    fn nc_trials(handle: *mut c_void, fast_top_k: bool, fused_prefill: bool) -> *const c_char;
+    fn nc_trials(
+        handle: *mut c_void,
+        fast_top_k: bool,
+        fused_prefill: bool,
+        native_expert: bool,
+    ) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     #[cfg(feature = "paged-context")]
     fn nc_paged_bytes() -> usize;
@@ -324,8 +330,13 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_trials(&mut self, fast_top_k: bool, fused_prefill: bool) -> Result<()> {
-        unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill)) }
+    pub(crate) fn set_trials(
+        &mut self,
+        fast_top_k: bool,
+        fused_prefill: bool,
+        native_expert: bool,
+    ) -> Result<()> {
+        unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill, native_expert)) }
     }
 
     #[cfg(test)]
@@ -432,6 +443,7 @@ impl Engine {
                 crate::tuning().banks() as i32,
                 crate::tuning().fast_top_k,
                 crate::tuning().fused_prefill,
+                crate::tuning().native_expert,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

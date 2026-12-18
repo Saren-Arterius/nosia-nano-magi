@@ -1,4 +1,6 @@
+mod access;
 mod chat;
+mod drain;
 mod engine;
 mod generation;
 #[cfg(test)]
@@ -41,6 +43,7 @@ struct Tuning {
     partial: bool,
     fast_top_k: bool,
     fused_prefill: bool,
+    native_expert: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -69,6 +72,7 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
+            native_expert: flag("NANO_NATIVE_EXPERT")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -368,7 +372,7 @@ fn main() -> Result<()> {
             Err(env::VarError::NotPresent) => server_sessions(None)?,
             Err(e) => return Err(e.into()),
         };
-        let access = server::Access::from_env()?;
+        let access = access::Access::from_env()?;
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
             sessions
@@ -615,6 +619,9 @@ mod tests {
         })?;
         assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
         assert!(all.fused_prefill);
+        assert!(all.native_expert);
+        assert!(!tuning().native_expert);
+        assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
         assert!(!tuning().fused_prefill);
         assert!(Tuning::parse(|k| (k == "NANO_FUSED_PREFILL").then(|| "2".into())).is_err());
         assert_eq!(all.banks(), 2);

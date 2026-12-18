@@ -12,7 +12,7 @@ src=$work/$name-source
 pkg=$work/$name-linux-aarch64
 mkdir -p "$src" "$pkg/bin" "$pkg/scripts" "$out"
 git archive HEAD -- .gitignore .gitattributes Cargo.toml Cargo.lock build.rs \
-    Dockerfile .dockerignore compose.yaml compose.lan.yaml \
+    Dockerfile .dockerignore compose.yaml compose.lan.yaml compose.clients.yaml \
     README.md CHANGELOG.md BENCHMARK.md ROADMAP.md LICENSE NOTICE THIRD_PARTY_NOTICES.md MODEL-LICENSE.md \
     examples/opencode-512k.json \
     install.sh model.sha256 check.sh test_sessions.py sparkbench.py src cuda tests scripts |

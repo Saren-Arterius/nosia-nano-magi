@@ -147,6 +147,7 @@ impl Metrics {
         metric!(gauge, "nosia_draining", u8::from(self.drain.active()));
         metric!(counter, "nosia_quota_rejections_total", s.quota_rejections);
         let settings = crate::tuning();
+        metric!(gauge, "nosia_grammar_cache_mib", settings.grammar_cache_mib);
         metric!(
             gauge,
             "nosia_prefix_snapshots_per_session",
@@ -171,6 +172,11 @@ impl Metrics {
             gauge,
             "nosia_partial_top_k_enabled",
             u8::from(settings.partial)
+        );
+        metric!(
+            gauge,
+            "nosia_fast_top_k_enabled",
+            u8::from(settings.fast_top_k)
         );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
@@ -362,6 +368,11 @@ mod tests {
 
     #[test]
     fn reports_separate_agent_timings() {
+        assert!(
+            Metrics::new(1)
+                .render()
+                .contains("\nnosia_grammar_cache_mib ")
+        );
         let metrics = Metrics::new(4);
         let text = metrics.render();
         for stage in [

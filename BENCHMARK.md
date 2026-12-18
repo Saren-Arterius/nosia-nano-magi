@@ -1,5 +1,35 @@
 # Nosia Nano — DGX Spark measurements
 
+## 7.4 candidate — qualification protocol
+
+Use the same `tests/performance.py` from this checkout for both servers.
+Point `NANO_BASE_URL` and `NANO_API_KEY_FILE` at an isolated server. Supply
+the precise build and checkpoint identifiers as documented by `--help`.
+The reference must identify itself as Nosia Nano 7.3.0. With the candidate,
+enable only the indicated option. For example, use `NANO_CONSTRAINED_MTP=1`
+on the server with `--variant pairs` on the client:
+
+```sh
+python3 tests/performance.py --commit "$BASE_SHA" --label 7.3 --output ref.json
+python3 tests/performance.py --commit "$TEST_SHA" --label 7.4 --variant pairs --output pairs.json
+python3 tests/performance.py --compare ref.json pairs.json --variant pairs --target schema
+```
+
+Every run includes one warmup and two series of five rounds. Each round
+includes cold 4K and 32K prompts, ordinary decode, code, prose and a strict
+schema. Reports record the observed switches, committed prompt and answer
+hashes, scheduler timings, cold token counts and MTP counters. The comparison
+requires identical outputs and counts, at least 3% median throughput gain on
+each target and at most 2% regression elsewhere in each series. Exit 1 means
+the timings are inconclusive; exit 2 means invalid evidence. Raw token ID
+comparisons on the actual checkpoint remain a separate release requirement.
+
+An initial CPU microbenchmark on the GB10 with the real Tekken vocabulary
+(31 trials) measured 278.0 µs for cold compilation and 5.1 µs on a cache hit.
+At four clients, mask preparation took 298.9 µs serially and 424.4 µs with
+thread startup included. These timings cover only the CPU components. All
+experimental optimizations remain disabled by default.
+
 ## 7.2.2 — Filtered sampling
 
 On 18 December 2026, the Docker 512K × 4 service ran on one DGX Spark GB10

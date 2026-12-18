@@ -25,6 +25,7 @@ services:
       - NANO_GRAMMAR_CACHE_MIB
       - NANO_PARALLEL_MASKS
       - NANO_PARTIAL_TOP_K
+      - NANO_FAST_TOP_K
       - NANO_CONSTRAINED_MTP
       - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key

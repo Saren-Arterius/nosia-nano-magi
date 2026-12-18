@@ -25,7 +25,16 @@ constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
 constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
-constexpr int GRAPH_SETS = 4; // dense/sparse attention × unfiltered/filtered target
+// The strongest requirement in a batch wins. A single filtered row with
+// k > 64 needs the full sort even if all other rows can take the shortcut.
+enum class Filter { Off, Partial, Full };
+constexpr int GRAPH_SETS = 6; // dense/sparse attention × three filter paths
+static Filter filter_kind(sampling::Options opt, bool partial) {
+    if (!opt.filtered())
+        return Filter::Off;
+    return partial && opt.top_k >= 1 && opt.top_k <= sampling::max_partial ? Filter::Partial
+                                                                           : Filter::Full;
+}
 static_assert(VERIFY <= SLOTS);
 struct Workspace {
     // Bank zero holds live state. The remaining banks allow partial acceptance.
@@ -79,7 +88,8 @@ struct Session {
     std::unique_ptr<uint32_t[]> ids;
     cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
-    bool ready = false, filtered = false;
+    bool ready = false;
+    Filter filter = Filter::Off;
     int bank(size_t length) const {
         for (int i = 0; i < banks; ++i)
             if (lengths[i] == length && length)
@@ -113,11 +123,13 @@ __global__ void sample_target(Workspace *s, const sampling::Candidate *cuts) {
                          s->draws + row * sampling::blocks, s->result.token + row,
                          cuts ? cuts + row : nullptr);
 }
-template <int Batch, bool Multi = false> static cudaError_t sample(Workspace *s, void *scratch) {
-    auto *filters = static_cast<sampling::Filters *>(scratch);
+template <int Batch, bool Multi = false>
+static cudaError_t sample(Workspace *s, void *scratch, Filter kind) {
+    auto *filters = kind == Filter::Off ? nullptr : static_cast<sampling::Filters *>(scratch);
     if (filters) {
         filter_rows<Multi><<<1, Batch>>>(s, filters);
-        auto rc = sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch);
+        auto rc =
+            sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch, kind == Filter::Partial);
         if (rc != cudaSuccess)
             return rc;
     }
@@ -273,9 +285,10 @@ struct Engine {
     cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
-    bool dense_only = false, filtered = false;
+    bool dense_only = false, fast_top_k = false;
+    Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
-    int graph_set() const { return int(dense_only) + 2 * int(filtered); }
+    int graph_set() const { return int(dense_only) + 2 * int(filter); }
     void *scratch = nullptr;
     GdpStream gdp;
     cublasHandle_t handle = nullptr;
@@ -301,7 +314,7 @@ struct Engine {
         capacity = seq.capacity;
         position = seq.pos;
         dense_only = short_prefix;
-        filtered = seq.filtered;
+        filter = seq.filter;
         graph = seq.graphs[graph_set()];
     }
     BF *weight(uint64_t a) const { return reinterpret_cast<BF *>(base + a); }
@@ -843,7 +856,7 @@ struct Engine {
         }
         if (predict) {
             head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
-            sampling_error = sample<Batch, Multi>(s, filtered ? scratch : nullptr);
+            sampling_error = sample<Batch, Multi>(s, scratch, filter);
             if (sampling_error != cudaSuccess)
                 return CUBLAS_STATUS_EXECUTION_FAILED;
         }
@@ -861,7 +874,8 @@ struct Engine {
     } while (0)
 extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
-                               const uint64_t *top, size_t context, size_t reserved, int banks) {
+                               const uint64_t *top, size_t context, size_t reserved, int banks,
+                               bool fast_top_k) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -874,6 +888,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     if (!e)
         return "cannot allocate engine";
     e->bytes = bytes;
+    e->fast_top_k = fast_top_k;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1418,7 +1433,7 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
             return "invalid token";
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
-    e->sessions[0].filtered = sampling.filtered();
+    e->sessions[0].filter = filter_kind(sampling, e->fast_top_k);
     e->bind(e->sessions[0]);
     if (!e->graph[0])
         if (auto *err = solo_graphs(e))
@@ -1521,7 +1536,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         return "prefix exceeds reservation";
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
-    seq.filtered = sampling.filtered();
+    seq.filter = filter_kind(sampling, e->fast_top_k);
     seq.pos = start;
     e->bind(seq);
     seq.pos = -1; // An errored block cannot be continued or shared.
@@ -1543,7 +1558,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         argmax<false><<<256, 256>>>(s);
         argmax<true><<<1, 256>>>(s);
-        TRY(sample<1>(s, seq.filtered ? e->scratch : nullptr));
+        TRY(sample<1>(s, e->scratch, seq.filter));
     } else {
         auto *block = s->list.prefix + start;
         if (resume) {
@@ -1626,9 +1641,10 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (!n || n > SLOTS || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
-    bool used[SLOTS]{}, dense = true, filtered = false;
-    bool paired =
-        (n > 1 || staged) && n <= size_t(e->pair_limit) && *std::min_element(remaining, remaining + n) >= 2;
+    bool used[SLOTS]{}, dense = true;
+    Filter filter = Filter::Off;
+    bool paired = (n > 1 || staged) && n <= size_t(e->pair_limit) &&
+                  *std::min_element(remaining, remaining + n) >= 2;
     if (staged && !paired)
         return "invalid staged verifier batch";
     *proposed = paired ? int(n) : 0;
@@ -1644,7 +1660,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
         dense &= seq.pos + width <= WINDOW;
-        filtered |= seq.filtered;
+        filter = std::max(filter, seq.filter);
         int row = paired ? i * 2 : i;
         step.lanes[row] = seq.lane();
         step.ids[row] = tokens[i];
@@ -1696,7 +1712,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     // state, history, causal cache or EOS policy for other rows.
     e->bind(e->sessions[0], dense);
     // Slot zero provides scratch, but it may not participate in this batch.
-    e->filtered = filtered;
+    e->filter = filter;
     int key = (staged ? DEFERRED : paired ? SLOTS : 0) + int(n);
     if (auto *err = batch_graph(e, key))
         return err;

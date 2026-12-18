@@ -19,6 +19,9 @@ git archive HEAD -- .gitignore .gitattributes Cargo.toml Cargo.lock build.rs \
     tar -xf - -C "$src"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$HOME=/builder"
+# CUDA 13 hashes the absolute source path into CUB symbols even with
+# --frandom-seed. Give the single translation unit a stable path for packaging.
+export NVCC_APPEND_FLAGS="-Xcudafe=--orig_src_path_name=/build/cuda/engine.cu"
 cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$work/target"
 install -m 755 "$work/target/release/nosia-nano" "$pkg/bin/"
 if ! LC_ALL=C readelf -h "$pkg/bin/nosia-nano" | grep -Eq 'Machine:[[:space:]]+AArch64$'; then

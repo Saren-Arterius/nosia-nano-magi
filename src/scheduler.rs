@@ -687,7 +687,7 @@ mod tests {
         next.prompt.cache_salt = Some(" ".into());
         assert_eq!(old.hit(&next), 0);
         next.prompt.cache_salt = Some("".into());
-        next.decoding = Decoding::new(Some(0.7), Some(42)).unwrap();
+        next.decoding = Decoding::new(Some(0.7), Some(42), Some(40), Some(0.9)).unwrap();
         next.decoding.min_tokens = 1;
         assert_eq!(old.hit(&next), next.prompt.ids.len());
         next.score = true;

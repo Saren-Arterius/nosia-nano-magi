@@ -1,5 +1,31 @@
 # Nosia Nano — DGX Spark measurements
 
+## 7.2.2 — Filtered sampling
+
+On 18 December 2026, the Docker 512K × 4 service ran on one DGX Spark GB10
+with FP4 and MTP. Both tests used authenticated streaming chat completions
+over loopback, Prose prompts, `temperature: 0.7`, `top_k: 40`, thinking
+enabled and no fixed seed. Each test started with a 32-token warmup, then
+generated 400 tokens per stream with EOS masked.
+
+| `top_p` | Concurrent streams | Aggregate tokens/s | Mean tokens/s per stream | Mean time to first token (ms) | MTP accepted / proposed |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 68.50 | 68.50 | 33.82 | 166 / 300 |
+| 1 | 2 | 98.67 | 49.93 | 227.24 | 302 / 494 |
+| 0.9 | 1 | 67.18 | 67.18 | 35.18 | 167 / 319 |
+| 0.9 | 2 | 96.98 | 49.32 | 32.02 | 305 / 492 |
+
+The first test called [sparkDash DecodeBench](https://github.com/MiaAI-Lab/sparkDash/blob/1a728d0fecb86f996f4bb61d726fa2bde6fa6b0e/server/collectors/DecodeBench.js)
+with `topK: 40`. That collector fixes `top_p` at `1`. The second test used
+the same prompt selector and streaming client directly to send `top_p: 0.9`.
+All six streams completed with reasoning. Each row represents one run.
+Prompt cache reuse and sampled tokens can affect timings, so the differences
+between rows do not isolate the cost of filtering.
+
+Decode rates exclude the first token of each stream. Aggregate throughput
+uses the time from the earliest first token to the latest last token.
+MTP counts come from the change in Prometheus counters during each run.
+
 ## 7.2.1 — sparkDash DecodeBench
 
 On 18 December 2026, the [sparkDash DecodeBench collector](https://github.com/MiaAI-Lab/sparkDash/blob/1a728d0fecb86f996f4bb61d726fa2bde6fa6b0e/server/collectors/DecodeBench.js)

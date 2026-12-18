@@ -1,23 +1,24 @@
-# Nosia Nano 7.2.1
+# Nosia Nano 7.2.2
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
 OpenAI-compatible API and a CLI. It supports streamed function calls,
-[temperature sampling with optional seeds](#temperature-and-seeds) and two
+[temperature, top-k and top-p sampling](#temperature-and-seeds) and two
 context profiles: 270,336 tokens with up to eight sessions for the standard
 native build, or [524,288 tokens with up to four sessions](#512k-context)
 by default in Docker.
 Choose a native executable or [Docker Compose](#docker-compose). Neither
 runtime requires Python, PyTorch or vLLM.
 
-See the [7.2.1 release notes and upgrade instructions](CHANGELOG.md).
+Upgrading from 7.2.1? Keep your checkpoint, API key and context profile.
+See the [7.2.2 release notes and upgrade instructions](CHANGELOG.md#upgrading-from-721).
 
 ## Quick start
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.2.1-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.2.1-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.2.2-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.2.2-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -46,7 +47,7 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
   -d '{
     "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "messages": [{"role":"user","content":"What is a GPU? Answer in one sentence."}],
-    "temperature": 0.7, "seed": 42, "max_tokens": 256,
+    "temperature": 0.7, "top_k": 40, "top_p": 0.9, "seed": 42, "max_tokens": 256,
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
@@ -57,7 +58,7 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
 |---|---|
 | Both | Linux AArch64, GB10 (SM121, 128 GB unified memory), NVIDIA driver supporting CUDA 13, `nvidia-smi`, CUDA 13 runtime, cuBLAS and cuBLASLt 13, Bash, GNU coreutils, `flock`, `ldd`. Use `curl` for downloads. |
 | Binary archive | glibc 2.38+ and libstdc++. No compiler required. |
-| Source or Git | CUDA Toolkit 13 with `nvcc` and cuRAND headers, compatible `g++`, Rust 1.88+ with Cargo, access to crates.io or pre-cached crates. |
+| Source or Git | CUDA Toolkit 13 with `nvcc`, CUB and cuRAND headers, compatible `g++`, Rust 1.88+ with Cargo, access to crates.io or pre-cached crates. |
 
 Tested with CUDA 13.0, driver 580.196.07, glibc 2.39 and Rust 1.100.
 Set `CUDA_HOME` if the toolkit is outside `/usr/local/cuda`. Leave at least
@@ -88,8 +89,10 @@ manifest. Otherwise the installer checks `HF_HUB_CACHE`, or `HF_HOME/hub`
 `${XDG_CACHE_HOME:-$HOME/.cache}/nosia-nano/<revision>`. Downloaded files
 are kept in that separate cache. Keep the chosen model directory in place.
 For offline source installation, run `cargo fetch --locked` while connected
-on the build machine first. If you have the release checksums, verify the
-archives with `sha256sum -c SHA256SUMS` before extraction.
+on the build machine first. To check a downloaded archive before extraction,
+put `SHA256SUMS` in the same directory and run
+`sha256sum --strict --ignore-missing -c SHA256SUMS`. Check that the output
+lists the archive you plan to use.
 
 ## Docker Compose
 
@@ -183,7 +186,7 @@ nosia-nano --version
 nosia-nano inspect
 nosia-nano encode 'Bonjour'
 nosia-nano generate 'Explain prefix caching in two sentences.' 512
-printf '%s\n' '{"prompt":"Write a haiku about rain.","max_tokens":512,"temperature":0.7,"seed":42}' | nosia-nano batch
+printf '%s\n' '{"prompt":"Write a haiku about rain.","max_tokens":512,"temperature":0.7,"top_k":40,"top_p":0.9,"seed":42}' | nosia-nano batch
 nosia-nano serve 18765
 ```
 
@@ -202,14 +205,21 @@ can continue beyond this deadline.
 ### Temperature and seeds
 
 Both completion routes and the `batch` CLI accept `temperature` from 0 to 2.
-Omit it or use `0` for greedy decoding. A positive value samples across the
-full vocabulary of 262,144 tokens on the GPU.
+Omit it or use `0` for greedy decoding. Set a positive temperature to sample
+on the GPU. You can apply either filter independently or combine them:
 
-For [sparkDash DecodeBench](BENCHMARK.md#721--sparkdash-decodebench), select
-**Prose**, **Temperature 0.7** and **Thinking on**. Select ×1 or ×2 for one or
-two simultaneous requests. Each request still uses `n: 1`. The HTTP API
-supports unfiltered sampling: omit `top_p` and `top_k`, or use `top_p: 1`
-and `top_k: 0` or `-1` to disable filtering.
+1. `top_k` keeps the K highest-scoring eligible tokens. Use an integer from
+   1 to 262,144. Omit it or use `0` or `-1` to disable the limit.
+2. `top_p` keeps the shortest prefix of those tokens whose cumulative
+   probability reaches P, after temperature scaling and normalization.
+   The token crossing the threshold stays eligible. Use a value from 0 to 1:
+   `0` keeps one token, and `1` or omission disables this filter.
+
+For example, `temperature: 0.7`, `top_k: 40` and `top_p: 0.9` sample from
+the smallest group accounting for at least 90% of the probability among
+the 40 leading tokens. Lower token IDs break score ties. With both filters
+disabled, the sampler uses the full vocabulary. Valid filters have no effect
+at temperature zero. Out-of-range values return HTTP 400.
 
 Add a signed 64-bit integer `seed` to replay the same draws with the same
 prompt and settings. Without a seed, each sampled request gets fresh
@@ -221,6 +231,12 @@ the leading candidates. Gumbel-max sampling leaves those scores intact.
 MTP still proposes tokens greedily and accepts each one only if it matches
 the sampled target token. Higher temperatures can reduce MTP acceptance
 and throughput.
+
+For [sparkDash DecodeBench](BENCHMARK.md#722--filtered-sampling), select
+**Prose**, **Temperature 0.7** and **Thinking on**. Choose ×1 or ×2 for one or
+two simultaneous requests. Each request still uses `n: 1`. The tested
+collector fixes `top_p` at `1`. To try both filters, use the
+[quick start request](#quick-start).
 
 ### Authentication
 
@@ -320,7 +336,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.2.1",
+          "name": "Nosia Nano 7.2.2",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -402,8 +418,12 @@ archives and a checksum list in `dist/`.
 
 ## Performance and licensing
 
-See [7.2.1 sampling throughput](BENCHMARK.md#721--sparkdash-decodebench)
-and [native and Docker measurements for 7.2.0](BENCHMARK.md#720--native-and-docker).
+With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the Docker 512K
+server decoded **67.18 tokens/s** for one stream and **96.98 tokens/s**
+in total for two concurrent streams. See the [7.2.2 test conditions and
+results](BENCHMARK.md#722--filtered-sampling), [7.2.1 unfiltered sampling
+results](BENCHMARK.md#721--sparkdash-decodebench) and
+[native and Docker measurements for 7.2.0](BENCHMARK.md#720--native-and-docker).
 The **92.2/100** local SparkIndex 2.1 score applies to the
 [original v7.1 build](BENCHMARK.md#71--sparkindex-21).
 

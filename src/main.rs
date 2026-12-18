@@ -118,6 +118,8 @@ struct Request {
     max_tokens: usize,
     temperature: Option<f64>,
     seed: Option<i64>,
+    top_k: Option<i64>,
+    top_p: Option<f64>,
     // Test mode only: compare predictions along a fixed reference continuation.
     teacher: Option<Vec<u32>>,
 }
@@ -283,7 +285,7 @@ fn main() -> Result<()> {
     let mut loaded = None;
     let mut submit = |mut req: Request| -> Result<()> {
         req.mode.get_or_insert(default_mode);
-        let decoding = Decoding::new(req.temperature, req.seed)?;
+        let decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
         let ids = req.tokens(&tok)?;
         if loaded.is_none() {
             let started = Instant::now();
@@ -319,6 +321,8 @@ fn main() -> Result<()> {
                 max_tokens,
                 temperature: None,
                 seed: None,
+                top_k: None,
+                top_p: None,
                 ids: None,
                 teacher: None,
             })?;
@@ -336,6 +340,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_accepts_filtering() {
+        let req = serde_json::from_str::<Request>(
+            r#"{"ids":[1],"max_tokens":5,"temperature":0.7,"seed":-5,"top_k":40,"top_p":0.9}"#,
+        );
+        assert!(req.is_ok());
+    }
 
     #[test]
     fn batch_accepts_temperature_and_signed_seed() {

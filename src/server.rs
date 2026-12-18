@@ -459,17 +459,7 @@ impl Request {
 
     fn validate_options(&self, chat: bool) -> Result<(Vec<String>, Decoding)> {
         ensure!(self.n.unwrap_or(1) == 1, "only n=1 is supported");
-        if self.temperature.unwrap_or_default() > 0.0 {
-            ensure!(
-                self.top_p.unwrap_or(1.0) == 1.0,
-                "only top_p=1 is supported"
-            );
-            ensure!(
-                matches!(self.top_k, None | Some(-1 | 0)),
-                "omit top_k or use 0 or -1"
-            );
-        }
-        let decoding = Decoding::new(self.temperature, self.seed)?;
+        let decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
         let score = self.score_prompt();
         ensure!(
             !chat || !(self.echo || score),
@@ -835,6 +825,24 @@ mod tests {
     }
 
     #[test]
+    fn filtering_on_both_completion_routes() {
+        for chat in [true, false] {
+            for value in [
+                json!({"temperature":0.7,"top_k":40,"top_p":0.9,"seed":-5,"stream":true}),
+                json!({"temperature":2,"top_p":0}),
+                json!({"temperature":1,"top_k":262144}),
+                json!({"temperature":1,"top_k":-1}),
+                json!({"temperature":0,"top_k":1,"top_p":0.25}),
+                json!({"top_k":0,"top_p":1}),
+            ] {
+                let req: Request = serde_json::from_value(value).unwrap();
+                req.validate_options(chat).unwrap();
+            }
+        }
+        assert!(serde_json::from_value::<Request>(json!({"top_k":2.5})).is_err());
+    }
+
+    #[test]
     fn temperatures_supported_on_both_completion_routes() {
         for chat in [false, true] {
             for value in [
@@ -852,8 +860,10 @@ mod tests {
                 (json!({"temperature":-0.01}), "temperature"),
                 (json!({"temperature":2.01}), "temperature"),
                 (json!({"temperature":0.7,"n":2}), "n=1"),
-                (json!({"temperature":0.7,"top_p":0.5}), "top_p"),
-                (json!({"temperature":0.7,"top_k":10}), "top_k"),
+                (json!({"temperature":0.7,"top_p":-0.1}), "top_p"),
+                (json!({"temperature":0.7,"top_k":262145}), "top_k"),
+                (json!({"top_p":1.01}), "top_p"),
+                (json!({"top_k":-2}), "top_k"),
             ] {
                 let req: Request = serde_json::from_value(value).unwrap();
                 assert!(

@@ -1,5 +1,31 @@
 # Nosia Nano releases
 
+## 7.2.2 — 2026-12-18
+
+- Both completion endpoints and `batch` support CUDA `top_k` and `top_p`
+  filtering. Set a positive temperature and use either filter or both.
+  Nano limits the candidate count first, then applies the probability
+  threshold to the remaining tokens. See [sampling options](README.md#temperature-and-seeds).
+- Requests without filters keep the 7.2.1 sampling path. Temperature zero
+  remains greedy. Invalid filter values now fail validation even at zero.
+- See the [512K filtered sampling results](BENCHMARK.md#722--filtered-sampling)
+  for one and two concurrent streams.
+
+### Upgrading from 7.2.1
+
+Keep the checkpoint, API key and profile. To reproduce the previous sampling
+behavior, omit both filters or set `top_k: 0` and `top_p: 1`.
+
+- **Docker:** use the 7.2.2 source tree with your existing `.env` and Compose
+  file selection. Run `docker compose build nano`. Once requests finish, run
+  `docker compose up -d --no-build --wait --wait-timeout 240 nano`.
+  Allow about a minute for the model to reload on GB10.
+- **Native:** stop the old server and rerun `./install.sh` with the same
+  prefix and model directory. Use the ARM64 archive for 270K or build from
+  source with `--long-context` for 512K. Source builds require the CUDA 13
+  toolkit with CUB and cuRAND headers. Check `nosia-nano --version` before
+  restarting the server.
+
 ## 7.2.1 — 2026-12-18
 
 - Both completion endpoints and `batch` support CUDA temperature sampling

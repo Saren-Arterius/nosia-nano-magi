@@ -16,10 +16,27 @@ pub struct Decoding {
     pub min_tokens: usize,
     temperature: f32,
     seed: u64,
+    top_k: i32,
+    top_p: f64,
 }
 
 impl Decoding {
-    pub fn new(temperature: Option<f64>, seed: Option<i64>) -> Result<Self> {
+    pub fn new(
+        temperature: Option<f64>,
+        seed: Option<i64>,
+        top_k: Option<i64>,
+        top_p: Option<f64>,
+    ) -> Result<Self> {
+        let top_k = match top_k {
+            None | Some(-1 | 0) => 262144,
+            Some(k @ 1..=262144) => k as i32,
+            _ => bail!("top_k must be -1, 0 or an integer from 1 to 262144"),
+        };
+        let top_p = top_p.unwrap_or(1.0);
+        ensure!(
+            (0.0..=1.0).contains(&top_p),
+            "top_p must be between 0 and 1"
+        );
         let temperature = temperature.unwrap_or_default();
         ensure!(
             (0.0..=2.0).contains(&temperature),
@@ -42,6 +59,8 @@ impl Decoding {
         Ok(Self {
             temperature,
             seed,
+            top_k,
+            top_p,
             min_tokens: 0,
         })
     }
@@ -89,6 +108,8 @@ unsafe extern "C" {
         logprobs: *mut f32,
         temperature: f32,
         seed: u64,
+        top_k: i32,
+        top_p: f64,
     ) -> *const c_char;
     fn nc_step(handle: *mut c_void, token: u32, result: *mut i32) -> *const c_char;
     fn nc_verify(
@@ -111,6 +132,8 @@ unsafe extern "C" {
         result: *mut i32,
         temperature: f32,
         seed: u64,
+        top_k: i32,
+        top_p: f64,
     ) -> *const c_char;
     fn nc_decode(
         handle: *mut c_void,
@@ -271,6 +294,8 @@ impl Engine {
                 &mut result,
                 decoding.temperature,
                 decoding.seed,
+                decoding.top_k,
+                decoding.top_p,
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))
@@ -359,6 +384,8 @@ impl Engine {
                 },
                 decoding.temperature,
                 decoding.seed,
+                decoding.top_k,
+                decoding.top_p,
             ))?;
         }
         Ok(result as u32)

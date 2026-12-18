@@ -7,6 +7,11 @@ struct Options {
     uint64_t seed;
     float temperature;
     int start; // Position of the final prompt token, predicting output token zero.
+    int top_k = VOCAB;
+    double top_p = 1;
+    __host__ __device__ bool filtered() const {
+        return temperature > 0 && (top_k < VOCAB || top_p < 1);
+    }
 };
 struct Candidate {
     float score;
@@ -27,7 +32,7 @@ __device__ inline float gumbel(uint32_t bits) {
 // used by the draft and prefix cache. Reduce the perturbed values themselves.
 template <bool Last>
 __device__ inline void draw(Options opt, int position, bool mask_eos, const float *logits,
-                            Candidate *scratch, int *out) {
+                            Candidate *scratch, int *out, const Candidate *cut = nullptr) {
     if (opt.temperature == 0)
         return;
     int t = threadIdx.x;
@@ -52,7 +57,8 @@ __device__ inline void draw(Options opt, int position, bool mask_eos, const floa
             float value = logits[id];
             if (!isfinite(value)) {
                 best = {INFINITY, -1};
-            } else if (!(mask_eos && id == 2)) {
+            } else if (!(mask_eos && id == 2) &&
+                       (!cut || value > cut->score || (value == cut->score && id <= cut->id))) {
                 float score = fmaf(opt.temperature, gumbel(bits[j]), value - center);
                 if (score > best.score)
                     best = {score, id};

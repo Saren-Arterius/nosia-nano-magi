@@ -3,7 +3,7 @@
 #include "q8.cuh"
 #include "low.cuh"
 #include "head.cuh"
-#include "sampling.cuh"
+#include "filter.cuh"
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
@@ -23,6 +23,7 @@ constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
 constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+constexpr int GRAPH_SETS = 4; // dense/sparse attention × unfiltered/filtered target
 static_assert(VERIFY <= SLOTS);
 struct Workspace {
     // Bank zero holds live state. The remaining banks allow partial acceptance.
@@ -66,9 +67,9 @@ struct Session {
     Workspace *ws = nullptr;
     BF *data = nullptr;
     Snapshot *saved = nullptr;
-    cudaGraphExec_t graphs[2][GRAPHS]{};
+    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, aligned = 0;
-    bool ready = false;
+    bool ready = false, filtered = false;
     BF *keys() const { return data + kv_offset(9, capacity); }
     Lane lane() const {
         return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow};
@@ -79,17 +80,35 @@ static_assert(offsetof(Workspace, last) % 16 == 0);
 
 // Captured graphs are shared across requests. Read the current session's
 // settings on device, including for the second row of a speculative pair.
-template <bool Last, bool Multi> __global__ void sample_target(Workspace *s) {
+template <bool Multi> __global__ void filter_rows(Workspace *s, sampling::Filters *filters) {
+    int row = threadIdx.x;
+    const auto &lane = s->step.lanes[row];
+    auto *ws = Multi ? lane.workspace : s;
+    int pos = Multi ? lane.position : s->step.position + row;
+    filters->rows[row] = {ws->sampling, pos < ws->allow_eos};
+}
+template <bool Last, bool Multi>
+__global__ void sample_target(Workspace *s, const sampling::Candidate *cuts) {
     int row = blockIdx.y;
     const auto &lane = s->step.lanes[row];
     auto *ws = Multi ? lane.workspace : s;
     int pos = Multi ? lane.position : s->step.position + row;
     sampling::draw<Last>(ws->sampling, pos, pos < ws->allow_eos, s->logits + row * VOCAB,
-                         s->draws + row * sampling::blocks, s->result.token + row);
+                         s->draws + row * sampling::blocks, s->result.token + row,
+                         cuts ? cuts + row : nullptr);
 }
-template <int Batch, bool Multi = false> static void sample(Workspace *s) {
-    sample_target<false, Multi><<<dim3(sampling::blocks, Batch), 256>>>(s);
-    sample_target<true, Multi><<<dim3(1, Batch), 256>>>(s);
+template <int Batch, bool Multi = false> static cudaError_t sample(Workspace *s, void *scratch) {
+    auto *filters = static_cast<sampling::Filters *>(scratch);
+    if (filters) {
+        filter_rows<Multi><<<1, Batch>>>(s, filters);
+        auto rc = sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch);
+        if (rc != cudaSuccess)
+            return rc;
+    }
+    sample_target<false, Multi><<<dim3(sampling::blocks, Batch), 256>>>(
+        s, filters ? filters->cuts : nullptr);
+    sample_target<true, Multi><<<dim3(1, Batch), 256>>>(s, nullptr);
+    return cudaSuccess;
 }
 
 __global__ void finish_verify(Workspace *s, int batch) {
@@ -221,9 +240,11 @@ struct Engine {
     BF *keys = nullptr;
     int capacity = CONTEXT;
     Session sessions[SLOTS];
-    cudaGraphExec_t multi[2][SLOTS + 1 + SLOTS / 2]{};
+    cudaGraphExec_t multi[GRAPH_SETS][SLOTS + 1 + SLOTS / 2]{};
     int pair_limit = 4;
-    bool dense_only = false;
+    bool dense_only = false, filtered = false;
+    cudaError_t sampling_error = cudaSuccess;
+    int graph_set() const { return int(dense_only) + 2 * int(filtered); }
     void *scratch = nullptr;
     GdpStream gdp;
     cublasHandle_t handle = nullptr;
@@ -249,7 +270,8 @@ struct Engine {
         capacity = seq.capacity;
         position = seq.pos;
         dense_only = short_prefix;
-        graph = seq.graphs[short_prefix];
+        filtered = seq.filtered;
+        graph = seq.graphs[graph_set()];
     }
     BF *weight(uint64_t a) const { return reinterpret_cast<BF *>(base + a); }
     float *scales(uint64_t a) const { return reinterpret_cast<float *>(base + a); }
@@ -786,7 +808,9 @@ struct Engine {
         }
         if (predict) {
             head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
-            sample<Batch, Multi>(s);
+            sampling_error = sample<Batch, Multi>(s, filtered ? scratch : nullptr);
+            if (sampling_error != cudaSuccess)
+                return CUBLAS_STATUS_EXECUTION_FAILED;
         }
         return gemm.status;
     }
@@ -896,6 +920,7 @@ static const char *solo_graphs(Engine *e, int first) {
         if (e->graph[q])
             continue;
         cudaGraph_t graph = nullptr;
+        e->sampling_error = cudaSuccess;
         TRY(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
         if (q < 2)
             e->forward(&e->s->row, 1, e->s->step.ids, q != 0, true);
@@ -912,6 +937,10 @@ static const char *solo_graphs(Engine *e, int first) {
         else
             e->propose(q - DRAFT_GRAPH);
         TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        if (e->sampling_error != cudaSuccess) {
+            cudaGraphDestroy(graph);
+            return cudaGetErrorString(e->sampling_error);
+        }
         auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
         cudaGraphDestroy(graph);
         TRY(status);
@@ -989,10 +1018,11 @@ static const char *reserve(Session &seq, int needed, int keep) {
 }
 
 static const char *batch_graph(Engine *e, int batch) {
-    auto &exec = e->multi[e->dense_only][batch];
+    auto &exec = e->multi[e->graph_set()][batch];
     if (exec)
         return nullptr;
     cudaGraph_t graph = nullptr;
+    e->sampling_error = cudaSuccess;
     TRY(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
     switch (batch) {
     case 2:
@@ -1027,6 +1057,10 @@ static const char *batch_graph(Engine *e, int batch) {
         break;
     }
     TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    if (e->sampling_error != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        return cudaGetErrorString(e->sampling_error);
+    }
     auto status = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);
     TRY(status);
@@ -1059,7 +1093,9 @@ extern "C" const char *nc_step(Engine *e, uint32_t token, int *result) {
     Workspace::Step step{{token}, e->position++, {}};
     TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
     if (e->mode == Reference || e->mode == Eager) {
-        e->forward(&e->s->row, 1, e->s->step.ids, false, result != nullptr);
+        auto rc = e->forward(&e->s->row, 1, e->s->step.ids, false, result != nullptr);
+        if (rc != CUBLAS_STATUS_SUCCESS)
+            return cublasGetStatusString(rc);
     } else {
         TRY(cudaGraphLaunch(e->graph[e->mode != Bf16], cudaStreamPerThread));
     }
@@ -1184,8 +1220,7 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
 }
 extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int mode, int *result,
                                   size_t min_tokens, float *logprobs, float temperature,
-                                  uint64_t seed) {
-    e->bind(e->sessions[0]);
+                                  uint64_t seed, int top_k, double top_p) {
     e->sessions[0].exact = e->sessions[0].aligned = 0;
     e->sessions[0].ready = false;
     if (!n || n >= CONTEXT || min_tokens > CONTEXT - n || mode < Reference || mode > Fp4q8)
@@ -1193,6 +1228,13 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
     for (size_t i = 0; i < n; i++)
         if (ids[i] >= VOCAB)
             return "invalid token";
+    int last = int(n) - 1;
+    sampling::Options sampling{seed, temperature, last, top_k, top_p};
+    e->sessions[0].filtered = sampling.filtered();
+    e->bind(e->sessions[0]);
+    if (!e->graph[0])
+        if (auto *err = solo_graphs(e))
+            return err;
     e->position = 0;
     e->mode = Mode(mode);
     // Cache rows are overwritten before use. Only the recurrent state must
@@ -1201,8 +1243,6 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
     TRY(cudaMemset(e->s->history, 0, TAP_BANK * sizeof(float)));
     TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
     int allow = int(n + min_tokens) - 1;
-    int last = int(n) - 1;
-    sampling::Options sampling{seed, temperature, last};
     TRY(cudaMemcpy(&e->s->sampling, &sampling, sizeof(sampling), cudaMemcpyHostToDevice));
     TRY(cudaMemcpy(&e->s->allow_eos, &allow, sizeof(int), cudaMemcpyHostToDevice));
     TRY(cudaMemcpy(&e->s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
@@ -1243,7 +1283,7 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 // between calls: other prefills and decoding steps can run between chunks.
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
-                               float temperature, uint64_t seed) {
+                               float temperature, uint64_t seed, int top_k, double top_p) {
     if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -1284,13 +1324,14 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     }
     if (int(n) > seq.capacity)
         return "prefix exceeds reservation";
+    int last = int(n) - 1;
+    sampling::Options sampling{seed, temperature, last, top_k, top_p};
+    seq.filtered = sampling.filtered();
     e->bind(seq);
     e->mode = Fp4;
     auto *s = seq.ws;
     TRY(cudaMemset(&s->errors, 0, sizeof(s->errors)));
     if (final) {
-        int last = int(n) - 1;
-        sampling::Options sampling{seed, temperature, last};
         TRY(cudaMemcpy(&s->sampling, &sampling, sizeof(sampling), cudaMemcpyHostToDevice));
         TRY(cudaMemcpy(&s->allow_eos, &seq.allow, sizeof(int), cudaMemcpyHostToDevice));
         TRY(cudaMemcpy(&s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
@@ -1305,7 +1346,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         argmax<false><<<256, 256>>>(s);
         argmax<true><<<1, 256>>>(s);
-        sample<1>(s);
+        TRY(sample<1>(s, seq.filtered ? e->scratch : nullptr));
     } else {
         auto *block = s->list.prefix + start;
         if (resume) {
@@ -1346,7 +1387,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (!n || n > SLOTS)
         return "invalid batch size";
     Workspace::Step step{};
-    bool used[SLOTS]{}, dense = true;
+    bool used[SLOTS]{}, dense = true, filtered = false;
     bool paired =
         n > 1 && n <= size_t(e->pair_limit) && *std::min_element(remaining, remaining + n) >= 2;
     *proposed = paired ? int(n) : 0;
@@ -1362,6 +1403,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
         dense &= seq.pos + width <= WINDOW;
+        filtered |= seq.filtered;
         int row = paired ? i * 2 : i;
         step.lanes[row] = seq.lane();
         step.ids[row] = tokens[i];
@@ -1412,13 +1454,15 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     // The primary workspace supplies scratch buffers, never the positions,
     // state, history, causal cache or EOS policy for other rows.
     e->bind(e->sessions[0], dense);
+    // Slot zero provides scratch, but it may not participate in this batch.
+    e->filtered = filtered;
     int key = paired ? SLOTS + int(n) : int(n);
     if (auto *err = batch_graph(e, key))
         return err;
     auto *s = e->s;
     TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
     TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
-    TRY(cudaGraphLaunch(e->multi[dense][key], cudaStreamPerThread));
+    TRY(cudaGraphLaunch(e->multi[e->graph_set()][key], cudaStreamPerThread));
     Workspace::Result result;
     TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
     int cursor = 0;

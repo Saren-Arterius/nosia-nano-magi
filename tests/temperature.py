@@ -42,6 +42,23 @@ def run():
     assert text == expected[1]
     assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"]
     assert complete(salt=salt, temperature=0.7, seed=3)[0] != text
+    for k in (-1, 0, 262144):
+        assert generate({**settings[1], "top_k": k, "top_p": 1}) == text
+    assert generate({"temperature": 0, "top_k": 5, "top_p": 0.2}) == greedy
+    leader = generate({**settings[3], "top_k": 1})
+    assert generate({**settings[1], "top_k": 1}) == leader
+    assert generate({**settings[2], "top_p": 0}) == leader
+    filtered = [
+        {**settings[3], "top_k": 5},
+        {**settings[2], "top_p": 0.8},
+        {**settings[1], "top_k": 40, "top_p": 0.9},
+    ]
+    for params, unfiltered in zip(filtered, reversed(expected[1:]), strict=True):
+        result = generate(params)
+        assert result != unfiltered
+        assert result == complete(salt=uuid.uuid4().hex, **params)[0]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(generate, [settings[1], params])) == [text, result]
     assert generate({"temperature": 1}) != generate({"temperature": 1})
     # An exact hit restores scores, not the previously selected first token.
     first = [
@@ -61,6 +78,8 @@ def run():
     history = [{"role": "user", "content": "Describe a lighthouse during a storm."}]
     options = {
         "temperature": 0.7,
+        "top_k": 40,
+        "top_p": 0.9,
         "seed": 42,
         "max_tokens": 96,
         "tool_choice": "none",
@@ -77,17 +96,20 @@ def run():
     # Warm an aligned checkpoint without saving logits at that position.
     prefix = [1] + [1200] * 2047
     complete(salt=salt, prompt=prefix + [1300], max_tokens=1)
-    replay, usage = complete(salt=salt, prompt=prefix, **settings[1])
+    replay, usage = complete(salt=salt, prompt=prefix, **filtered[2])
     assert usage["prompt_tokens_details"]["cached_tokens"] == len(prefix)
-    assert replay == complete(salt=uuid.uuid4().hex, prompt=prefix, **settings[1])[0]
+    assert replay == complete(salt=uuid.uuid4().hex, prompt=prefix, **filtered[2])[0]
 
     for bad in [
         {"temperature": -1},
         {"temperature": 2.1},
         {"seed": 0.1},
         {"n": 2},
-        {"top_k": 5},
-        {"top_p": 0.8},
+        {"top_k": 2.5},
+        {"top_k": -2},
+        {"top_k": 262145},
+        {"top_p": -0.01},
+        {"top_p": 1.01},
     ]:
         try:
             complete(salt=salt, **{"temperature": 0.7, **bad})
@@ -96,7 +118,7 @@ def run():
         else:
             raise AssertionError(bad)
     print(
-        "Greedy, sampling, seed, SSE, exact/aligned cache, mixed batches and HTTP bounds passed."
+        "Greedy, sampling, top-k/top-p, seed, SSE, cache, mixed batches and HTTP bounds passed."
     )
 
 

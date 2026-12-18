@@ -535,6 +535,16 @@ def quality(raw):
                 }
             )
         answer = "fixture answer"
+        if passed:
+            answer = json.dumps(
+                {
+                    "service": "aurora-ledger",
+                    "port": 7443,
+                    "owner": "North Ops",
+                    "retention_days": 17,
+                    "source_record": 187,
+                }
+            )
         events.append(
             {
                 "step": len(events) + 1,
@@ -787,6 +797,48 @@ class Evidence(Fixture):
 
     def test_complete_even_with_model_mistakes(self):
         bench.validate_raw(self.raw, self.meta)
+
+    def test_quality_execution_requires_the_runtime_result(self):
+        file = self.raw / task_file("go-worker-pool")
+        for name in ("run_tests", "format_go"):
+            with self.subTest(name=name):
+                row = load(file)
+                row["events"][0]["message"]["tool_calls"][0]["function"]["name"] = name
+                row["calls"][0].update(name=name, result={"ok": True})
+                dump(file, row)
+                checksums(self.raw)
+                with self.assertRaisesRegex(ValueError, "incomplete grader result"):
+                    bench.validate_raw(self.raw, self.meta)
+
+    def test_quality_rebuilds_evidence_from_the_answer(self):
+        file = self.raw / task_file("long-context-retrieval")
+        for answer in ["fixture answer", '{"service":"wrong"}']:
+            with self.subTest(answer=answer):
+                row = load(file)
+                row["answer"] = row["events"][-1]["message"]["content"] = answer
+                dump(file, row)
+                checksums(self.raw)
+                with self.assertRaisesRegex(ValueError, "evidence"):
+                    bench.validate_raw(self.raw, self.meta)
+
+    def test_quality_allows_a_length_limited_turn_with_tools(self):
+        file = self.raw / task_file("go-worker-pool")
+        row = load(file)
+        row["events"][0]["finish_reason"] = "length"
+        dump(file, row)
+        checksums(self.raw)
+        bench.validate_raw(self.raw, self.meta)
+
+    def test_quality_cannot_predate_decode(self):
+        for task in TASKS:
+            file = self.raw / task_file(task)
+            row = load(file)
+            for key in ("started_at", "finished_at"):
+                row[key] = row[key].replace("2026-01-01", "2025-12-31")
+            dump(file, row)
+        checksums(self.raw)
+        with self.assertRaisesRegex(ValueError, "quality timestamps"):
+            bench.validate_raw(self.raw, self.meta)
 
     def test_completion_flags_cannot_be_swapped_or_regraded_by_editing_the_gate(self):
         file = self.raw / "rigmark.json"

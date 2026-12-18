@@ -658,7 +658,7 @@ def quality_trace(data, plan):
         require(
             isinstance(tools, list)
             and finish in ("stop", "length", "tool_calls")
-            and (finish == "tool_calls") == bool(tools)
+            and (finish == "length" or (finish == "tool_calls") == bool(tools))
             and (tools or i == len(events)),
             "inconsistent quality turn",
         )
@@ -702,6 +702,8 @@ def quality_trace(data, plan):
                 isinstance(json.loads(call["arguments"]), dict),
                 "invalid tool arguments",
             )
+            if call["name"] in ("run_tests", "format_go"):
+                execution_passed(result)
     diag = data["tool_diagnostics"]
     equal(diag["parsed_calls"], len(calls), "tool count")
     equal(diag["invalid_calls"], invalid, "invalid tool count")
@@ -732,12 +734,63 @@ def quality_trace(data, plan):
 
 def execution_passed(record):
     require(
-        type(record["exit_code"]) is int
-        and type(record["timeout"]) is bool
-        and isinstance(record["output"], str),
+        isinstance(record, dict)
+        and type(record.get("exit_code")) is int
+        and type(record.get("timeout")) is bool
+        and isinstance(record.get("output"), str),
         "incomplete grader result",
     )
     return record["exit_code"] == 0 and not record["timeout"]
+
+
+# RigMark Quality 0.8, quality_suite/tools.py. Reproduce the evidence
+# checks from the recorded text without starting an upstream task runtime.
+EVIDENCE = {
+    "evidence-revisions": {
+        "service": "ledger",
+        "port": 9090,
+        "owner": "Operations",
+        "retention_days": None,
+        "sources": ["approved-v2.txt"],
+    },
+    "multilingual-evidence": {
+        "service": "fatture",
+        "port": 7443,
+        "owner": "운영팀",
+        "retention_days": 14,
+        "sources": ["seungin-ko-v2.txt"],
+    },
+    "long-context-retrieval": {
+        "service": "aurora-ledger",
+        "port": 7443,
+        "owner": "North Ops",
+        "retention_days": 17,
+        "source_record": 187,
+    },
+}
+
+
+def evidence_checks(record):
+    expected = EVIDENCE[record["task"]]
+    raw = record["answer"].strip()
+    try:
+        value = json.loads(raw)
+        plain = True
+    except ValueError:
+        plain = False
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+        try:
+            value = json.loads(fenced[1]) if fenced else None
+        except ValueError:
+            value = None
+    checks = {"json_only": plain, "exact_evidence": value == expected}
+    if "sources" in expected:
+        checks["read_authority"] = any(
+            call["name"] == "read_file"
+            and json.loads(call["arguments"]).get("path") == expected["sources"][0]
+            for call in record["calls"]
+        )
+    return checks
 
 
 def quality_artifacts(data):
@@ -776,11 +829,13 @@ def quality_artifacts(data):
             equal(passed, checks[name], "document verdict")
     else:
         require(acceptance is None, "unexpected acceptance tests")
+        if data["task"] in EVIDENCE:
+            equal(checks, evidence_checks(data), "quality evidence")
 
 
 def quality(raw, plan):
     summary, groups = {}, set()
-    previous = None
+    _, previous = time_range(read(raw / "rigmark.json")["run"])
     specs = []
     for task in plan["quality_tasks"]:
         data = read(raw / task_file(task))
@@ -789,7 +844,7 @@ def quality(raw, plan):
         )
         start, end = time_range(data)
         require(
-            (previous is None or previous <= start)
+            previous <= start
             and abs((end - start).total_seconds() - positive(data["elapsed_seconds"]))
             <= 0.051,
             "inconsistent quality timestamps",

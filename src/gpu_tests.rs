@@ -112,7 +112,19 @@ fn reference(engine: &mut Engine, ids: &[u32], length: usize) -> Result<Vec<u32>
 #[test]
 #[ignore = "exclusive GB10 only: two full prefills, retrieval and last-ID checks"]
 fn gpu_context_boundary() -> Result<()> {
+    context_run(crate::CONTEXT)
+}
+
+#[cfg(feature = "paged-context")]
+#[test]
+#[ignore = "exclusive GB10 only: matched 512K comparison on the paged engine"]
+fn gpu_matched_512k() -> Result<()> {
+    context_run(524_288)
+}
+
+fn context_run(limit: usize) -> Result<()> {
     use crate::CONTEXT;
+    use crate::memory_probe::measure;
     anyhow::ensure!(
         std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
         "require isolated GPU"
@@ -141,57 +153,59 @@ fn gpu_context_boundary() -> Result<()> {
         filler
             .iter()
             .cycle()
-            .take(CONTEXT - length - question.len() - ids.len()),
+            .take(limit - length - question.len() - ids.len()),
     );
     ids.extend(question);
-    assert_eq!(ids.len() + length, CONTEXT);
-    assert!(crate::validate(&ids, length + 1).is_err());
-    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
-    let now = Instant::now();
-    let expected = reference(&mut engine, &ids, length)?;
-    eprintln!(
-        "context={CONTEXT} target_s={:.3} ids={expected:?}",
-        now.elapsed().as_secs_f64()
-    );
+    assert_eq!(ids.len() + length, limit);
+    crate::validate(&ids, length)?;
+    assert_eq!(crate::validate(&ids, length + 1).is_err(), limit == CONTEXT);
+    let mut engine = measure("load", || Engine::load_reserved(&Plan::load(&root)?, 2))?;
+    let expected = measure("target", || reference(&mut engine, &ids, length))?;
+    eprintln!("context={CONTEXT} limit={limit} target_ids={expected:?}");
     // Consume the final valid token at CONTEXT-1, then ensure the next
     // step fails before touching any address beyond that row.
     engine.next(expected[length - 1])?;
-    assert!(engine.next(1000).is_err());
+    if limit == CONTEXT {
+        assert!(engine.next(1000).is_err());
+    }
     #[cfg(feature = "paged-context")]
     {
         engine.reclaim(0, false)?;
         assert_eq!(crate::engine::paged_bytes(), 0);
     }
-    let now = Instant::now();
-    let first = start(&mut engine, 0, &ids, 0, length)?;
-    eprintln!("prefill_s={:.3}", now.elapsed().as_secs_f64());
-    engine.clone_prefix(0, 1, ids.len(), ids.len())?;
-    let fork = start(&mut engine, 1, &ids, ids.len(), length)?;
+    let first = measure("prefill", || start(&mut engine, 0, &ids, 0, length))?;
+    let fork = measure("fork", || {
+        engine.clone_prefix(0, 1, ids.len(), ids.len())?;
+        start(&mut engine, 1, &ids, ids.len(), length)
+    })?;
     assert_eq!([first, fork], [expected[0]; 2]);
     #[cfg(feature = "paged-context")]
-    assert_eq!(crate::engine::paged_bytes(), 2 * 12079595520);
+    assert_eq!(crate::engine::paged_bytes(), 2 * limit * 9 * 640 * 2);
     let mut got = [vec![first], vec![fork]];
     let mut drafts = 0;
-    while got[0].len() < length {
-        let remaining = length - got[0].len();
-        let (step, count) = engine.decode_measured(
-            &[0, 1],
-            &[*got[0].last().unwrap(), *got[1].last().unwrap()],
-            &[remaining; 2],
-        )?;
-        assert_eq!(step[0], step[1]);
-        drafts += count;
-        for (row, next) in got.iter_mut().zip(step) {
-            row.extend(next);
-            assert_eq!(row, &expected[..row.len()]);
+    measure("decode", || {
+        while got[0].len() < length {
+            let remaining = length - got[0].len();
+            let (step, count) = engine.decode_measured(
+                &[0, 1],
+                &[*got[0].last().unwrap(), *got[1].last().unwrap()],
+                &[remaining; 2],
+            )?;
+            assert_eq!(step[0], step[1]);
+            drafts += count;
+            for (row, next) in got.iter_mut().zip(step) {
+                row.extend(next);
+                assert_eq!(row, &expected[..row.len()]);
+            }
         }
-    }
+        Ok(())
+    })?;
     assert!(drafts > 0);
     assert_eq!(got[0], expected);
     #[cfg(feature = "paged-context")]
     {
         engine.reclaim(1, false)?;
-        assert_eq!(crate::engine::paged_bytes(), 12079595520);
+        assert_eq!(crate::engine::paged_bytes(), limit * 9 * 640 * 2);
         engine.reclaim(0, true)?;
         assert_eq!(start(&mut engine, 0, &ids, ids.len(), length)?, first);
         engine.reclaim(0, false)?;

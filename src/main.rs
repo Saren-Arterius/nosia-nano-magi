@@ -6,6 +6,8 @@ mod generation;
 #[cfg(test)]
 mod gpu_tests;
 mod grammar;
+#[cfg(test)]
+mod memory_probe;
 mod metrics;
 mod responses;
 mod scheduler;

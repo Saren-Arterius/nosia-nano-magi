@@ -1,0 +1,268 @@
+"""Compare one 7.4 optimization at a time on an isolated local server."""
+
+import argparse
+import hashlib
+import json
+import statistics
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlparse
+
+from advanced import CHAT, CHAT_BODY, EXPECTED, FORMAT, SCHEMA
+from nano_http import BASE, send
+
+FLAGS = {
+    "partial": "nosia_partial_top_k_enabled",
+    "parallel": "nosia_parallel_masks_enabled",
+    "pairs": "nosia_constrained_mtp_enabled",
+}
+STAGES = {
+    "compile": "nosia_grammar_compile_seconds",
+    "mask": "nosia_grammar_mask_seconds",
+    "upload": "nosia_cuda_upload_seconds",
+    "scheduler_ttft": "vllm:time_to_first_token_seconds",
+}
+
+
+def metrics():
+    with send(BASE.removesuffix("/v1") + "/metrics", timeout=10) as response:
+        values = {
+            key: float(value)
+            for line in response.read().decode().splitlines()
+            if line and not line.startswith("#")
+            for key, value in [line.rsplit(" ", 1)]
+        }
+    assert values["vllm:num_requests_running"] == 0
+    assert values["vllm:num_requests_waiting"] == 0
+    return values
+
+
+def consume(lines, tool, clock=time.perf_counter):
+    first = count = reason = name = None
+    parts = []
+    for line in lines:
+        if not line.startswith(b"data: "):
+            continue
+        arrived = clock()
+        line = line[6:].strip()
+        if line == b"[DONE]":
+            break
+        event = json.loads(line)
+        assert not event.get("error")
+        if not event["choices"]:
+            count = event["usage"]["completion_tokens"]
+            continue
+        choice = event["choices"][0]
+        delta = choice["delta"]
+        reason = choice.get("finish_reason") or reason
+        if tool:
+            for call in delta.get("tool_calls", []):
+                assert call["index"] == 0
+                function = call["function"]
+                name = function.get("name") or name
+                parts.append(function.get("arguments", ""))
+        else:
+            parts.append(delta.get("content") or "")
+        if first is None and parts and parts[-1]:
+            first = arrived
+    else:
+        raise ValueError("SSE ended before [DONE]")
+    assert first is not None and count and count > 0
+    assert reason == ("tool_calls" if tool else "stop")
+    assert not tool or name == "record"
+    text = "".join(parts)
+    assert json.loads(text) == EXPECTED
+    return text, count, first
+
+
+def sample(job):
+    tool, slot, salt = job
+    body = {
+        **CHAT_BODY,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "temperature": 0.7,
+        "seed": -71 + slot,
+        "top_k": 40,
+        "top_p": 0.9,
+        "cache_salt": f"{salt}-{slot}",
+    }
+    if tool:
+        function = {"name": "record", "parameters": SCHEMA, "strict": True}
+        body["tools"] = [{"type": "function", "function": function}]
+        body["tool_choice"] = {"type": "function", "function": {"name": "record"}}
+    else:
+        body["response_format"] = FORMAT
+    start = time.perf_counter()
+    with send(BASE + CHAT, body) as response:
+        assert response.headers.get_content_type() == "text/event-stream"
+        text, count, first = consume(response, tool)
+    return {
+        "hash": hashlib.sha256(text.encode()).hexdigest(),
+        "tokens": count,
+        "first_ms": (first - start) * 1000,
+    }
+
+
+def run(mode, repeats):
+    assert urlparse(BASE).hostname in ("127.0.0.1", "localhost", "::1")
+    initial = metrics()
+    for key, name in FLAGS.items():
+        assert initial[name] == (mode == key), f"unexpected {key} setting"
+    assert initial["nosia_sessions"] >= 4
+    cases = {}
+    reports = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for label, width, tool in [
+            ("schema", 1, False),
+            ("tool", 1, True),
+            ("batch", 4, False),
+        ]:
+            salt = uuid.uuid4().hex
+            jobs = [(tool, i, salt) for i in range(width)]
+            list(pool.map(sample, jobs))
+            before = metrics()
+            runs = cases[label] = []
+            for _ in range(repeats):
+                started = time.perf_counter()
+                batch = list(pool.map(sample, jobs))
+                elapsed = time.perf_counter() - started
+                for row in batch:
+                    row["elapsed"] = elapsed
+                runs.append(batch)
+            after = metrics()
+            delta = {key: after[key] - before[key] for key in before}
+            total = width * repeats
+            assert delta['nosia_requests_total{outcome="completed"}'] == total
+            assert delta["vllm:time_to_first_token_seconds_count"] == total
+            assert delta["nosia_grammar_mask_seconds_count"] > 0
+            assert delta["nosia_cuda_upload_seconds_count"] > 0
+            if mode == "cache":
+                assert delta["nosia_grammar_compile_seconds_count"] == 0
+                assert delta["nosia_grammar_cache_hits_total"] == total
+            else:
+                assert delta["nosia_grammar_compile_seconds_count"] >= total
+                assert delta["nosia_grammar_cache_hits_total"] == 0
+            proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
+            accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
+            assert (proposed > 0) == (mode == "pairs")
+            times = {
+                name: {
+                    "ms": delta[key + "_sum"] * 1000,
+                    "count": int(delta[key + "_count"]),
+                }
+                for name, key in STAGES.items()
+            }
+            print(
+                label,
+                summary(runs),
+                times,
+                f"accepted {accepted}/{proposed}",
+                flush=True,
+            )
+            reports[label] = {
+                "stages": times,
+                "proposed": proposed,
+                "accepted": accepted,
+            }
+    return {
+        "mode": mode,
+        "cases": cases,
+        "metrics": reports,
+        "context": initial["nosia_context_tokens"],
+    }
+
+
+def summary(runs):
+    return {
+        "median_first_ms": statistics.median(
+            row["first_ms"] for batch in runs for row in batch
+        ),
+        "median_tokens_s": statistics.median(
+            sum(row["tokens"] for row in batch) / batch[0]["elapsed"] for batch in runs
+        ),
+    }
+
+
+def compare(reference, candidate):
+    assert reference["mode"] == "reference" and candidate["mode"] != "reference"
+    assert reference.get("context") == candidate.get("context")
+    assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
+    for name, base in reference["cases"].items():
+        other = candidate["cases"][name]
+        for run, trial in zip(base, other, strict=True):
+            for a, b in zip(run, trial, strict=True):
+                assert (a["hash"], a["tokens"]) == (b["hash"], b["tokens"]), name
+        print(
+            candidate["mode"],
+            name,
+            "identical SSE content and counts",
+            summary(base),
+            summary(other),
+        )
+
+
+def self_test():
+    def frame(delta, reason=None):
+        data = {"choices": [{"delta": delta, "finish_reason": reason}]}
+        return b"data: " + json.dumps(data).encode()
+
+    content = json.dumps(EXPECTED)
+    lines = [
+        frame({"role": "assistant"}),
+        frame({"content": ""}),
+        frame({"content": content}),
+        frame({}, "stop"),
+        b'data: {"choices":[],"usage":{"completion_tokens":12}}',
+        b"data: [DONE]",
+    ]
+    answer, count, first = consume(lines, False, iter(range(1, 10)).__next__)
+    assert first == 3 and answer == content and count == 12
+    for bad in (
+        lines[:-1],
+        lines[:2] + lines[3:],
+        [*lines[:3], frame({}, "length"), *lines[4:]],
+    ):
+        try:
+            consume(bad, False)
+        except (ValueError, AssertionError):
+            continue
+        raise AssertionError("incomplete or empty response accepted")
+    record = {"hash": "sample", "tokens": 12, "first_ms": 3, "elapsed": 0.1}
+    base = {"mode": "reference", "cases": {"schema": [[record]]}}
+    candidate = {**base, "mode": "partial"}
+    compare(base, candidate)
+    for bad in ({**record, "hash": "different"}, {**record, "tokens": 11}):
+        try:
+            compare(base, {**candidate, "cases": {"schema": [[bad]]}})
+        except AssertionError:
+            continue
+        raise AssertionError("mismatch undetected")
+    print("SSE timing, truncation and equality checks passed")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("run without -O")
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--self-test", action="store_true")
+    group.add_argument(
+        "--compare", nargs=2, type=Path, metavar=("REFERENCE", "CANDIDATE")
+    )
+    group.add_argument("--mode", choices=["reference", "cache", *FLAGS])
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--repeats", type=int, default=7)
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+    elif args.compare:
+        compare(*(json.loads(path.read_text()) for path in args.compare))
+    else:
+        if not args.output or args.output.exists() or args.repeats < 3:
+            parser.error("provide a new --output path and at least three repeats")
+        result = run(args.mode, args.repeats)
+        with args.output.open("x") as f:
+            json.dump(result, f, indent=2)

@@ -11,6 +11,15 @@ static void check_byte(const void *p, unsigned char expected) {
 }
 
 int main() {
+    size_t plan[SNAPSHOTS]{};
+    assert(plan_checkpoints(plan, SNAPSHOTS, 0, 500000, 2));
+    assert(plan[0] == 500000 && plan[1] == 499712);
+    for (int i = 2; i < SNAPSHOTS; ++i)
+        assert(!plan[i]);
+    assert(plan_checkpoints(plan, SNAPSHOTS, 499712, 501760, 2));
+    assert(plan[0] == 0 && plan[1] == 501760);
+    assert(plan_checkpoints(plan, SNAPSHOTS, 0, 500000, 6));
+    assert(std::count_if(plan, plan + SNAPSHOTS, [](size_t v) { return v > 0; }) == 6);
     auto *e = new Engine;
     Session &src = e->sessions[0], &dst = e->sessions[1];
     constexpr int n = 3 * WINDOW + 5;
@@ -39,7 +48,9 @@ int main() {
     assert(nc_clone_prefix(e, 0, 1, n, n)); // unfinished
     src.ready = true;
     assert(nc_clone_prefix(e, 0, 1, 2 * WINDOW, n)); // skipped by prefill_span
-    assert(!nc_clone_prefix(e, 0, 1, n, n));
+    float ms = -1;
+    assert(!nc_clone_prefix(e, 0, 1, n, n, &ms));
+    assert(ms >= 0);
     assert(!dst.ready);
     size_t saved[SNAPSHOTS];
     assert(nc_checkpoints(e, 1, saved, SNAPSHOTS));

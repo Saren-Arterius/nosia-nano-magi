@@ -57,7 +57,6 @@ impl Timing {
     }
 }
 
-#[allow(dead_code)] // Called by the metrics renderer once integrated.
 pub(crate) fn write_metrics(out: &mut String) {
     for (name, value) in [
         ("hits", &HITS),
@@ -645,7 +644,6 @@ impl Grammar {
         self.allowed.as_ref().context("missing grammar mask")
     }
 
-    #[allow(dead_code)] // Called by the scheduler once integrated.
     pub(crate) fn prepare_mask(&mut self) -> Result<()> {
         self.allowed().map(|_| ())
     }
@@ -981,6 +979,96 @@ mod tests {
         let first = times.iter().map(|t| t.0).min().unwrap();
         let last = times.iter().map(|t| t.1).max().unwrap();
         Ok((last - first, total))
+    }
+
+    // Alternate a shared hot schema with unique schemas exceeding the LRU.
+    // Compare each allowed bit with a freshly compiled private reference.
+    fn exercise_client(tok: &Tekken, client: u64, started: Instant, seconds: u64) -> Result<u64> {
+        let mut completed = 0;
+        let mut report_at = 900;
+        while started.elapsed().as_secs() < seconds || completed < 16 {
+            let key = if completed % 2 == 0 {
+                0
+            } else {
+                1 + 4 * completed + client
+            };
+            let value = format!("été-{key}");
+            let spec = format(json!({"type":"object","properties":{
+                "name":{"type":"string","enum":[value]}},
+                "additionalProperties":false,"required":["name"]}));
+            let mut cached = Grammar::compile(tok, Some(&spec), None)?.unwrap();
+            let mut reference = Grammar::compile(&TOK, Some(&spec), None)?.unwrap();
+            let text = json!({"name":value}).to_string();
+            for id in ids(&text).into_iter().chain([EOS]) {
+                cached.prepare_mask()?;
+                ensure!(
+                    cached.mask()? == reference.mask()?,
+                    "mask mismatch for client {client} at {completed}"
+                );
+                cached.advance(id)?;
+                reference.advance(id)?;
+            }
+            ensure!(cached.advance(EOS).is_err(), "reused completed parser");
+            completed += 1;
+            if client == 0 && started.elapsed().as_secs() >= report_at {
+                let rss = std::fs::read_to_string("/proc/self/status")?;
+                let memory = rss
+                    .lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .unwrap_or("");
+                eprintln!(
+                    "CPU soak {}s client0={completed} hits={} evictions={} {memory}",
+                    started.elapsed().as_secs(),
+                    HITS.load(Relaxed),
+                    EVICTIONS.load(Relaxed)
+                );
+                report_at += 900;
+            }
+        }
+        Ok(completed)
+    }
+
+    #[test]
+    #[ignore = "opt-in CPU stress with real Tekken and four concurrent clients"]
+    fn grammar_soak() -> Result<()> {
+        let Ok(value) = std::env::var("NANO_GRAMMAR_SOAK_SECONDS") else {
+            return Ok(());
+        };
+        let seconds = value.parse::<u64>()?;
+        ensure!((1..=86400).contains(&seconds), "invalid soak duration");
+        let mut tok = Tekken::load(Path::new(&std::env::var_os("TEKKEN_JSON").unwrap()))?;
+        tok.grammar_cache = GrammarCache::new(8 << 20);
+        ensure!(
+            TOK.grammar_cache.budget == 0,
+            "unset NANO_GRAMMAR_CACHE_MIB for the reference"
+        );
+        TOK.parsers()?;
+        tok.parsers()?;
+        let tok = &tok;
+        let started = Instant::now();
+        let runs = thread::scope(|scope| {
+            let clients: Vec<_> = (0..4)
+                .map(|client| scope.spawn(move || exercise_client(tok, client, started, seconds)))
+                .collect();
+            clients
+                .into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let cache = tok.grammar_cache.index.lock().unwrap();
+        assert!(runs.iter().all(|n| *n > 0));
+        assert!(cache.charged <= tok.grammar_cache.budget);
+        assert!(cache.entries.len() <= MAX_TEMPLATES);
+        assert!(HITS.load(Relaxed) > 0 && EVICTIONS.load(Relaxed) > 0);
+        eprintln!(
+            "CPU grammar soak elapsed={:.2}s clients={runs:?} retained={} entries={} hits={} evictions={}",
+            started.elapsed().as_secs_f64(),
+            cache.charged,
+            cache.entries.len(),
+            HITS.load(Relaxed),
+            EVICTIONS.load(Relaxed)
+        );
+        Ok(())
     }
 
     #[test]

@@ -32,6 +32,45 @@ pub const CONTEXT: usize = if cfg!(feature = "long-context") {
 };
 const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
 
+// Read the performance switches once, before allocating a model or starting workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tuning {
+    pairs: bool,
+    partial: bool,
+    parallel: bool,
+    last_only: bool,
+}
+
+static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
+
+fn tuning() -> Tuning {
+    TUNING.get().copied().unwrap_or_default()
+}
+
+impl Tuning {
+    fn parse(read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let flag = |name| match read(name).as_deref() {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => bail!("expected 0 or 1 for {name}"),
+        };
+        Ok(Self {
+            pairs: flag("NANO_CONSTRAINED_MTP")?,
+            partial: flag("NANO_PARTIAL_TOP_K")?,
+            parallel: flag("NANO_PARALLEL_MASKS")?,
+            last_only: match read("NANO_PREFIX_POLICY").as_deref() {
+                None | Some("adaptive") => false,
+                Some("last") => true,
+                _ => bail!("expected last or adaptive for NANO_PREFIX_POLICY"),
+            },
+        })
+    }
+
+    fn banks(self) -> usize {
+        if self.last_only { 2 } else { 6 }
+    }
+}
+
 fn server_sessions(value: Option<&str>) -> Result<usize> {
     let max = if cfg!(feature = "long-context") {
         4
@@ -278,6 +317,10 @@ fn run(
 }
 
 fn main() -> Result<()> {
+    let flags = Tuning::parse(|name| env::var_os(name).map(|s| s.to_string_lossy().into_owned()))?;
+    TUNING
+        .set(flags)
+        .expect("configuration already initialized");
     let mut args = env::args().skip(1);
     let dir = PathBuf::from(args.next().context(HELP)?);
     let cmd = args.next().context(HELP)?;
@@ -491,5 +534,24 @@ mod tests {
             assert!(!reply.text.contains('\u{fffd}'));
         }
         assert_eq!(reply.text, "é");
+    }
+    #[test]
+    fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
+        assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
+        assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
+        let all = Tuning::parse(|k| {
+            Some(
+                if k == "NANO_PREFIX_POLICY" {
+                    "last"
+                } else {
+                    "1"
+                }
+                .to_owned(),
+            )
+        })?;
+        assert!(all.partial && all.parallel && all.pairs && all.last_only);
+        assert_eq!(all.banks(), 2);
+        assert_eq!(Tuning::default().banks(), 6);
+        Ok(())
     }
 }

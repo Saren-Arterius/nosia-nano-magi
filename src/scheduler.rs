@@ -1,7 +1,7 @@
 //! All slot transitions and engine calls happen on the thread that loaded the GPU.
 use crate::{
     chat::EOS,
-    engine::{Checkpoints, Decoding, Engine, SLOTS, VERIFY},
+    engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
     generation::{Generation, Selection},
     metrics::{Metrics, Outcome, Ticket},
 };
@@ -184,7 +184,7 @@ impl Active {
         self.job.request.limit - self.generated
     }
 
-    // A constrained row has exactly one target. Its mask is advanced only
+    // On the reference path a constrained row has one target. Its mask is advanced only
     // after CUDA selects a legal token from that row.
     fn select(&mut self, model: &mut impl Model, row: usize, mut ids: Vec<u32>) -> Result<bool> {
         let selection = if let Some(state) = &mut self.job.request.generation {
@@ -232,7 +232,26 @@ impl Active {
     }
 }
 
+impl Staged {
+    // The correction is a real target token. The next row was evaluated on
+    // the proposed input, so it is usable only if the masked target agreed.
+    fn resolve(self, mut select: impl FnMut(usize, u32) -> Result<u32>) -> Result<Vec<u32>> {
+        let valid = |id: i32| -> Result<u32> {
+            ensure!((0..262144).contains(&id), "invalid verifier target");
+            Ok(id as u32)
+        };
+        let first = select(0, valid(self.first)?)?;
+        let mut tokens = vec![first];
+        if first != EOS && first == self.proposal {
+            tokens.push(select(1, valid(self.second)?)?);
+        }
+        Ok(tokens)
+    }
+}
+
 trait Model {
+    fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>>;
+    fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
     fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
     fn select(
         &mut self,
@@ -250,6 +269,14 @@ trait Model {
 }
 
 impl Model for Engine {
+    fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
+        self.stage(slots, tokens)
+    }
+
+    fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()> {
+        self.commit_pairs(slots, counts)
+    }
+
     fn select(
         &mut self,
         state: &mut Generation,
@@ -333,6 +360,13 @@ struct Choice {
 }
 
 struct Scheduler {
+    tuning: crate::Tuning,
+    #[cfg(test)]
+    mixed_pair: bool,
+    #[cfg(test)]
+    continued_correction: bool,
+    #[cfg(test)]
+    corrections: [bool; SLOTS],
     slots: Vec<Slot>,
     clock: u64,
     pending: Vec<Job>,
@@ -356,6 +390,13 @@ impl Scheduler {
     fn new(sessions: usize) -> Self {
         assert!((1..=SLOTS).contains(&sessions));
         Self {
+            tuning: crate::tuning(),
+            #[cfg(test)]
+            mixed_pair: false,
+            #[cfg(test)]
+            continued_correction: false,
+            #[cfg(test)]
+            corrections: [false; SLOTS],
             slots: (0..sessions).map(|_| Slot::default()).collect(),
             clock: 0,
             pending: Vec::new(),
@@ -437,6 +478,10 @@ impl Scheduler {
     }
 
     fn release(&mut self, slot: usize) {
+        #[cfg(test)]
+        {
+            self.corrections[slot] = false;
+        }
         let s = &mut self.slots[slot];
         let mut a = s.active.take().unwrap();
         if a.job.state.load(Ordering::Relaxed) == STOP_STRING
@@ -508,7 +553,132 @@ impl Scheduler {
         }
     }
 
+    fn can_pair(&self, slots: &[usize]) -> bool {
+        if !self.tuning.pairs || slots.len() > SLOTS / 2 {
+            return false;
+        }
+        let mut grammar = false;
+        for &slot in slots {
+            let a = self.slots[slot].active.as_ref().unwrap();
+            if a.remaining() < 2 {
+                return false;
+            }
+            if let Some(state) = &a.job.request.generation {
+                if !state.can_pair() {
+                    return false;
+                }
+                grammar = true;
+            }
+        }
+        grammar
+    }
+
+    fn prepare_masks(&mut self) {
+        if !self.tuning.parallel {
+            return;
+        }
+        let states: Vec<_> = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let a = s.active.as_mut()?;
+                a.last?;
+                Some((i, a.job.request.generation.as_mut()?.grammar_mut()?))
+            })
+            .collect();
+        if states.len() < 2 {
+            return;
+        }
+        // The GPU stays on this thread. An unavailable worker leaves the
+        // request on the normal lazy mask path.
+        let failures = std::thread::scope(|scope| {
+            let workers: Vec<_> = states
+                .into_iter()
+                .filter_map(|(i, g)| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || g.prepare_mask())
+                        .ok()
+                        .map(|worker| (i, worker))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|(i, worker)| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("mask worker failed")))
+                        .err()
+                        .map(|e| (i, e))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (i, e) in failures {
+            self.fail(i, &e);
+        }
+    }
+
+    fn pairs(&mut self, model: &mut impl Model, slots: &[usize], tokens: &[u32]) -> Result<()> {
+        let rows = model.stage(slots, tokens)?;
+        ensure!(rows.len() == slots.len(), "wrong verifier batch size");
+        let mut outcomes = Vec::with_capacity(rows.len());
+        let mut counts = Vec::with_capacity(rows.len());
+        for (index, (row, &slot)) in rows.into_iter().zip(slots).enumerate() {
+            let active = self.slots[slot].active.as_mut().unwrap();
+            // Move the private parser and RNG cursor into the transaction.
+            // Never consume an unverified proposal; failed rows discard the
+            // temporary state, and rejections advance by the correction only.
+            let mut pending = active.job.request.generation.take();
+            let result = row.resolve(|j, id| match &mut pending {
+                None => Ok(id),
+                Some(state) => model
+                    .select(state, 2 * index + j, id)
+                    .map(|(token, _)| token),
+            });
+            counts.push(result.as_ref().map_or(1, |ids| ids.len() as i32));
+            outcomes.push((pending, result));
+        }
+        model.commit(slots, &counts)?;
+        #[cfg(test)]
+        {
+            self.mixed_pair |= outcomes.iter().any(|(state, _)| state.is_none())
+                && outcomes.iter().any(|(state, _)| state.is_some());
+            for (&slot, (state, result)) in slots.iter().zip(&outcomes) {
+                self.corrections[slot] = state.is_some()
+                    && result
+                        .as_ref()
+                        .is_ok_and(|ids| ids.len() == 1 && ids[0] != EOS);
+            }
+        }
+        let accepted = counts.iter().filter(|&&n| n == 2).count();
+        self.slots[slots[0]]
+            .active
+            .as_ref()
+            .unwrap()
+            .job
+            .ticket
+            .speculation(slots.len(), accepted);
+        for (&slot, (pending, result)) in slots.iter().zip(outcomes) {
+            let active = self.slots[slot].active.as_mut().unwrap();
+            if active.job.cancelled() {
+                self.release(slot);
+            } else {
+                match result {
+                    Ok(ids) => {
+                        active.job.request.generation = pending;
+                        if active.emit(ids, None) {
+                            self.release(slot);
+                        }
+                    }
+                    Err(e) => self.fail(slot, &e),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode(&mut self, model: &mut impl Model) {
+        self.prepare_masks();
         let mut slots = Vec::with_capacity(SLOTS);
         let mut tokens = Vec::with_capacity(SLOTS);
         let mut remaining = Vec::with_capacity(SLOTS);
@@ -526,6 +696,21 @@ impl Scheduler {
                     a.remaining()
                 });
             }
+        }
+        if slots.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.continued_correction |= slots.iter().any(|&i| self.corrections[i]);
+        }
+        if self.can_pair(&slots) {
+            if let Err(e) = self.pairs(model, &slots, &tokens) {
+                for slot in slots {
+                    self.fail(slot, &e);
+                }
+            }
+            return;
         }
         if remaining.contains(&1) {
             remaining.fill(1);
@@ -620,6 +805,159 @@ impl Scheduler {
 }
 
 #[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::{
+        chat::Chat, generation::Controls, grammar::Grammar, tokenizer::Tekken, weights::Plan,
+    };
+    use serde_json::json;
+    use std::{env, path::PathBuf};
+
+    pub(super) fn case(tok: &Tekken, i: usize, temp: f64) -> Result<Request> {
+        let schema = json!({"type":"object","properties":{
+            "city":{"type":"string","enum":["Paris","Oslo","Berlin"]},
+            "numbers":{"type":"array","items":{"type":"integer","enum":[1,2,3]},"minItems":12,"maxItems":12}},
+            "required":["city","numbers"],"additionalProperties":false});
+        let mut body = json!({"messages":[{"role":"user","content":format!("Task {i}. Return Paris and 12 numbers, alternating 1, 2 and 3.")}],
+                            "chat_template_kwargs":{"enable_thinking":false}});
+        let fmt = json!({"type":"json_schema","json_schema":{"name":"visit","schema":schema,"strict":true}});
+        if i == 1 {
+            body["tools"] = json!([{"type":"function","function":{"name":"save_visit","strict":true,"parameters":schema}}]);
+            body["tool_choice"] = json!({"type":"function","function":{"name":"save_visit"}});
+        }
+        let chat: Chat = serde_json::from_value(body)?;
+        let mut ids = chat.encode(tok)?;
+        if i == 3 {
+            ids.splice(4..4, std::iter::repeat_n(1200, 2050));
+        }
+        let mut decoding = Decoding::new(Some(temp), Some(-71 + i as i64), Some(40), Some(0.9))?;
+        let limit = if i == 2 { 64 } else { 160 };
+        if i == 2 {
+            decoding.min_tokens = limit;
+        }
+        let grammar = Grammar::compile(tok, matches!(i, 0 | 3).then_some(&fmt), Some(&chat))?;
+        let generation = Controls::default().prepare(&ids, decoding, grammar, None)?;
+        Ok(Request {
+            prompt: Prompt {
+                ids: ids.into(),
+                cache_salt: Some(format!("test{i}")),
+            },
+            decoding,
+            generation,
+            limit,
+            score: false,
+        })
+    }
+
+    fn run_cases(
+        s: &mut Scheduler,
+        engine: &mut Engine,
+        tok: &Tekken,
+        n: usize,
+        temp: f64,
+        cache: bool,
+    ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
+        let (q, rx) = queue_for(4);
+        let mut outputs = Vec::new();
+        for i in 0..n {
+            let req = case(tok, i, temp)?;
+            let len = req.prompt.ids.len();
+            outputs.push((q.submit(req)?, len));
+        }
+        let metrics = q.metrics.clone();
+        drop(q);
+        let mut ids = vec![vec![]; n];
+        let mut done = vec![false; n];
+        while s.step(engine, &rx) {
+            for (i, (output, len)) in outputs.iter().enumerate() {
+                for chunk in output.rx.try_iter() {
+                    let chunk = chunk?;
+                    if cache {
+                        assert_eq!(chunk.cached_tokens, *len);
+                    }
+                    ids[i].extend(chunk.ids);
+                    done[i] = chunk.finished;
+                }
+            }
+        }
+        assert!(done.iter().all(|v| *v));
+        for (i, row) in ids.iter().enumerate() {
+            if i != 2 {
+                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
+            }
+            if i == 1 {
+                assert_eq!(row[0], crate::chat::TOOL_CALL);
+            }
+        }
+        let counters = metrics.render();
+        let value = |k: &str| {
+            counters
+                .lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        Ok((
+            ids,
+            value("vllm:spec_decode_num_draft_tokens_total "),
+            value("vllm:spec_decode_num_accepted_tokens_total "),
+        ))
+    }
+
+    #[test]
+    #[ignore = "requires exclusive GB10 access; loads the entire model"]
+    fn constrained_ids_match_single_step() -> Result<()> {
+        ensure!(
+            env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+            "require isolated GPU"
+        );
+        let dir = PathBuf::from(env::var_os("NANO_TEST_DIR").unwrap());
+        let tok = Tekken::load(&dir.join("tekken.json"))?;
+        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, 4)?;
+        let mut corrected = false;
+        for n in [1, 2, 4] {
+            for temp in [0., 0.7] {
+                let mut s = Scheduler::new(4);
+                let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
+                s.tuning.pairs = true;
+                let (actual, proposed, accepted) =
+                    run_cases(&mut s, &mut engine, &tok, n, temp, true)?;
+                assert_eq!(actual, reference, "cached batch {n} temperature {temp}");
+                if n == 4 {
+                    assert!(s.mixed_pair);
+                }
+                corrected |= s.continued_correction;
+                let mut cold = Scheduler::new(4);
+                cold.tuning.pairs = true;
+                cold.tuning.parallel = true;
+                engine.set_partial(true);
+                let (again, _, _) = run_cases(&mut cold, &mut engine, &tok, n, temp, false)?;
+                engine.set_partial(false);
+                assert_eq!(again, reference, "cold batch {n} temperature {temp}");
+                if n == 4 {
+                    assert!(cold.mixed_pair);
+                }
+                corrected |= cold.continued_correction;
+                assert!(proposed > 0);
+                if n == 1 {
+                    assert!(accepted > 0);
+                }
+                eprintln!(
+                    "width {n}, T={temp}: {} identical IDs, {accepted}/{proposed} accepted",
+                    actual.iter().map(Vec::len).sum::<usize>()
+                );
+            }
+        }
+        assert!(
+            corrected,
+            "no non-EOS correction followed by further decoding"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -642,6 +980,9 @@ mod tests {
 
     #[derive(Default)]
     struct Mock {
+        validate_grammar: bool,
+        staged: Vec<Staged>,
+        committed: Vec<i32>,
         prefills: Vec<(usize, usize, bool, usize)>,
         saved: [Checkpoints; SLOTS],
         copies: Vec<(usize, usize, usize)>,
@@ -651,12 +992,25 @@ mod tests {
     }
 
     impl Model for Mock {
+        fn stage(&mut self, slots: &[usize], _: &[u32]) -> Result<Vec<Staged>> {
+            assert_eq!(self.staged.len(), slots.len());
+            Ok(std::mem::take(&mut self.staged))
+        }
+        fn commit(&mut self, _: &[usize], counts: &[i32]) -> Result<()> {
+            self.committed = counts.to_vec();
+            ensure!(!self.fail_decode, "commit failed");
+            Ok(())
+        }
         fn select(
             &mut self,
-            _: &mut Generation,
+            state: &mut Generation,
             row: usize,
             original: u32,
         ) -> Result<(u32, Option<Selection>)> {
+            if self.validate_grammar {
+                state.grammar_mut().unwrap().advance(original)?;
+                return Ok((original, None));
+            }
             Ok((original + 1 + row as u32, None))
         }
 
@@ -700,6 +1054,228 @@ mod tests {
                 proposed,
             ))
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn raw_comparison_prompts_are_valid() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for i in 0..4 {
+            let mut req = super::gpu_tests::case(&tok, i, 0.7)?;
+            assert_eq!(req.generation.is_none(), i == 2);
+            if let Some(g) = req.generation.as_mut() {
+                assert!(g.can_pair());
+                g.grammar_mut().unwrap().mask()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn staged_errors_never_publish_the_invalid_prefix() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for fail in [false, true] {
+            let (q, rx) = queue();
+            let mut s = Scheduler::default();
+            s.tuning.pairs = true;
+            s.tuning.parallel = true;
+            let mut model = Mock::default();
+            let mut out = Vec::new();
+            for i in 0..3 {
+                let mut req = request(1200 + i, 1, 3);
+                if i != 1 {
+                    let g = crate::grammar::Grammar::compile(
+                        &tok,
+                        Some(&serde_json::json!({"type":"json_object"})),
+                        None,
+                    )?;
+                    req.generation = crate::generation::Controls::default().prepare(
+                        &req.prompt.ids,
+                        req.decoding,
+                        g,
+                        None,
+                    )?;
+                }
+                out.push(q.submit(req)?);
+                s.step(&mut model, &rx);
+                assert!(out[i as usize].rx.try_recv()?.is_ok());
+            }
+            model.staged = vec![
+                Staged {
+                    first: 1000,
+                    proposal: 1001,
+                    second: 2000,
+                },
+                Staged {
+                    first: 1001,
+                    proposal: 1001,
+                    second: EOS as i32,
+                },
+                Staged {
+                    first: 1002,
+                    proposal: 1007,
+                    second: -1,
+                },
+            ];
+            model.fail_decode = fail;
+            s.step(&mut model, &rx);
+            assert_eq!(model.committed, [2, 2, 1]);
+            assert!(out[2].rx.try_recv()?.is_err());
+            assert!(s.slots[2].cache.is_none());
+            if fail {
+                assert!(out[0].rx.try_recv()?.is_err());
+                assert!(out[1].rx.try_recv()?.is_err());
+                assert!(s.slots.iter().all(|slot| slot.cache.is_none()));
+            } else {
+                assert_eq!(out[0].rx.try_recv()??.ids, [1001, 2002]);
+                assert_eq!(out[1].rx.try_recv()??.ids, [1001, EOS]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pair_rejects_bad_targets_and_skips_unaccepted_rows() {
+        let row = Staged {
+            proposal: 1200,
+            first: 1200,
+            second: 1199,
+        };
+        assert_eq!(row.resolve(|_, t| Ok(t)).unwrap(), [1200, 1199]);
+        let broken = Staged { second: -2, ..row };
+        assert!(broken.resolve(|_, t| Ok(t)).is_err());
+        for token in [EOS, 1234] {
+            assert_eq!(
+                broken
+                    .resolve(|i, _| {
+                        assert_eq!(i, 0);
+                        Ok(token)
+                    })
+                    .unwrap(),
+                [token]
+            );
+        }
+        assert!(Staged { first: -1, ..row }.resolve(|_, t| Ok(t)).is_err());
+        assert_eq!(row.resolve(|i, t| Ok(t + i as u32)).unwrap(), [1200, 1200]);
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn invalid_second_grammar_token_publishes_neither_token() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let piece = |text: &str| -> Result<u32> {
+            let mut ids = Vec::new();
+            tok.encode(text, &mut ids)?;
+            assert_eq!(ids.len(), 1);
+            Ok(ids[0])
+        };
+        let mut req = request(piece("{")?, 1, 4);
+        let grammar = crate::grammar::Grammar::compile(
+            &tok,
+            Some(&serde_json::json!({"type":"json_object"})),
+            None,
+        )?;
+        req.generation = crate::generation::Controls::default().prepare(
+            &req.prompt.ids,
+            req.decoding,
+            grammar,
+            None,
+        )?;
+        let name = piece("\"")?;
+        let (q, rx) = queue();
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        let mut model = Mock {
+            validate_grammar: true,
+            staged: vec![Staged {
+                first: name as i32,
+                proposal: name,
+                second: EOS as i32,
+            }],
+            ..Mock::default()
+        };
+        let answer = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert_eq!(answer.rx.try_recv()??.ids, [piece("{")?]);
+        s.step(&mut model, &rx);
+        assert_eq!(model.committed, [1]);
+        let Err(error) = answer.rx.try_recv()? else {
+            panic!("invalid pair published")
+        };
+        assert!(error.to_string().contains("outside grammar"));
+        assert!(s.slots[0].cache.is_none());
+        assert!(answer.rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn constrained_pair_eligibility() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let format = serde_json::json!({"type":"json_object"});
+        let eligible =
+            |width: usize, limit: usize, penalty: f64, top: Option<usize>| -> Result<bool> {
+                let mut s = Scheduler::default();
+                s.tuning.pairs = true;
+                let (q, rx) = queue();
+                let mut pending = Vec::new();
+                let mut model = Mock::default();
+                for i in 0..width {
+                    let mut req = request(1200 + i as u32, 1, limit);
+                    if i == 0 {
+                        let c: crate::generation::Controls = serde_json::from_value(
+                            serde_json::json!({"frequency_penalty":penalty}),
+                        )?;
+                        let g = crate::grammar::Grammar::compile(&tok, Some(&format), None)?;
+                        req.generation = c.prepare(&req.prompt.ids, req.decoding, g, top)?;
+                    }
+                    pending.push(q.submit(req)?);
+                    s.step(&mut model, &rx);
+                }
+                Ok(s.can_pair(&(0..width).collect::<Vec<_>>()))
+            };
+        assert!(eligible(1, 3, 0., None)?);
+        assert!(eligible(4, 3, 0., None)?);
+        assert!(!eligible(5, 3, 0., None)?);
+        assert!(!eligible(2, 2, 0., None)?);
+        assert!(!eligible(2, 4, 0., Some(0))?);
+        assert!(!eligible(2, 4, 0.5, None)?);
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        let (q, rx) = queue();
+        let mut model = Mock::default();
+        let _plain = q.submit(request(1201, 1, 6))?;
+        s.step(&mut model, &rx);
+        assert!(!s.can_pair(&[0]));
+        // The mock increments the first ID; a real chat BOS would become EOS.
+        let mut structured = request(1203, 1, 6);
+        let grammar = crate::grammar::Grammar::compile(&tok, Some(&format), None)?;
+        structured.generation = crate::generation::Controls::default().prepare(
+            &structured.prompt.ids,
+            structured.decoding,
+            grammar,
+            None,
+        )?;
+        let _grammar = q.submit(structured)?;
+        s.step(&mut model, &rx);
+        assert!(s.can_pair(&[0, 1]));
+        let mut req = request(1202, 1, 6);
+        let controls: crate::generation::Controls =
+            serde_json::from_value(serde_json::json!({"logit_bias":{"2":2}}))?;
+        req.generation = controls.prepare(&req.prompt.ids, req.decoding, None, None)?;
+        let _biased = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert!(!s.can_pair(&[0, 1, 2]));
+        Ok(())
     }
 
     #[test]

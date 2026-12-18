@@ -6,6 +6,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Each engine process serves one model. Only aggregate durations are exported.
+pub(crate) struct DurationSummary(Mutex<(u64, u64)>);
+pub(crate) static PREFIX_COPY: DurationSummary = DurationSummary(Mutex::new((0, 0)));
+pub(crate) static CUDA_UPLOAD: DurationSummary = DurationSummary(Mutex::new((0, 0)));
+
+impl DurationSummary {
+    pub fn observe(&self, nanos: u64) {
+        let mut value = self.0.lock().unwrap();
+        value.0 += nanos;
+        value.1 += 1;
+    }
+
+    fn write(&self, out: &mut String, name: &str) {
+        let (ns, n) = *self.0.lock().unwrap();
+        writeln!(
+            out,
+            "# TYPE nosia_{name}_seconds summary\nnosia_{name}_seconds_sum {}\nnosia_{name}_seconds_count {n}",
+            ns as f64 / 1e9
+        ).unwrap();
+    }
+}
+
 const BOUNDS: [f64; 22] = [
     0., 0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.5, 1., 2., 5., 10., 20., 30., 60.,
     120., 240., 360., 600.,
@@ -109,6 +131,35 @@ impl Metrics {
             };
         }
         metric!(gauge, "nosia_sessions", s.sessions);
+        let settings = crate::tuning();
+        metric!(
+            gauge,
+            "nosia_prefix_snapshots_per_session",
+            settings.banks()
+        );
+        metric!(
+            gauge,
+            "nosia_prefix_snapshot_bytes_per_session",
+            settings.banks() * crate::engine::snapshot_bytes()
+        );
+        metric!(
+            gauge,
+            "nosia_constrained_mtp_enabled",
+            u8::from(settings.pairs)
+        );
+        metric!(
+            gauge,
+            "nosia_parallel_masks_enabled",
+            u8::from(settings.parallel)
+        );
+        metric!(
+            gauge,
+            "nosia_partial_top_k_enabled",
+            u8::from(settings.partial)
+        );
+        PREFIX_COPY.write(&mut out, "prefix_copy");
+        CUDA_UPLOAD.write(&mut out, "cuda_upload");
+        crate::grammar::write_metrics(&mut out);
         metric!(gauge, "nosia_context_tokens", CONTEXT);
         metric!(gauge, "nosia_kv_cache_used_tokens", used);
         metric!(gauge, "vllm:num_requests_waiting", s.waiting);
@@ -281,6 +332,27 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_separate_agent_timings() {
+        let metrics = Metrics::new(4);
+        let text = metrics.render();
+        for stage in [
+            "grammar_compile",
+            "grammar_mask",
+            "cuda_upload",
+            "prefix_copy",
+        ] {
+            for suffix in ["sum", "count"] {
+                assert!(
+                    text.contains(&format!("nosia_{stage}_seconds_{suffix} ")),
+                    "{stage}"
+                );
+            }
+        }
+        assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
+        assert!(text.contains("nosia_prefix_snapshot_bytes_per_session "));
+    }
 
     #[test]
     fn metrics_amortize_speculative_batch_intervals() {

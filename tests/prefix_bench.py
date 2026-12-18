@@ -8,6 +8,7 @@ Use NANO_BASE_URL and NANO_API_KEY_FILE as in nano_http.py. Switch servers
 between runs, keeping session count and model fixed. Timings are client wall
 time to first text and [DONE]; clone_seconds comes from the backend alone.
 gpu_process_mib is an idle sample after the run (null when unknown).
+Pass --gpu-pid with the host PID of the inference process on shared systems.
 """
 
 import argparse
@@ -26,6 +27,8 @@ INPUT = 500_000
 OUTPUT = 64
 BANKS = {"last-only": 2, "adaptive": 6}
 EDITS = {"90%": 450_000, "50%": 250_000, "10%": 50_000}
+# First prefill boundary at or past each fifth of the aligned 499712 IDs.
+ADAPTIVE_HITS = {"90%": 403_456, "50%": 202_752, "10%": 0}
 SNAPSHOTS = "nosia_prefix_snapshots_per_session"
 STORAGE = "nosia_prefix_snapshot_bytes_per_session"
 COPIES = "nosia_prefix_copy_seconds_count"
@@ -211,7 +214,7 @@ def validate_case(policy, name, case):
     else:
         # The first quintile can be beyond the 10% edit.
         require(
-            reuse <= EDITS[name] and reuse % 2048 == 0 and (reuse or name == "10%"),
+            reuse == ADAPTIVE_HITS[name],
             f"{name}: invalid adaptive checkpoint {reuse}",
         )
 
@@ -240,7 +243,8 @@ def benchmark(http, policy, *, verbose=False):
     # Descending positions: every prior same-salt prompt still matches the
     # original up to this edit. Defer fresh salts to avoid evicting the seed.
     for kind in ("warm", "cold"):
-        for name in EDITS:
+        # A fresh salt must miss even when the exact prompt is still resident.
+        for name in EDITS if kind == "warm" else reversed(EDITS):
             if verbose:
                 print(f"{policy}: {kind} {name}", file=sys.stderr)
             key = salt if kind == "warm" else secrets.token_hex(16)
@@ -318,7 +322,7 @@ def compare(last, adaptive):
     return summary
 
 
-def process_mib(rows):
+def process_mib(rows, requested_pid=None):
     # The benchmark assumes one local compute process. Don't attribute
     # unrelated allocations to the server if the PID is ambiguous.
     totals = {}
@@ -328,10 +332,12 @@ def process_mib(rows):
             totals[pid] = totals.get(pid, 0) + mib
     except ValueError:
         return None
+    if requested_pid is not None:
+        return totals.get(requested_pid)
     return next(iter(totals.values())) if len(totals) == 1 else None
 
 
-def gpu_memory(base):
+def gpu_memory(base, requested_pid=None):
     if urlsplit(base).hostname not in ("127.0.0.1", "::1", "localhost"):
         return None
     try:
@@ -345,7 +351,8 @@ def gpu_memory(base):
                 text=True,
                 timeout=10,
                 stderr=subprocess.DEVNULL,
-            )
+            ),
+            requested_pid,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -439,7 +446,7 @@ def self_test():
         test.assertEqual(len(set(salts[:5])), 1)
         test.assertEqual(len(set(salts)), 4)
         for i, index in enumerate((450000, 250000, 50000), 2):
-            test.assertEqual(prompts[i], prompts[i + 3])
+            test.assertEqual(prompts[i], prompts[9 - i])
             test.assertNotEqual(prompts[i][index], prompts[0][index])
             test.assertEqual(prompts[i][:index], prompts[0][:index])
             test.assertEqual(prompts[i][index + 1 :], prompts[0][index + 1 :])
@@ -453,6 +460,8 @@ def self_test():
     test.assertEqual(summary["extra_snapshot_bytes_per_session"], 400)
     test.assertEqual(summary["extra_snapshot_bytes_total"], 1600)
     test.assertEqual(process_mib("77, 1200\n77, 800\n"), 2000)
+    test.assertEqual(process_mib("77, 1200\n88, 400\n", 77), 1200)
+    test.assertIsNone(process_mib("88, 400\n", 77))
     for rows in ("", "77, [N/A]\n", "77, 100\n88, 120\n"):
         test.assertIsNone(process_mib(rows))
     for counter in (
@@ -480,6 +489,8 @@ def self_test():
         ("cases.10%.prompt_sha256", "different"),
         ("cases.10%.cold.usage.prompt_tokens_details.cached_tokens", 2048),
         ("cases.50%.warm.usage.prompt_tokens_details.cached_tokens", 2049),
+        ("cases.90%.warm.usage.prompt_tokens_details.cached_tokens", 2048),
+        ("cases.10%.warm.usage.prompt_tokens_details.cached_tokens", 2048),
         ("cases.50%.warm.usage.prompt_tokens_details.cached_tokens", 251904),
         ("cases.90%.cold.usage.completion_tokens", 63),
         ("cases.90%.cold.usage.total_tokens", 1),
@@ -521,6 +532,7 @@ def main():
         "--self-test", action="store_true", help="run offline validation tests"
     )
     parser.add_argument("--output", type=Path, help="also save JSON to a new file")
+    parser.add_argument("--gpu-pid", type=int, help="server PID on the GPU host")
     args = parser.parse_args()
     if args.self_test:
         if args.output:
@@ -535,7 +547,7 @@ def main():
         import nano_http
 
         result = benchmark(nano_http, args.policy, verbose=True)
-        result["gpu_process_mib"] = gpu_memory(nano_http.BASE)
+        result["gpu_process_mib"] = gpu_memory(nano_http.BASE, args.gpu_pid)
     data = json.dumps(result, indent=2, allow_nan=False)
     print(data)
     if args.output:

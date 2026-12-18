@@ -12,6 +12,15 @@ pub const SLOTS: usize = 8;
 pub const VERIFY: usize = 6;
 pub(crate) type Checkpoints = [usize; 6];
 
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Staged {
+    pub proposal: u32,
+    pub first: i32,
+    pub second: i32,
+}
+const _: () = assert!(size_of::<Staged>() == 12);
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoding {
     pub min_tokens: usize,
@@ -83,7 +92,9 @@ unsafe extern "C" {
         top: *const u64,
         context: usize,
         reserved: usize,
+        banks: i32,
     ) -> *const c_char;
+    fn nc_snapshot_bytes() -> usize;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
     #[cfg(test)]
@@ -142,6 +153,7 @@ unsafe extern "C" {
         to: usize,
         length: usize,
         n: usize,
+        ms: *mut f32,
     ) -> *const c_char;
     fn nc_checkpoints(
         handle: *mut c_void,
@@ -160,6 +172,13 @@ unsafe extern "C" {
         output: *mut u32,
         count: *mut i32,
         proposed: *mut i32,
+        staged: *mut Staged,
+    ) -> *const c_char;
+    fn nc_commit_pairs(
+        handle: *mut c_void,
+        size: usize,
+        slots: *const usize,
+        counts: *const i32,
     ) -> *const c_char;
     fn nc_close(handle: *mut c_void);
     #[cfg(test)]
@@ -172,6 +191,8 @@ unsafe extern "C" {
         bias: *const f32,
         history: *const u32,
         result: *mut crate::generation::Selection,
+        partial: bool,
+        upload_ns: *mut u64,
     ) -> *const c_char;
 }
 
@@ -224,7 +245,12 @@ fn check(error: *const c_char) -> Result<()> {
     Ok(())
 }
 
-pub struct Engine(*mut c_void);
+pub struct Engine(*mut c_void, bool);
+
+pub fn snapshot_bytes() -> usize {
+    // Size of the CUDA struct including any padding in this build.
+    unsafe { nc_snapshot_bytes() }
+}
 
 #[cfg(test)]
 pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
@@ -241,8 +267,13 @@ impl Drop for Engine {
 
 impl Engine {
     #[cfg(test)]
+    pub(crate) fn set_partial(&mut self, enabled: bool) {
+        self.1 = enabled;
+    }
+
+    #[cfg(test)]
     pub fn sampler_fixture() -> Result<Self> {
-        let mut engine = Self(ptr::null_mut());
+        let mut engine = Self(ptr::null_mut(), false);
         engine.prefer_token(2)?;
         Ok(engine)
     }
@@ -269,6 +300,7 @@ impl Engine {
             "invalid sampler buffers"
         );
         let mut result = crate::generation::Selection::default();
+        let mut upload_ns = 0;
         // The target row belongs to the immediately preceding engine call.
         // nc_select consumes all input buffers and returns the selected ID synchronously.
         unsafe {
@@ -280,7 +312,12 @@ impl Engine {
                 bias.map_or(ptr::null(), <[f32]>::as_ptr),
                 history.map_or(ptr::null(), <[u32]>::as_ptr),
                 &mut result,
+                self.1,
+                &mut upload_ns,
             ))?;
+        }
+        if mask.is_some() || bias.is_some() || history.is_some() {
+            crate::metrics::CUDA_UPLOAD.observe(upload_ns);
         }
         Ok(result)
     }
@@ -319,7 +356,7 @@ impl Engine {
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
         );
-        let mut engine = Self(ptr::null_mut());
+        let mut engine = Self(ptr::null_mut(), crate::tuning().partial);
         // nc_open copies the host descriptors. nc_copy consumes the borrowed
         // staging buffer synchronously, including on the last chunk.
         unsafe {
@@ -330,6 +367,7 @@ impl Engine {
                 plan.model.as_ptr(),
                 crate::CONTEXT,
                 reserved,
+                crate::tuning().banks() as i32,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
@@ -346,7 +384,12 @@ impl Engine {
         length: usize,
         n: usize,
     ) -> Result<()> {
-        unsafe { check(nc_clone_prefix(self.0, from, to, length, n)) }
+        let mut ms = 0.0;
+        unsafe {
+            check(nc_clone_prefix(self.0, from, to, length, n, &mut ms))?;
+        }
+        crate::metrics::PREFIX_COPY.observe((ms as f64 * 1_000_000.0) as u64);
+        Ok(())
     }
 
     pub(crate) fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
@@ -413,6 +456,43 @@ impl Engine {
         Ok(self.decode_measured(slots, tokens, remaining)?.0)
     }
 
+    pub(crate) fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
+        let n = slots.len();
+        ensure!(
+            (1..=SLOTS / 2).contains(&n) && n == tokens.len(),
+            "invalid verifier width"
+        );
+        let mut rows = vec![Staged::default(); n];
+        // nc_decode computes two target rows per slot; nc_commit_pairs must
+        // follow before the next engine step. Only nc_select may intervene.
+        unsafe {
+            check(nc_decode(
+                self.0,
+                n,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                [2; SLOTS].as_ptr(),
+                ptr::null_mut(),
+                [0; SLOTS].as_mut_ptr(),
+                &mut 0,
+                rows.as_mut_ptr(),
+            ))?;
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn commit_pairs(&mut self, slots: &[usize], counts: &[i32]) -> Result<()> {
+        ensure!(slots.len() == counts.len(), "missing verifier lengths");
+        unsafe {
+            check(nc_commit_pairs(
+                self.0,
+                slots.len(),
+                slots.as_ptr(),
+                counts.as_ptr(),
+            ))
+        }
+    }
+
     pub fn decode_measured(
         &mut self,
         slots: &[usize],
@@ -438,6 +518,7 @@ impl Engine {
                 out.as_mut_ptr(),
                 counts.as_mut_ptr(),
                 &mut proposed,
+                ptr::null_mut(),
             ))?;
         }
         let mut groups = Vec::with_capacity(n);

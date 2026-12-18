@@ -17,6 +17,11 @@ for future releases depend on measurements on that hardware.
 
 ## 7.4 — Faster agents
 
+The candidate includes [independent switches](README.md#agent-performance-options)
+and keeps the 7.3 algorithms by default. Qualification requires fixed-seed
+equivalence and repeated performance gains on an idle GB10. The isolated
+HTTP comparisons and raw-token tests are described in the README.
+
 - Measure grammar compilation time, mask computation, CUDA transfers and
   time to first token separately. Cache immutable compiled grammars within
   a memory budget. Keep parser state private to each request.

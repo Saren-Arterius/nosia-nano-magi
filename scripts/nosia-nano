@@ -2,10 +2,10 @@
 set -euo pipefail
 dir=$(dirname "$(realpath "$0")")
 case ${1:-} in
-    --version|-V) echo 'nosia-nano 7.3.0'; exit ;;
+    --version|-V) echo 'nosia-nano 7.4.0'; exit ;;
     ''|--help|-h)
         cat <<'EOF'
-Nosia Nano 7.3.0 — NemoChonk Nano on DGX Spark GB10
+Nosia Nano 7.4.0 — NemoChonk Nano on DGX Spark GB10
 Usage: nosia-nano COMMAND
   inspect                         Validate checkpoint headers
   encode PROMPT                   Print token IDs as JSON

@@ -35,7 +35,7 @@ __global__ void reference(Reference *ws, const float *logits, Options opt, sampl
 
 // Host latency includes the synchronizing result copy. Alternate which path
 // runs first, replaying the same seed and position for each pair.
-void benchmark(void *scratch, const float *scores, Options opt) {
+void benchmark(void *scratch, const float *scores, Options opt, const uint32_t *mask) {
     const char *enabled = std::getenv("NANO_BENCH_TOP_K");
     if (!enabled || std::strcmp(enabled, "1"))
         return;
@@ -52,7 +52,7 @@ void benchmark(void *scratch, const float *scores, Options opt) {
             for (int j = 0; j < 2; ++j) {
                 int partial = (i + j) % 2;
                 auto start = Clock::now();
-                auto error = advanced::select(scratch, bytes, scores, opt, nullptr, nullptr,
+                auto error = advanced::select(scratch, bytes, scores, opt, mask, nullptr,
                                               nullptr, &results[partial], partial);
                 std::chrono::duration<double, std::micro> elapsed = Clock::now() - start;
                 assert(!error);
@@ -63,9 +63,10 @@ void benchmark(void *scratch, const float *scores, Options opt) {
         }
         for (auto &row : us)
             std::sort(row, row + repeats);
-        std::printf("Advanced k=%d T=0.7 p=0.9 dense, no uploads/logprobs (%d warmups, %d runs): "
+        std::printf("Advanced k=%d T=0.7 p=0.9 %s, no logprobs (%d warmups, %d runs): "
                     "min/median/max us full %.1f/%.1f/%.1f partial %.1f/%.1f/%.1f\n",
-                    k, warmups, repeats, us[0][0], us[0][repeats / 2], us[0][repeats - 1],
+                    k, mask ? "dense mask" : "unmasked", warmups, repeats,
+                    us[0][0], us[0][repeats / 2], us[0][repeats - 1],
                     us[1][0], us[1][repeats / 2], us[1][repeats - 1]);
     }
 }
@@ -319,7 +320,13 @@ int main() {
     }
     opt = replay;
     assert(parity(true) == token);
-    benchmark(scratch, scores, defaults);
+    benchmark(scratch, scores, defaults, nullptr);
+    std::fill(mask.begin(), mask.end(), UINT32_MAX);
+    mask[1023 / 32] &= ~(1u << (1023 % 32));
+    opt.top_n = 20;
+    parity(true, mask.data());
+    assert(result.ids[0] == 1024 && result.ids[1] == last);
+    benchmark(scratch, scores, defaults, mask.data());
 
     // Fail closed on empty masks, invalid originals and broken scores,
     // including errors outside the eligible set. Scratch remains reusable.

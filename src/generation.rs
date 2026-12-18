@@ -209,6 +209,14 @@ pub struct Generation {
 }
 
 impl Generation {
+    pub fn can_pair(&self) -> bool {
+        self.grammar.is_some() && self.history.is_none() && self.options.top_n < 0
+    }
+
+    pub fn grammar_mut(&mut self) -> Option<&mut Grammar> {
+        self.grammar.as_mut()
+    }
+
     // Keep the 7.2.2 prediction when only inspecting logprobs. Otherwise the
     // normal head still checks routing and logits, but skip its random draw.
     pub fn target(&self, decoding: Decoding) -> Decoding {

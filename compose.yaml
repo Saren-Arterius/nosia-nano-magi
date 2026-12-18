@@ -7,7 +7,7 @@ x-read-only-file: &file
 
 services:
   nano:
-    image: nosia-nano:7.3.0-${NANO_PROFILE:-512k}
+    image: nosia-nano:7.4.0-${NANO_PROFILE:-512k}
     platform: linux/arm64
     build:
       context: .
@@ -22,6 +22,11 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       - NANO_SESSIONS
+      - NANO_GRAMMAR_CACHE_MIB
+      - NANO_PARALLEL_MASKS
+      - NANO_PARTIAL_TOP_K
+      - NANO_CONSTRAINED_MTP
+      - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key
     ports:
       - "127.0.0.1:${NANO_PORT:-8888}:18765"

@@ -48,7 +48,7 @@ struct File<'a> {
 
 type Ids = HashMap<Arc<[u8]>, u32>;
 
-fn grammar_cache_bytes(value: Option<&OsStr>) -> Result<usize> {
+pub(crate) fn grammar_cache_bytes(value: Option<&OsStr>) -> Result<usize> {
     let Some(value) = value else { return Ok(0) };
     let mib = value
         .to_str()

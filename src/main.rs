@@ -39,6 +39,7 @@ struct Tuning {
     partial: bool,
     parallel: bool,
     last_only: bool,
+    grammar_cache_mib: usize,
 }
 
 static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
@@ -55,6 +56,11 @@ impl Tuning {
             _ => bail!("expected 0 or 1 for {name}"),
         };
         Ok(Self {
+            grammar_cache_mib: tokenizer::grammar_cache_bytes(
+                read("NANO_GRAMMAR_CACHE_MIB")
+                    .as_deref()
+                    .map(std::ffi::OsStr::new),
+            )? >> 20,
             pairs: flag("NANO_CONSTRAINED_MTP")?,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,

@@ -132,6 +132,7 @@ impl Metrics {
         }
         metric!(gauge, "nosia_sessions", s.sessions);
         let settings = crate::tuning();
+        metric!(gauge, "nosia_grammar_cache_mib", settings.grammar_cache_mib);
         metric!(
             gauge,
             "nosia_prefix_snapshots_per_session",
@@ -335,6 +336,11 @@ mod tests {
 
     #[test]
     fn reports_separate_agent_timings() {
+        assert!(
+            Metrics::new(1)
+                .render()
+                .contains("\nnosia_grammar_cache_mib ")
+        );
         let metrics = Metrics::new(4);
         let text = metrics.render();
         for stage in [

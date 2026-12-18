@@ -1,8 +1,8 @@
 """Measure an otherwise idle Nosia Nano server. Use the same script for both runs.
 
     python3 tests/performance.py --output ref.json --commit SHA --label 7.3 --repeats 5
-    python3 tests/performance.py --output new.json --commit SHA --label candidate
-    python3 tests/performance.py --compare ref.json new.json --target schema
+    python3 tests/performance.py --output new.json --commit SHA --label candidate --variant pairs
+    python3 tests/performance.py --compare ref.json new.json --target schema --variant pairs
 
 Live mode uses NANO_BASE_URL and requires NANO_API_KEY_FILE. The API cannot
 identify the build or weights. NANO_BENCH_TOOLCHAIN, NANO_BENCH_CHECKPOINT and
@@ -159,6 +159,39 @@ def workloads(http, context):
     return specs, cold
 
 
+REFERENCE = "Nosia Nano 7.3.0"
+VARIANTS = {
+    "default": {},
+    "pairs": {"nosia_constrained_mtp_enabled": 1},
+    "partial": {"nosia_partial_top_k_enabled": 1},
+    "parallel": {"nosia_parallel_masks_enabled": 1},
+    "cache": {"nosia_grammar_cache_mib": 32},
+    "fast-top-k": {"nosia_fast_top_k_enabled": 1},
+}
+REQUIRED = set().union(
+    *(VARIANTS[k] for k in ("pairs", "partial", "parallel", "cache"))
+)
+
+
+def verify_switches(version, switches, variant):
+    require(variant in VARIANTS, "unknown variant")
+    if version == REFERENCE:
+        require(not switches and variant == "default", "unexpected switches on 7.3.0")
+        return
+    require(REQUIRED <= switches.keys(), "missing performance switches")
+    for key, value in switches.items():
+        require(
+            (key.endswith("_enabled") or key == "nosia_grammar_cache_mib")
+            and type(value) is int
+            and value in (0, 1, 32),
+            "invalid performance switch",
+        )
+    require(
+        {k: v for k, v in switches.items() if v} == VARIANTS[variant],
+        "declared variant differs from observed performance switches",
+    )
+
+
 # Only require counters shared by 7.3 and newer. Timing sums are in seconds.
 GAUGES = {
     "context": "nosia_context_tokens",
@@ -212,8 +245,15 @@ def metrics(http):
                 require(name not in samples, f"duplicate metric: {name}")
                 samples[name] = value
     # 7.3 has six fixed snapshot banks and no gauge. Newer builds can vary it.
-    samples.setdefault(GAUGES["snapshots_per_session"], "6")
-    stats = {}
+    switches = {
+        k: int(v)
+        for k, v in samples.items()
+        if k.startswith("nosia_")
+        and (k.endswith("_enabled") or k == "nosia_grammar_cache_mib")
+    }
+    if not switches:
+        samples.setdefault(GAUGES["snapshots_per_session"], "6")
+    stats = {"switches": switches}
     for key, name in METRICS.items():
         require(name in samples, f"missing metric: {name}")
         value = (float if key in TIMERS else int)(samples[name])
@@ -325,6 +365,7 @@ def measure(http, name, spec, cold, before, clock):
         raw = response.read()
     wall = clock() - start
     after = metrics(http)
+    require(after["switches"] == before["switches"], "switches changed during run")
     data = json.loads(raw)
     require(
         data["model"] == MODEL and len(data["choices"]) == 1, "wrong model or choices"
@@ -382,7 +423,16 @@ def parity(name, left, right):
     )
 
 
-def benchmark(http, label, commit, repeats, *, clock=time.perf_counter, verbose=False):
+def benchmark(
+    http,
+    label,
+    commit,
+    repeats,
+    *,
+    variant="default",
+    clock=time.perf_counter,
+    verbose=False,
+):
     check_run(label, commit, repeats)
     check_auth(http)
     before = metrics(http)
@@ -390,9 +440,10 @@ def benchmark(http, label, commit, repeats, *, clock=time.perf_counter, verbose=
     with http.send(http.BASE.removesuffix("/v1") + "/version") as response:
         version = json.load(response)
     require(version["engine"] == "nosia-nano", "wrong engine")
+    verify_switches(version["version"], before["switches"], variant)
     specs, cold = workloads(http, before["context"])
     settings = {
-        "protocol": 1,
+        "protocol": 2,
         "toolchain": os.environ.get(
             "NANO_BENCH_TOOLCHAIN", "Rust 1.100.0, CUDA 13.0.2"
         ),
@@ -426,6 +477,8 @@ def benchmark(http, label, commit, repeats, *, clock=time.perf_counter, verbose=
         "label": label,
         "commit": commit,
         "version": version["version"],
+        "variant": variant,
+        "switches": before["switches"],
         "settings": settings,
         "warmup": warmup,
         "series": [
@@ -446,7 +499,8 @@ def validate(report, salts):
         "invalid version",
     )
     check_profile(settings)
-    require(settings["protocol"] == 1, "unsupported performance report")
+    require(settings["protocol"] == 2, "unsupported performance report")
+    verify_switches(report["version"], report["switches"], report["variant"])
     for k in ("checkpoint", "flags", "toolchain"):
         require(isinstance(settings[k], str) and settings[k].strip(), f"missing {k}")
     specs = settings["workloads"]
@@ -504,7 +558,9 @@ def summarize(series, name):
     }
 
 
-def compare(ref, new, targets=None):
+def compare(ref, new, targets=None, variant="default"):
+    require(ref["version"] == REFERENCE, "reference must be Nosia Nano 7.3.0")
+    require(new["variant"] == variant, "different variant under test")
     targets = targets or CASES
     require(set(targets) <= set(CASES), "unknown target")
     salts = set()
@@ -549,8 +605,12 @@ def compare(ref, new, targets=None):
         "verdict": "inconclusive" if reasons else "pass",
         "reasons": reasons,
         "targets": list(targets),
-        "reference": {k: ref[k] for k in ("label", "commit", "version")},
-        "candidate": {k: new[k] for k in ("label", "commit", "version")},
+        "reference": {
+            k: ref[k] for k in ("label", "commit", "version", "switches", "variant")
+        },
+        "candidate": {
+            k: new[k] for k in ("label", "commit", "version", "switches", "variant")
+        },
         "repeats": ref["settings"]["repeats"],
         "workloads": matched,
         "series": series,
@@ -590,8 +650,14 @@ def self_test():
         ):
             stats[f"vllm:{name}_seconds_sum"] = 10
             stats[f"vllm:{name}_seconds_count"] = 2
-        if candidate:  # Additional 7.4 metrics must be harmless.
+        if candidate:
             stats["nosia_prefix_snapshots_per_session"] = 6
+            stats["nosia_constrained_mtp_enabled"] = int(fault == "hidden pairs")
+            stats["nosia_parallel_masks_enabled"] = 0
+            stats["nosia_partial_top_k_enabled"] = 0
+            stats["nosia_grammar_cache_mib"] = 0
+            if fault == "missing switch":
+                del stats["nosia_parallel_masks_enabled"]
         calls = []
         probes = []
         now = 0
@@ -731,6 +797,19 @@ def self_test():
     test.assertEqual(first["code"]["candidate"]["mtp_acceptance"], 0.5)
     test.assertEqual(first["prose"]["gain_pct"], 100)
     test.assertEqual(ref["settings"].get("snapshots_per_session"), 6)
+    with test.assertRaisesRegex(ValueError, "7.3.0"):
+        compare(dict(ref, version="Nosia Nano 7.4.0"), new)
+    for fault in ("hidden pairs", "missing switch"):
+        with test.assertRaises(ValueError, msg=fault):
+            run(True, fault=fault)
+    with test.assertRaises(ValueError):
+        compare(ref, dict(new, switches={"nosia_constrained_mtp_enabled": 1}))
+    declared = deepcopy(new)
+    declared["variant"] = "pairs"
+    declared["switches"].update(VARIANTS["pairs"])
+    with test.assertRaises(ValueError):
+        compare(ref, declared)
+    test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
 
     for fault in (
         "public",
@@ -826,6 +905,7 @@ def main():
     mode.add_argument("--output", type=Path, help="write a new live report")
     parser.add_argument("--commit")
     parser.add_argument("--label")
+    parser.add_argument("--variant", choices=VARIANTS, default="default")
     parser.add_argument("--repeats", type=int)
     parser.add_argument(
         "--target",
@@ -845,7 +925,7 @@ def main():
     try:
         if args.compare:
             ref, new = (json.loads(path.read_text()) for path in args.compare)
-            summary = compare(ref, new, args.target)
+            summary = compare(ref, new, args.target, variant=args.variant)
             print(json.dumps(summary, indent=2, allow_nan=False))
             return int(summary["verdict"] != "pass")
         if not args.commit or not args.label:
@@ -858,7 +938,14 @@ def main():
         # Offline comparisons and tests never load credentials.
         import nano_http
 
-        report = benchmark(nano_http, args.label, args.commit, repeats, verbose=True)
+        report = benchmark(
+            nano_http,
+            args.label,
+            args.commit,
+            repeats,
+            variant=args.variant,
+            verbose=True,
+        )
         data = json.dumps(report, indent=2, allow_nan=False)
         with args.output.open("x") as out:
             print(data, file=out)

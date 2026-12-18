@@ -51,12 +51,16 @@ __device__ inline float max16(float x, unsigned mask) {
 
 // Summarize contiguous groups of 256 and 16 in the existing row scratch.
 // Each group is represented by its best score; earlier groups win ties.
-__global__ void maxima(Filters *ws, const float *logits) {
+// The advanced sampler supplies one already-masked row in keys[0]. Keep
+// that row intact for the draw and logprob denominator, using keys[1] instead.
+template <bool Adjusted = false> __global__ void maxima(Filters *ws, const float *logits) {
     int row = blockIdx.y, group = blockIdx.x, t = threadIdx.x;
-    if (!ws->rows[row].options.filtered())
+    if (!Adjusted && !ws->rows[row].options.filtered())
         return;
     int id = group * 256 + t;
-    float x = filter_key(logits[row * VOCAB + id], id, ws->rows[row].mask_eos);
+    float x =
+        Adjusted ? logits[id] : filter_key(logits[row * VOCAB + id], id, ws->rows[row].mask_eos);
+    auto *summary = ws->keys[Adjusted ? 1 : row];
     __shared__ float peaks[fanout];
     x = max16(x, ~0u);
     if (!(t % fanout))
@@ -64,19 +68,19 @@ __global__ void maxima(Filters *ws, const float *logits) {
     __syncthreads();
     if (t < fanout) {
         float peak = peaks[t];
-        ws->keys[row][groups + group * fanout + t] = peak;
+        summary[groups + group * fanout + t] = peak;
         peak = max16(peak, 0xffffu);
         if (!t)
-            ws->keys[row][group] = peak;
+            summary[group] = peak;
     }
 }
 
 // A discarded group has 64 tokens ahead of it in 64 distinct groups.
 // Expand only the winning groups at each level: 1024 coarse maxima, then
 // 1024 fine maxima, then 1024 individual scores, irrespective of tie density.
-__global__ void rank(Filters *ws, const float *logits) {
+template <bool Adjusted = false> __global__ void rank(Filters *ws, const float *logits) {
     int row = blockIdx.x, t = threadIdx.x;
-    if (!ws->rows[row].options.filtered())
+    if (!Adjusted && !ws->rows[row].options.filtered())
         return;
     using Sort = cub::BlockRadixSort<float, 256, 4, int>;
     __shared__ typename Sort::TempStorage storage;
@@ -84,14 +88,16 @@ __global__ void rank(Filters *ws, const float *logits) {
     int base = 4 * t;
 #pragma unroll 1
     for (int level = 0; level < 3; ++level) {
-        auto *values = level == 2 ? logits + row * VOCAB : ws->keys[row] + level * groups;
+        auto *values =
+            level == 2 ? logits + row * VOCAB : ws->keys[Adjusted ? 1 : row] + level * groups;
         float keys[4];
         int ids[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int id = base + j;
             ids[j] = id;
-            keys[j] = level == 2 ? filter_key(values[id], id, ws->rows[row].mask_eos) : values[id];
+            keys[j] = !Adjusted && level == 2 ? filter_key(values[id], id, ws->rows[row].mask_eos)
+                                              : values[id];
         }
         Sort(storage).SortDescendingBlockedToStriped(keys, ids);
         if (level == 2) {

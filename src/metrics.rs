@@ -132,6 +132,11 @@ impl Metrics {
         }
         metric!(gauge, "nosia_sessions", s.sessions);
         let settings = crate::tuning();
+        metric!(
+            gauge,
+            "nosia_fused_prefill_enabled",
+            u8::from(settings.fused_prefill)
+        );
         metric!(gauge, "nosia_grammar_cache_mib", settings.grammar_cache_mib);
         metric!(
             gauge,

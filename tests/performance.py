@@ -167,6 +167,7 @@ VARIANTS = {
     "parallel": {"nosia_parallel_masks_enabled": 1},
     "cache": {"nosia_grammar_cache_mib": 32},
     "fast-top-k": {"nosia_fast_top_k_enabled": 1},
+    "fused-prefill": {"nosia_fused_prefill_enabled": 1},
 }
 REQUIRED = set().union(
     *(VARIANTS[k] for k in ("pairs", "partial", "parallel", "cache"))

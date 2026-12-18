@@ -285,7 +285,7 @@ struct Engine {
     cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
-    bool dense_only = false, fast_top_k = false;
+    bool dense_only = false, fast_top_k = false, fused_prefill = false;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
     int graph_set() const { return int(dense_only) + 2 * int(filter); }
@@ -636,6 +636,7 @@ struct Engine {
         static_assert(block || Capacity >= Batch);
         Gemm gemm{handle, prompt, n};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
+        const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
         embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
         for (int i = 0; i < 72; i++) {
@@ -691,7 +692,7 @@ struct Engine {
                 if (!i)
                     normalize(prompt->input);
                 width = D;
-                if (fast)
+                if (fast && (!i || !fuse))
                     gemm.quantize(D);
             } else {
                 normalize(r->x);
@@ -842,12 +843,12 @@ struct Engine {
                 // before the mixer modifies the residuals.
                 const auto *route =
                     i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
-                prompt_stream<<<n, 256>>>(r->streams, weight(w[2]), weight(w[3]), prompt->update,
-                                          l.kind == 'E' ? prompt->result : nullptr,
-                                          i < 71 ? weight(next.w[0]) : nullptr,
-                                          i < 71 ? weight(next.w[1]) : nullptr, prompt->input,
-                                          next.kind != 'M', route ? weight(route[8]) : nullptr,
-                                          route ? weight(route[9]) : nullptr, prompt->shortcut);
+                gemm.low_input = prepare_prompt_stream(
+                    n, r->streams, weight(w[2]), weight(w[3]), prompt->update,
+                    l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
+                    i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
+                    route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
+                    prompt->shortcut, fuse ? prompt->low : nullptr);
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -875,7 +876,7 @@ struct Engine {
 extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
-                               bool fast_top_k) {
+                               bool fast_top_k, bool fused_prefill) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -889,6 +890,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
         return "cannot allocate engine";
     e->bytes = bytes;
     e->fast_top_k = fast_top_k;
+    e->fused_prefill = fused_prefill;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1012,6 +1014,15 @@ static void release_graphs(Session &seq) {
             }
 }
 extern "C" int nc_variant(Engine *e) { return e->variant; }
+// Offline comparison only, between complete, cold sets of requests.
+extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill) {
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->fast_top_k = fast_top_k;
+    e->fused_prefill = fused_prefill;
+    return nullptr;
+}
 extern "C" const char *nc_pair_limit(Engine *e, int limit) {
     if (limit < 0 || limit > SLOTS / 2)
         return "invalid paired batch limit";

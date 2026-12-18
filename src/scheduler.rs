@@ -35,7 +35,7 @@ const OUTPUT_CAPACITY: usize = 64;
 
 pub struct Prompt {
     pub ids: Arc<[u32]>,
-    pub cache_salt: Option<String>,
+    pub cache_salt: Option<Arc<str>>,
     // Supplied only by the authenticated queue, never by the request body.
     pub client: Option<String>,
 }
@@ -83,6 +83,13 @@ pub struct Chunk {
 const OPEN: u8 = 0;
 const CANCELLED: u8 = 1;
 const STOP_STRING: u8 = 2;
+const OVERFLOW: u8 = 3;
+
+struct ChoiceState {
+    signal: AtomicU8,
+    // Either cancellation or admission takes the pending reservation, once.
+    queued: Mutex<Option<Permit>>,
+}
 
 #[derive(Debug)]
 pub struct ChoiceFailure {
@@ -99,19 +106,37 @@ impl std::error::Error for ChoiceFailure {}
 
 pub struct Output {
     pub rx: Receiver<Result<Chunk, ChoiceFailure>>,
-    states: Vec<Arc<AtomicU8>>,
+    states: Vec<Arc<ChoiceState>>,
 }
 
 impl Output {
     pub fn stop(&self, index: usize) {
-        self.states[index].store(STOP_STRING, Ordering::Relaxed);
+        self.states[index]
+            .signal
+            .store(STOP_STRING, Ordering::Relaxed);
+    }
+
+    pub fn check_delivery(&self, done: &[bool]) -> Result<()> {
+        for (index, state) in self.states.iter().enumerate() {
+            ensure!(
+                done[index] || state.signal.load(Ordering::Acquire) != OVERFLOW,
+                "generation interrupted: output queue full for choice {index}"
+            );
+        }
+        Ok(())
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
         for state in &self.states {
-            let _ = state.compare_exchange(OPEN, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = state.signal.compare_exchange(
+                OPEN,
+                CANCELLED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            state.queued.lock().unwrap().take();
         }
     }
 }
@@ -123,12 +148,30 @@ pub struct Job {
     interactive: bool,
     ticket: Ticket,
     tx: SyncSender<Result<Chunk, ChoiceFailure>>,
-    state: Arc<AtomicU8>,
+    state: Arc<ChoiceState>,
 }
 
 impl Job {
+    // Report saturation outside the channel: another choice may own a sender
+    // for a long time. Never block the GPU waiting for a slow HTTP worker.
+    fn send(&self, item: Result<Chunk, ChoiceFailure>) -> bool {
+        match self.tx.try_send(item) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(_)) => {
+                let _ = self.state.signal.compare_exchange(
+                    OPEN,
+                    OVERFLOW,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                false
+            }
+        }
+    }
+
     fn report_failure(&self, error: &anyhow::Error) {
-        let _ = self.tx.try_send(Err(ChoiceFailure {
+        self.send(Err(ChoiceFailure {
             index: self.index,
             message: format!("{error:#}"),
         }));
@@ -177,7 +220,7 @@ impl Job {
     }
 
     fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Relaxed) != OPEN || self.ticket.expired()
+        self.state.signal.load(Ordering::Acquire) != OPEN || self.ticket.expired()
     }
 }
 
@@ -189,8 +232,7 @@ struct Usage {
 
 type Limits = Arc<Mutex<HashMap<String, Usage>>>;
 
-// Keep the reservation on the job while pending or running. This includes
-// the interval between a disconnect and the next cancellation check.
+// Once admitted the running job retains its quota until its next release.
 struct Permit {
     limits: Limits,
     id: String,
@@ -294,24 +336,38 @@ impl Queue {
         self.submit_all(vec![request])
     }
 
-    // One channel message per HTTP request. A full input queue cannot
-    // leave a partially accepted set of choices behind.
+    #[cfg(test)]
     pub fn submit_all(&self, requests: Vec<Request>) -> Result<Output> {
+        self.submit_prepared(requests, |_| Ok(()))
+    }
+
+    // Charge first, prepare the independent parser states, then enqueue one
+    // message. A rejected request cannot leave partially accepted choices.
+    pub fn submit_prepared(
+        &self,
+        mut requests: Vec<Request>,
+        prepare: impl FnOnce(&mut [Request]) -> Result<()>,
+    ) -> Result<Output> {
         let n = requests.len();
         ensure!(n > 0 && n <= self.sessions.min(4), "invalid choice count");
         ensure!(!self.metrics.drain.active(), "server is draining");
         let permits = self.reserve(&requests)?;
+        prepare(&mut requests)?;
+        ensure!(!self.metrics.drain.active(), "server is draining");
         let (tx, rx) = sync_channel(OUTPUT_CAPACITY * n);
         let mut states = Vec::with_capacity(n);
         let mut jobs = Vec::with_capacity(n);
         for (index, (mut request, permit)) in requests.into_iter().zip(permits).enumerate() {
             request.prompt.client.clone_from(&self.client.id);
-            let state = Arc::new(AtomicU8::new(OPEN));
+            let state = Arc::new(ChoiceState {
+                signal: AtomicU8::new(OPEN),
+                queued: Mutex::new(permit),
+            });
             states.push(state.clone());
             jobs.push(Job {
                 index,
                 request,
-                _permit: permit,
+                _permit: None,
                 interactive: self.client.interactive,
                 ticket: self.metrics.enqueue(),
                 tx: tx.clone(),
@@ -387,7 +443,7 @@ impl Active {
             scores: std::mem::take(&mut self.scores),
             finished,
         };
-        if self.job.tx.try_send(Ok(chunk)).is_err() {
+        if !self.job.send(Ok(chunk)) {
             return true;
         }
         if finished {
@@ -635,6 +691,7 @@ impl Scheduler {
             cached,
         } = choice;
         let mut job = self.pending.remove(index);
+        job._permit = job.state.queued.lock().unwrap().take();
         job.ticket.admit(slot, cached);
         let scores = if job.request.score {
             vec![0.0; job.request.prompt.ids.len()]
@@ -661,7 +718,7 @@ impl Scheduler {
         }
         let s = &mut self.slots[slot];
         let mut a = s.active.take().unwrap();
-        if a.job.state.load(Ordering::Relaxed) == STOP_STRING
+        if a.job.state.signal.load(Ordering::Relaxed) == STOP_STRING
             && matches!(a.job.ticket.outcome, Outcome::Cancelled)
         {
             a.job.ticket.outcome = Outcome::Completed;
@@ -685,6 +742,10 @@ impl Scheduler {
     fn prefill(&mut self, model: &mut impl Model, slot: usize) {
         let s = &mut self.slots[slot];
         let a = s.active.as_mut().unwrap();
+        if a.job.cancelled() {
+            self.release(slot);
+            return;
+        }
         let end = prefill_end(a.start, a.job.request.prompt.ids.len());
         let started = Instant::now();
         let result = model.prefill(slot, a).and_then(|first| {
@@ -1022,7 +1083,7 @@ mod gpu_tests {
         Ok(Request {
             prompt: Prompt {
                 ids: ids.into(),
-                cache_salt: Some(format!("test{i}")),
+                cache_salt: Some(format!("test{i}").into()),
                 client: None,
             },
             decoding,
@@ -1166,7 +1227,7 @@ mod tests {
     fn prompt(ids: Vec<u32>, salt: Option<&str>) -> Prompt {
         Prompt {
             ids: ids.into(),
-            cache_salt: salt.map(str::to_owned),
+            cache_salt: salt.map(Arc::from),
             client: None,
         }
     }
@@ -1188,6 +1249,66 @@ mod tests {
             max_tokens: 20,
             interactive,
         }
+    }
+
+    #[test]
+    fn cancelled_input_releases_quota_before_scheduler_can_receive() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        let out = q.submit_all(vec![request(12, 4, 6), request(13, 4, 6)])?;
+        drop(out);
+        assert!(q.limits.lock().unwrap().is_empty());
+        let new = q.submit_all(vec![request(12, 4, 6), request(13, 4, 6)])?;
+        let mut s = Scheduler::new(1);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(m.prefills.len(), 1);
+        drop(new);
+        assert_eq!(q.limits.lock().unwrap()["busy"].requests, 1);
+        drop(s);
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_output_fails_before_emitting_another_choice() -> Result<()> {
+        for fail in [false, true] {
+            let (q, rx) = queue_for(2);
+            let out = q.submit_all(vec![request(12, 2, 10000), request(13, 2, 10000)])?;
+            let mut s = Scheduler::new(2);
+            let mut m = Mock::default();
+            for _ in 0..=OUTPUT_CAPACITY {
+                s.step(&mut m, &rx);
+            }
+            if !fail {
+                out.rx.try_recv()??;
+            }
+            m.fail_decode = fail;
+            s.step(&mut m, &rx);
+            assert!(out.check_delivery(&[false, false]).is_err());
+            assert!(out.check_delivery(&[true, true]).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quota_rejection_precedes_grammar_construction() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        assert!(
+            q.submit_prepared(vec![request(1, 10, 1), request(1, 10, 1)], |_| {
+                panic!("must not compile grammar before admission")
+            })
+            .is_err()
+        );
+        assert!(
+            q.submit_prepared(vec![request(1, 1, 1)], |_| {
+                Err(anyhow!("invalid grammar"))
+            })
+            .is_err()
+        );
+        assert!(rx.try_recv().is_err() && q.limits.lock().unwrap().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1267,7 +1388,7 @@ mod tests {
         let b = q.for_client(client("b", false));
         let submit = |q: &Queue, salt: &str, limit| {
             let mut r = request(77, 4, limit);
-            r.prompt.cache_salt = Some(salt.to_owned());
+            r.prompt.cache_salt = Some(salt.into());
             q.submit(r)
         };
         let mut s = Scheduler::new(4);

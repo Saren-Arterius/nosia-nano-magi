@@ -602,6 +602,7 @@ impl Request {
 
         let mut requests = Vec::with_capacity(n);
         let mut replies = Vec::with_capacity(n);
+        let salt = self.cache_salt.as_deref().map(Arc::<str>::from);
         let offset = echo.chars().count();
         for index in 0..n {
             // Choice zero reproduces the n=1 seed. An odd stride gives
@@ -610,24 +611,14 @@ impl Request {
             draw.seed = draw
                 .seed
                 .wrapping_add((index as u64).wrapping_mul(0x9e3779b97f4a7c15));
-            let grammar = Grammar::compile(
-                tok,
-                self.controls.response_format.as_ref(),
-                chat.then_some(&self.chat),
-            )?;
-            ensure!(
-                grammar.is_none() || (stops.is_empty() && !self.ignore_eos && min == 0),
-                "structured generation requires EOS, no stop strings and min_tokens=0"
-            );
-            let generation = self.controls.prepare(&ids, draw, grammar, top)?;
             requests.push(scheduler::Request {
                 prompt: scheduler::Prompt {
                     ids: ids.clone(),
-                    cache_salt: self.cache_salt.clone(),
+                    cache_salt: salt.clone(),
                     client: None,
                 },
                 decoding: draw,
-                generation,
+                generation: None,
                 limit,
                 score,
             });
@@ -642,7 +633,30 @@ impl Request {
             });
         }
         http.error_status = "503 Service Unavailable";
-        let output = queue.submit_all(requests)?;
+        let output = queue.submit_prepared(requests, |requests| {
+            http.error_status = "400 Bad Request";
+            let mut grammar = Grammar::compile(
+                tok,
+                self.controls.response_format.as_ref(),
+                chat.then_some(&self.chat),
+            )?;
+            ensure!(
+                grammar.is_none() || (stops.is_empty() && !self.ignore_eos && min == 0),
+                "structured generation requires EOS, no stop strings and min_tokens=0"
+            );
+            for (index, request) in requests.iter_mut().enumerate() {
+                let private = if index + 1 == n {
+                    grammar.take()
+                } else {
+                    grammar.clone()
+                };
+                request.generation = self
+                    .controls
+                    .prepare(&ids, request.decoding, private, top)?;
+            }
+            http.error_status = "503 Service Unavailable";
+            Ok(())
+        })?;
         http.error_status = "500 Internal Server Error";
         if self.stream {
             http.start_stream()?;
@@ -805,6 +819,7 @@ fn receive(
     let mut done = vec![false; n];
     let mut next_check = Instant::now() + PEER_CHECK;
     loop {
+        output.check_delivery(&done)?;
         let wait = next_check.saturating_duration_since(Instant::now());
         if wait.is_zero() {
             check_peer()?;

@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
 
 namespace advanced {
@@ -30,7 +29,7 @@ using sampling::Candidate;
 using sampling::blocks;
 
 // Row zero retains all adjusted scores in vocabulary order for the draw and
-// logprob normalizer. Partial selection borrows row one's keys for candidates.
+// logprob normalizer. Partial selection borrows row one's keys for group maxima.
 struct Scratch {
     sampling::Filters filters;
     uint32_t mask[VOCAB / 32], history[VOCAB];
@@ -95,31 +94,6 @@ __global__ void adjust(Scratch *ws, const float *logits, Options opt, const uint
         ws->partial[blockIdx.x] = best;
 }
 
-// Anything discarded already has `keep` tokens ahead of it in its own tile.
-// Both radix sorts are stable: load consecutive IDs in blocked order and
-// concatenate tile prefixes in vocabulary order to preserve the ID tiebreak.
-constexpr int max_partial = 64;
-__global__ void tile_candidates(sampling::Filters *f, int keep) {
-    static_assert(SLOTS >= 2 && sampling::tile == 256 * 4 && max_partial <= 256);
-    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
-    __shared__ typename Sort::TempStorage storage;
-    float keys[4];
-    int ids[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int id = blockIdx.x * sampling::tile + 4 * threadIdx.x + j;
-        keys[j] = f->keys[0][id];
-        ids[j] = id;
-    }
-    Sort(storage).SortDescendingBlockedToStriped(keys, ids);
-    int t = threadIdx.x;
-    if (t < keep) {
-        int i = blockIdx.x * keep + t;
-        f->keys[1][i] = keys[0];
-        f->ids[i] = ids[0];
-    }
-}
-
 __global__ void prepare(Scratch *ws, Options opt, bool filtered) {
     Candidate best = winner(ws->partial[threadIdx.x]);
     if (threadIdx.x)
@@ -150,6 +124,34 @@ __global__ void prepare(Scratch *ws, Options opt, bool filtered) {
         }
     }
     f.rows[0] = {{opt.seed, opt.temperature, 0, k, opt.top_p}, false};
+}
+
+// adjust already checked every score. With no logprobs, only the ranked
+// candidates can affect the draw. Recover each original Philox counter and
+// component from its vocabulary ID, independent of the candidate's rank.
+__global__ void draw_prefix(Scratch *ws, Options opt) {
+    if (!isfinite(ws->peak))
+        return;
+    constexpr int stride = blocks * 256;
+    int rank = threadIdx.x;
+    Candidate best{-INFINITY, VOCAB};
+    if (rank < opt.top_k) {
+        int id = ws->filters.ranks[0][rank];
+        float value = ws->filters.sorted[0][rank];
+        auto cut = ws->filters.cuts[0];
+        if (isfinite(value) && (value > cut.score || (value == cut.score && id <= cut.id))) {
+            uint4 counter = make_uint4(id % stride, opt.position, 0, 0);
+            uint2 key = make_uint2(uint32_t(opt.seed), uint32_t(opt.seed >> 32));
+            uint4 r = curand_Philox4x32_10(counter, key);
+            int lane = id / stride;
+            unsigned bits = lane < 2 ? (lane == 0 ? r.x : r.y) : (lane == 2 ? r.z : r.w);
+            float score = fmaf(opt.temperature, sampling::gumbel(bits), value - ws->peak);
+            best = isfinite(score) ? Candidate{score, id} : Candidate{INFINITY, invalid};
+        }
+    }
+    best = winner(best);
+    if (!rank)
+        ws->result.token = best.id == VOCAB ? empty : best.id;
 }
 
 // Match sampling::draw's counter and lane mapping. Hard exclusions here use
@@ -267,33 +269,34 @@ inline const char *select(void *scratch, size_t bytes, const float *logits, Opti
     bool rank = filtered || opt.top_n > 0;
     // Reported alternatives may extend past the sampling cutoff.
     int keep = std::max(opt.top_k, opt.top_n);
-    bool compact = partial && rank && keep <= detail::max_partial;
+    bool compact = partial && rank && keep <= sampling::max_partial;
     detail::adjust<<<sampling::blocks, 256>>>(ws, logits, opt, mask ? ws->mask : nullptr,
                                               bias ? ws->bias : nullptr,
                                               history ? ws->history : nullptr, rank && !compact);
     auto &f = ws->filters;
-    if (rank) {
-        int count = VOCAB;
-        auto *keys = f.keys[0];
-        if (compact) {
-            detail::tile_candidates<<<sampling::tiles, 256>>>(&f, keep);
-            keys = f.keys[1];
-            count = sampling::tiles * keep;
-        }
+    if (compact) {
+        static_assert(SLOTS >= 2);
+        sampling::partial_top_k::maxima<true>
+            <<<sampling::partial_top_k::groups, 256>>>(&f, f.keys[0]);
+        sampling::partial_top_k::rank<true><<<1, 256>>>(&f, f.keys[0]);
+    } else if (rank) {
         size_t available = bytes - detail::offset;
         auto *temp = static_cast<char *>(scratch) + detail::offset;
-        rc = cub::DeviceRadixSort::SortPairsDescending(
-            temp, available, keys, f.sorted[0], f.ids, f.ranks[0], count, 0, 32, cudaStreamPerThread);
+        rc = cub::DeviceRadixSort::SortPairsDescending(temp, available, f.keys[0], f.sorted[0],
+                                                       f.ids, f.ranks[0], VOCAB, 0, 32,
+                                                       cudaStreamPerThread);
         if (rc != cudaSuccess)
             return cudaGetErrorString(rc);
     }
     detail::prepare<<<1, 256>>>(ws, opt, filtered);
     if (filtered) {
         if (opt.top_p < 1)
-            sampling::tile_mass<<<sampling::tiles, 256>>>(&f);
+            sampling::tile_mass<<<compact ? 1 : sampling::tiles, 256>>>(&f);
         sampling::find_cut<<<1, 256>>>(&f);
     }
-    if (draw || opt.top_n >= 0) {
+    if (compact && draw && opt.top_n < 0) {
+        detail::draw_prefix<<<1, 256>>>(ws, opt);
+    } else if (draw || opt.top_n >= 0) {
         detail::evaluate<<<sampling::blocks, 256>>>(ws, opt, draw, filtered);
         detail::finish<<<1, 256>>>(ws, opt, draw);
     }

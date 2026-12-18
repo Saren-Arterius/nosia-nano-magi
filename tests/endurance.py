@@ -179,6 +179,9 @@ def check_reply(agent, row):
     require(row["prompt_tokens"] > 0, "empty prompt")
     reason = row["finish"]
     if agent in ("schema", "tool"):
+        # Strict turns include EOS. A function also emits the tool marker,
+        # at least one name token and the arguments marker.
+        require(generated >= (5 if agent == "tool" else 2), "structured token count")
         require(reason == ("tool_calls" if agent == "tool" else "stop"), "bad finish")
         require(row["sha256"] == digest(canonical(EXPECTED)), "wrong structured output")
     else:
@@ -461,14 +464,25 @@ def check_request(row, expected, last):
     require(agent in AGENTS and count(row["index"]) == expected, "missing request")
     require(mode == workload(agent, expected), "wrong workload")
     check_reply(agent, row)
+    # Verified by chat::tests::endurance_edit_uses_a_real_checkpoint with
+    # the model's Tekken vocabulary and the exact non-thinking Chat template.
     if mode in ("fresh", "replay", "edited"):
-        require(row["prompt_tokens"] >= 32768, "short long-context request")
+        require(row["prompt_tokens"] == 45090, "unexpected tokenized long prompt")
     # Only an exact replay can use the final, possibly unaligned checkpoint.
     if row["cached_tokens"] < row["prompt_tokens"]:
         require(row["cached_tokens"] % BLOCK == 0, "unaligned partial cache hit")
     if mode == "edited":
-        require(row["cached_tokens"] < row["prompt_tokens"], "missing edit")
-    elif mode != "replay":
+        # The edit changes token 22545. The default planner retains 18432
+        # as the last usable checkpoint. Eviction causes a full miss.
+        require(row["cached_tokens"] in (0, 18432), "impossible edit checkpoint")
+    elif mode == "replay":
+        # No other prompt has used this salt. The complete original is
+        # either still available or was evicted by another client.
+        require(
+            row["cached_tokens"] in (0, row["prompt_tokens"]),
+            "expected exact replay or miss",
+        )
+    else:
         require(row["cached_tokens"] == 0, "fresh salt hit")
     start = count(row["start_ns"])
     latency = count(row["end_ns"]) - start
@@ -614,11 +628,6 @@ def summarize(lines):
             mode = "fresh" if row["mode"] == "replay" else row["mode"]
             tokens = row["prompt_tokens"]
             require(lengths.setdefault(mode, tokens) == tokens, "prompt length changed")
-            if mode == "edited":
-                require(
-                    row["cached_tokens"] < lengths["fresh"],
-                    "edit hit reaches end of source prompt",
-                )
             require(
                 tokens + LIMIT <= resources.first["stats"]["context"], "over context"
             )
@@ -1006,7 +1015,7 @@ def self_test():
 
         def entry(agent, index, start, end):
             mode = workload(agent, index)
-            tokens = 40000 if mode in ("fresh", "replay", "edited") else 40
+            tokens = 45090 if mode in ("fresh", "replay", "edited") else 40
             hit = {"replay": tokens, "edited": edit_hit}.get(mode, 0)
             stats["completed"] += 1
             stats["prompt_tokens"] += tokens
@@ -1082,16 +1091,39 @@ def self_test():
     with test.assertRaisesRegex(Invalid, "unaligned"):
         summarize(fixture(480, partial_replay))
 
+    def short_replay(event):
+        if event.get("mode") == "replay":
+            event["cached_tokens"] = 38912
+        if event.get("time_ns", 0) >= 360 * NS:
+            event["stats"]["cached_tokens"] -= 45090 - 38912
+            event["stats"]["computed"] += 45090 - 38912
+
+    with test.assertRaisesRegex(Invalid, "exact replay"):
+        summarize(fixture(480, short_replay))
+    for hit in (10240, 16384, 20480, 38912):
+        with test.assertRaisesRegex(Invalid, "edit checkpoint"):
+            summarize(fixture(480, edit_hit=hit))
+    for agent, minimum in (("schema", 2), ("tool", 5)):
+        with test.assertRaisesRegex(Invalid, "structured token count"):
+            check_reply(
+                agent,
+                dict(
+                    row,
+                    completion_tokens=minimum - 1,
+                    finish="tool_calls" if agent == "tool" else "stop",
+                ),
+            )
+
     def beyond_source(event):
         if event.get("mode") == "edited":
-            event.update(prompt_tokens=45000, cached_tokens=40960)
+            event.update(prompt_tokens=50090, cached_tokens=47104)
         if event.get("time_ns") == 480 * NS:
             stats = event["stats"]
             stats["prompt_tokens"] += 5000
-            stats["cached_tokens"] += 40960 - 18432
+            stats["cached_tokens"] += 47104 - 18432
             stats["computed"] = stats["prompt_tokens"] - stats["cached_tokens"]
 
-    with test.assertRaisesRegex(Invalid, "source prompt"):
+    with test.assertRaisesRegex(Invalid, "tokenized long prompt"):
         summarize(fixture(480, beyond_source))
     cold_edits = summarize(fixture(edit_hit=0))
     test.assertEqual(cold_edits["status"], "incomplete")
@@ -1319,7 +1351,7 @@ def self_test():
         simulated.now = end + (5_000_000 if not start else 0)
         if agent == "prose" and start:
             response.update(
-                prompt_tokens=40000, cached_tokens=40000 if start == NS else 0
+                prompt_tokens=45090, cached_tokens=45090 if start == NS else 0
             )
         return {**response, "end_ns": end}
 
@@ -1330,9 +1362,9 @@ def self_test():
         "stats": {
             **after["stats"],
             "completed": 12,
-            "computed": 40400,
-            "prompt_tokens": 80400,
-            "cached_tokens": 40000,
+            "computed": 45490,
+            "prompt_tokens": 90580,
+            "cached_tokens": 45090,
             "completion_tokens": 144,
         },
     }

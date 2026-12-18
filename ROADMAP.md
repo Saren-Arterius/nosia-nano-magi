@@ -82,6 +82,10 @@ profile is still required before comparing scores.
 7.8 adds [streaming agent tasks](README.md#agent-tasks) and offline fixtures.
 Run both protocols against the candidate before reporting model accuracy.
 
+7.9 adds [four-client endurance](README.md#four-client-endurance).
+The hardware gate requires a validated 24-hour trace. Offline fixtures and
+short runs exercise the collector and validator only.
+
 - Rerun the full SparkModelBench protocol for the candidate release. Keep
   historical receipts separate. Report the exact commit, profile, sampling
   settings, checkpoint, driver and toolchain with each measurement.

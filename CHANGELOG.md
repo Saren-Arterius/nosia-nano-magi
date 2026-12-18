@@ -1,5 +1,13 @@
 # Nosia Nano releases
 
+## 7.9.0 — Endurance candidate
+
+- Record four concurrent HTTP workloads and periodic server, GPU memory
+  and power readings. Recompute the report offline from timestamped JSONL.
+- Require 24 hours of measured four-way overlap, full long-prompt replays,
+  valid edited checkpoints and consistent counters. Short runs are labelled
+  separately. A full hardware run is still pending.
+
 ## 7.8.0 — Agent evaluation candidate
 
 - Check streamed lookup, invoice and recovery tasks on Chat and Responses.

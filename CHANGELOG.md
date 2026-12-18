@@ -19,6 +19,9 @@
   prefix and restore recurrent state on rejection before streaming.
 - Offer exact partial top-k selection for advanced sampling, concurrent
   mask preparation and a two-bank prefix policy for comparison.
+- Add opt-in hierarchical top-k for ordinary sampling, fused NVFP4 prefill
+  and native FP4 expert decoding. Compare against the original kernels
+  using the same seeds and prompts.
 - Export separate compilation, mask, control upload and prefix copy timings.
   Add fixed-seed token comparisons and a 500K checkpoint benchmark.
 - Existing deployments retain the 7.3 defaults. See the [startup

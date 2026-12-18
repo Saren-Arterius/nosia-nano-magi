@@ -168,10 +168,15 @@ VARIANTS = {
     "cache": {"nosia_grammar_cache_mib": 32},
     "fast-top-k": {"nosia_fast_top_k_enabled": 1},
     "fused-prefill": {"nosia_fused_prefill_enabled": 1},
+    "native-expert": {"nosia_native_expert_enabled": 1},
 }
-REQUIRED = set().union(
-    *(VARIANTS[k] for k in ("pairs", "partial", "parallel", "cache"))
-)
+VARIANTS["combined"] = {
+    key: value
+    for mode, flags in VARIANTS.items()
+    if mode != "parallel"
+    for key, value in flags.items()
+}
+REQUIRED = set().union(*VARIANTS.values())
 
 
 def verify_switches(version, switches, variant):
@@ -531,6 +536,11 @@ def validate(report, salts):
             )
             salts.add(salt)
             rates = validate_row(name, specs[name], row)
+            speculative = name != "schema" or report["variant"] in {"pairs", "combined"}
+            require(
+                (row["metrics"]["proposed"] > 0) == speculative,
+                f"{name}: unexpected MTP activity",
+            )
             require(
                 all(row[k] == value for k, value in rates.items()),
                 f"{name}: incorrect rate",
@@ -656,6 +666,10 @@ def self_test():
             stats["nosia_constrained_mtp_enabled"] = int(fault == "hidden pairs")
             stats["nosia_parallel_masks_enabled"] = 0
             stats["nosia_partial_top_k_enabled"] = 0
+            stats["nosia_fast_top_k_enabled"] = 0
+            stats["nosia_fused_prefill_enabled"] = 0
+            if fault != "missing native":
+                stats["nosia_native_expert_enabled"] = 0
             stats["nosia_grammar_cache_mib"] = 0
             if fault == "missing switch":
                 del stats["nosia_parallel_masks_enabled"]
@@ -739,7 +753,9 @@ def self_test():
             stats["vllm:prompt_tokens_total"] += size
             stats["vllm:generation_tokens_total"] += output
             stats["vllm:inter_token_latency_seconds_count"] += output - 1
-            if not schema or candidate:
+            if (not schema and fault != "missing MTP") or (
+                schema and fault == "unexpected MTP"
+            ):
                 stats["vllm:spec_decode_num_draft_tokens_total"] += 6
                 stats["vllm:spec_decode_num_accepted_tokens_total"] += 3
             if fault in stats:
@@ -800,7 +816,13 @@ def self_test():
     test.assertEqual(ref["settings"].get("snapshots_per_session"), 6)
     with test.assertRaisesRegex(ValueError, "7.3.0"):
         compare(dict(ref, version="Nosia Nano 7.4.0"), new)
-    for fault in ("hidden pairs", "missing switch"):
+    for fault in (
+        "hidden pairs",
+        "missing switch",
+        "missing native",
+        "missing MTP",
+        "unexpected MTP",
+    ):
         with test.assertRaises(ValueError, msg=fault):
             run(True, fault=fault)
     with test.assertRaises(ValueError):
@@ -810,7 +832,19 @@ def self_test():
     declared["switches"].update(VARIANTS["pairs"])
     with test.assertRaises(ValueError):
         compare(ref, declared)
+    with test.assertRaises(ValueError):
+        compare(ref, declared, variant="pairs")
+    for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
+        batch["schema"]["metrics"].update(proposed=6, accepted=3)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
+    for mode in ("native-expert", "combined"):
+        candidate = deepcopy(declared if mode == "combined" else new)
+        candidate["variant"] = mode
+        candidate["switches"].update(VARIANTS[mode])
+        test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
+        candidate["switches"]["nosia_native_expert_enabled"] = 0
+        with test.assertRaises(ValueError):
+            compare(ref, candidate, variant=mode)
 
     for fault in (
         "public",

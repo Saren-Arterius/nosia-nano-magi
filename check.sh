@@ -23,6 +23,7 @@ mkdir -p target
 export NANO_TEST_DIR="$MODEL_DIR" TEKKEN_JSON="$MODEL_DIR/tekken.json"
 cargo test --locked -- --include-ignored --skip gpu_tests::
 python3 tests/agents.py --self-test
+python3 tests/performance.py --self-test
 python3 tests/prefix_bench.py --self-test
 for test in test_block test_q8 test_select test_long test_low test_head test_sampling test_filter test_advanced test_cache test_pairs test_panel test_windows test_decode_attention; do
   "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" -lcublas -lcublasLt -o "target/$test"

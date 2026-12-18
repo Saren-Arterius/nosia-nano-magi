@@ -1019,7 +1019,26 @@ mod gpu_tests {
         for n in [1, 2, 4] {
             for temp in [0., 0.7] {
                 let mut s = Scheduler::new(4);
+                engine.set_trials(false, false)?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
+                if n == 4 && temp > 0. {
+                    for (fast, fused) in [(true, false), (false, true)] {
+                        engine.set_trials(fast, fused)?;
+                        let (ids, _, _) =
+                            run_cases(&mut Scheduler::new(4), &mut engine, &tok, n, temp, false)?;
+                        assert_eq!(
+                            ids, reference,
+                            "ordinary top-k={fast}, fused prefill={fused}"
+                        );
+                    }
+                    engine.set_trials(false, false)?;
+                    // The preceding runs replaced the physical prefix banks.
+                    s = Scheduler::new(4);
+                    assert_eq!(
+                        run_cases(&mut s, &mut engine, &tok, n, temp, false)?.0,
+                        reference
+                    );
+                }
                 s.tuning.pairs = true;
                 let (actual, proposed, accepted) =
                     run_cases(&mut s, &mut engine, &tok, n, temp, true)?;

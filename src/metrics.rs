@@ -147,6 +147,11 @@ impl Metrics {
         metric!(gauge, "nosia_draining", u8::from(self.drain.active()));
         metric!(counter, "nosia_quota_rejections_total", s.quota_rejections);
         let settings = crate::tuning();
+        metric!(
+            gauge,
+            "nosia_fused_prefill_enabled",
+            u8::from(settings.fused_prefill)
+        );
         metric!(gauge, "nosia_grammar_cache_mib", settings.grammar_cache_mib);
         metric!(
             gauge,

@@ -360,6 +360,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` to select tile prefixes before the stable GPU sort for the advanced sampler when `top_k` is at most 64. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
+| `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -508,7 +509,8 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `nosia_cuda_upload_seconds` | Summary of host time in mask, history and bias uploads per successful sampler call with uploads. |
 | `nosia_prefix_copy_seconds` | CUDA event time for cross-session K/V, index and snapshot copies; excludes allocation and host ID copying. |
 | `nosia_prefix_snapshots_per_session`, `nosia_prefix_snapshot_bytes_per_session` | Configured bank count and combined snapshot bytes per allocated slot. |
-| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled` | Process settings, 0 or 1. |
+| `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
+| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled` | Process settings, 0 or 1. |
 | `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
 
 Optional integration check: on an idle loopback server, set `NANO_BASE_URL`
@@ -643,8 +645,9 @@ four concurrent parser clients and compares every mask with a fresh parser.
 
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
-all four optimizations off, then restart with one option enabled. Use
-`--mode cache`, `pairs`, `parallel` or `partial` and a new output file.
+all optimizations off, then restart with one option enabled. Use
+`--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k` or
+`fused-prefill` and a new output file.
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

@@ -10,17 +10,17 @@ constexpr size_t LT_WORKSPACE = 32u << 20;
 constexpr size_t fp4_bytes(int rows, int k) {
     return size_t((rows + 127) / 128) * 128 * (k / 2 + k / 16);
 }
+inline Nvfp4 fp4_layout(uint8_t *dest, int rows, int k) {
+    return {dest, dest + size_t((rows + 127) / 128) * 128 * (k / 2)};
+}
 
 // cuBLASLt groups four adjacent E4M3 scales for each row in a 128 x 4 tile.
 // Multipliers put small weights and activations in the normal scale range.
 template <int Factor, bool MX, bool Activate>
-__global__ void quant_fp4(const BF *x, Nvfp4 out, int k, int blocks) {
-    int block = blockIdx.x * blockDim.x + threadIdx.x;
-    if (block >= blocks)
-        return;
+__device__ inline void pack_fp4_block(const BF *src, Nvfp4 out, int k, int block) {
     int row = block / (k / 16), col = block % (k / 16);
     alignas(16) BF v[16];
-    memcpy(v, __builtin_assume_aligned(x + block * 16, 16), sizeof(v));
+    memcpy(v, __builtin_assume_aligned(src, 16), sizeof(v));
     float peak = 0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -53,9 +53,16 @@ __global__ void quant_fp4(const BF *x, Nvfp4 out, int k, int blocks) {
     memcpy(__builtin_assume_aligned(out.values + block * 8, 8), bytes, sizeof(bytes));
 }
 
+template <int Factor, bool MX, bool Activate>
+__global__ void quant_fp4(const BF *x, Nvfp4 out, int k, int blocks) {
+    int block = blockIdx.x * blockDim.x + threadIdx.x;
+    if (block < blocks)
+        pack_fp4_block<Factor, MX, Activate>(x + block * 16, out, k, block);
+}
+
 template <int Factor, bool MX = false, bool Activate = false>
 Nvfp4 pack_fp4(const BF *x, uint8_t *dest, int rows, int k) {
-    Nvfp4 out{dest, dest + size_t((rows + 127) / 128) * 128 * (k / 2)};
+    auto out = fp4_layout(dest, rows, k);
     int blocks = rows * (k / 16);
     quant_fp4<Factor, MX, Activate><<<(blocks + 127) / 128, 128>>>(x, out, k, blocks);
     return out;

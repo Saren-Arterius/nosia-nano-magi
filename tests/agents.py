@@ -17,6 +17,8 @@ FLAGS = {
     "partial": "nosia_partial_top_k_enabled",
     "parallel": "nosia_parallel_masks_enabled",
     "pairs": "nosia_constrained_mtp_enabled",
+    "fast-top-k": "nosia_fast_top_k_enabled",
+    "fused-prefill": "nosia_fused_prefill_enabled",
 }
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
@@ -109,6 +111,7 @@ def sample(job):
 def run(mode, repeats):
     assert urlparse(BASE).hostname in ("127.0.0.1", "localhost", "::1")
     initial = metrics()
+    assert initial["nosia_grammar_cache_mib"] == (32 if mode == "cache" else 0)
     for key, name in FLAGS.items():
         assert initial[name] == (mode == key), f"unexpected {key} setting"
     assert initial["nosia_sessions"] >= 4

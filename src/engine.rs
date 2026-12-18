@@ -94,7 +94,10 @@ unsafe extern "C" {
         reserved: usize,
         banks: i32,
         fast_top_k: bool,
+        fused_prefill: bool,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_trials(handle: *mut c_void, fast_top_k: bool, fused_prefill: bool) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
@@ -268,6 +271,11 @@ impl Drop for Engine {
 
 impl Engine {
     #[cfg(test)]
+    pub(crate) fn set_trials(&mut self, fast_top_k: bool, fused_prefill: bool) -> Result<()> {
+        unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill)) }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_partial(&mut self, enabled: bool) {
         self.1 = enabled;
     }
@@ -370,6 +378,7 @@ impl Engine {
                 reserved,
                 crate::tuning().banks() as i32,
                 crate::tuning().fast_top_k,
+                crate::tuning().fused_prefill,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

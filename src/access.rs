@@ -60,6 +60,9 @@ impl Access {
             None => Ipv4Addr::LOCALHOST,
         };
         match (read("NANO_API_KEY_FILE"), read("NANO_CLIENT_KEYS_FILE")) {
+            // The clients Compose overlay explicitly clears the single-key
+            // default inherited from the Docker image.
+            (Some(single), Some(path)) if single.is_empty() => Self::scoped(bind, path.into()),
             (Some(_), Some(_)) => {
                 bail!("NANO_API_KEY_FILE and NANO_CLIENT_KEYS_FILE are mutually exclusive")
             }
@@ -449,6 +452,7 @@ mod tests {
         let access = Access::parse(|name| match name {
             "NANO_BIND" => Some("0.0.0.0".into()),
             "NANO_CLIENT_KEYS_FILE" => Some(dir.path().into_os_string()),
+            "NANO_API_KEY_FILE" => Some(OsString::new()),
             _ => None,
         })?;
         let infer = format!("Bearer {KEY}");

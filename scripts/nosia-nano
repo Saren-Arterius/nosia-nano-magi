@@ -13,7 +13,8 @@ Usage: nosia-nano COMMAND
   batch                           Read JSONL requests from stdin
   serve [PORT]                    OpenAI API (default: 127.0.0.1:18765)
   --version                       Print version
-Set NANO_BIND to an IPv4 address. Non-loopback binds require NANO_API_KEY_FILE.
+Set NANO_BIND to an IPv4 address. Network binds require NANO_API_KEY_FILE
+or NANO_CLIENT_KEYS_FILE. Set NANO_DRAIN_SECONDS for SIGTERM (default: 30).
 EOF
         exit ;;
     serve)

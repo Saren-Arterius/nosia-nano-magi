@@ -5,6 +5,17 @@ cd "$(dirname "$0")/.."
 export MODEL_DIR=${MODEL_DIR:-$HOME/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6}
 for profile in 270k 512k; do
     export NANO_PROFILE=$profile
+    NANO_CLIENT_KEYS_DIR=/tmp/example-clients docker compose -f compose.yaml -f compose.clients.yaml config --format json | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["nano"]
+assert service["environment"]["NANO_API_KEY_FILE"] == ""
+assert service["environment"]["NANO_CLIENT_KEYS_FILE"] == "/run/secrets/api-key/clients.json"
+assert len(service["volumes"]) == 8
+secret, = [v for v in service["volumes"] if v["target"] == "/run/secrets/api-key"]
+assert secret["source"] == "/tmp/example-clients" and secret["read_only"]
+assert not secret["bind"].get("create_host_path")
+assert service["stop_grace_period"] == "45s"
+'
     if [[ $profile == 270k ]]; then context=270336; else context=524288; fi
     docker compose -f compose.yaml config --format json | python3 -c '
 import json, sys

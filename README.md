@@ -151,7 +151,7 @@ and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
 before the API. Do not expose this service directly to the Internet.
 
 `docker compose logs -f nano` shows load time and session count. The public
-`GET /health` checks HTTP readiness after model load; it does not generate
+`GET /health` checks HTTP liveness after model load; it does not generate
 tokens. `restart: unless-stopped` restarts the container on process exit
 or daemon restart. An unhealthy status alone does not restart it.
 `docker compose down` stops and removes the service but keeps the weights,
@@ -382,10 +382,10 @@ in automatic mode continue to use normal MTP unless strict mode is requested.
 ### Authentication
 
 The native server defaults to loopback. `NANO_BIND` accepts an IPv4
-address. All non-loopback binds require `NANO_API_KEY_FILE`; setting it
+address. All non-loopback binds require a key file. Setting `NANO_API_KEY_FILE`
 also enables authentication on loopback. Use one random key of 32–256
 printable ASCII characters without spaces. The server reads it once
-at startup. All API requests except `GET /health` require
+at startup. All API requests except `GET /health` and `GET /ready` require
 `Authorization: Bearer <key>` when enabled. Example for a trusted LAN:
 
 ```bash
@@ -394,11 +394,75 @@ NANO_BIND=192.0.2.10 NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key" \
   nosia-nano serve 8888
 ```
 
+#### Shared access and rotation
+
+For separate inference and monitoring credentials, set `NANO_CLIENT_KEYS_FILE`
+instead of `NANO_API_KEY_FILE`. This is opt-in. The file is a JSON object,
+at most 64 KiB, containing 1–64 entries. Here is an example of creating a
+private directory with two new random keys, without printing either key:
+
+```bash
+export NANO_CLIENT_KEYS_DIR="$HOME/.config/nosia-nano/clients"
+install -d -m 700 "$NANO_CLIENT_KEYS_DIR"
+python3 - <<'PY'
+import json, os, pathlib, secrets
+path = pathlib.Path(os.environ["NANO_CLIENT_KEYS_DIR"]) / "clients.json"
+os.umask(0o077)
+with path.open("x") as f:
+    json.dump({"clients": [
+        {"id": "editor", "key": secrets.token_hex(32), "scopes": ["inference"],
+         "interactive": True, "max_requests": 2, "max_tokens": 524288},
+        {"id": "monitor", "key": secrets.token_hex(32), "scopes": ["metrics"]}
+    ]}, f)
+PY
+docker compose -f compose.yaml -f compose.clients.yaml up -d
+```
+
+Give each client just its own key through a secure channel. `inference`
+allows models, tokenization and generation, `metrics` allows `/metrics`
+and either scope allows `/version`. Wrong keys return 401; missing scope
+returns 403. Use unique IDs of 1–64 ASCII letters, digits, dots, underscores
+or hyphens. **An ID owns its prefix cache and budget.** Keep it when
+rotating a key, and never recycle it for a different client. Cache reuse
+also requires matching `cache_salt` and token IDs. Leave the optional
+process-wide grammar cache disabled if schemas contain sensitive literals.
+
+Use Linux `openat2`, no symlinks, and mode 0400 or 0600. The file must
+belong to root or the server UID and be readable by the server. Keep the
+directory private. Write a complete replacement with the same permissions,
+then atomically rename it over `clients.json` in that directory. The server
+reloads it for each protected request, including requests after a revocation.
+Invalid or missing configuration returns 503; admitted streams can finish.
+The single-key mode reads the file at startup and requires a restart to rotate.
+
+`max_requests` (default 4) and `max_tokens` (default one full context)
+limit queued and running work per ID. Each reservation covers the prompt
+and maximum output. Exhaustion returns 429 before any SSE event. A full
+global queue returns 503. Set `interactive` (default false) to prioritize
+short requests among clients with the same number of active sessions.
+After at most eight short admissions, the scheduler advances a long prefill
+or admits the oldest queued request when a slot is free.
+
+For remote access, terminate TLS at a trusted reverse proxy and keep the
+backend on loopback. Forward `Authorization`, disable response buffering
+for SSE and redact credentials and request bodies from logs. Limit client
+body size to 16 MiB and restrict the monitoring route to the collector.
+
+#### Shutdown
+
+On SIGTERM or SIGINT the server enters drain mode. `/ready` and new work
+return 503. `/health` remains available, and protected `/metrics` exposes
+`nosia_draining` and the aggregate `nosia_quota_rejections_total`. Open
+streams have `NANO_DRAIN_SECONDS` (0–600, default 30) to finish. Expiry
+closes remaining sockets and cancels jobs at the next scheduler boundary.
+An in-flight CUDA call must return before process exit. Set Compose
+`NANO_STOP_GRACE` (default `45s`) longer than this interval.
+
 ### Prometheus and sparkDash
 
 Both server profiles expose `GET /metrics` (Prometheus text 0.0.4) and
-`GET /version` (JSON) at the root of the HTTP service. They use the same
-authentication as `/v1/models`. Scrapes never start inference. For Compose:
+`GET /version` (JSON) at the root of the HTTP service. Scrapes never start
+inference. For Compose with one key:
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" |
@@ -408,7 +472,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" 
 The `vllm:` series follow the interface used by sparkDash's OpenAI-compatible
 collector. Its backend label can therefore read `vllm`; `/version` identifies
 the actual engine as Nosia Nano. The exporter does not configure sparkDash
-or persist any samples. A collector using the server key also has inference
+or persist any samples. A collector using the single server key also has inference
 access. Keep that key in a protected credentials file. Example Prometheus
 job for a collector sharing the host network:
 

@@ -72,6 +72,7 @@ struct Snapshot {
     running: usize,
     kv: [usize; SLOTS],
     outcomes: [u64; 4],
+    quota_rejections: u64,
     computed: u64,
     prompt: u64,
     cached: u64,
@@ -103,6 +104,12 @@ impl Metrics {
             })),
             drain: crate::drain::Drain::default(),
         }
+    }
+
+    pub fn quota_rejected(&self) {
+        let mut s = self.counters.lock().unwrap();
+        s.quota_rejections += 1;
+        s.outcomes[Outcome::Rejected as usize] += 1;
     }
 
     pub fn enqueue(&self) -> Ticket {
@@ -138,6 +145,7 @@ impl Metrics {
         }
         metric!(gauge, "nosia_sessions", s.sessions);
         metric!(gauge, "nosia_draining", u8::from(self.drain.active()));
+        metric!(counter, "nosia_quota_rejections_total", s.quota_rejections);
         let settings = crate::tuning();
         metric!(
             gauge,

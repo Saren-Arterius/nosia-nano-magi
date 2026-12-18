@@ -1,3 +1,4 @@
+mod access;
 mod chat;
 mod drain;
 mod engine;
@@ -342,7 +343,7 @@ fn main() -> Result<()> {
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
-        let access = server::Access::from_env()?;
+        let access = access::Access::from_env()?;
         let sessions = match env::var("NANO_SESSIONS") {
             Ok(value) => server_sessions(Some(&value))?,
             Err(env::VarError::NotPresent) => server_sessions(None)?,

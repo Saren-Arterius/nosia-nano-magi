@@ -2,6 +2,7 @@
 // the engine stays on the calling thread.
 use crate::{
     CONTEXT,
+    access::{Access, Client, Denial},
     chat::{Chat, EOS, Reply, StreamPosition},
     engine::{Decoding, Engine, SLOTS},
     generation::{Controls, Selection},
@@ -14,9 +15,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    env, fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -25,56 +25,12 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use subtle::ConstantTimeEq;
 
 const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: u64 = 32 * 1024;
 const HTTP_WORKERS: usize = SLOTS * 4;
 const PEER_CHECK: Duration = Duration::from_millis(100);
-
-pub struct Access {
-    bind: Ipv4Addr,
-    key: Option<String>,
-}
-
-impl Access {
-    pub fn from_env() -> Result<Self> {
-        let bind = match env::var("NANO_BIND") {
-            Ok(value) => value.parse().context("NANO_BIND must be an IPv4 address")?,
-            Err(env::VarError::NotPresent) => Ipv4Addr::LOCALHOST,
-            Err(e) => return Err(e.into()),
-        };
-        let key = env::var_os("NANO_API_KEY_FILE")
-            .map(fs::read_to_string)
-            .transpose()
-            .context("cannot read NANO_API_KEY_FILE")?;
-        Self::new(bind, key)
-    }
-
-    fn new(bind: Ipv4Addr, key: Option<String>) -> Result<Self> {
-        ensure!(
-            bind.is_loopback() || key.is_some(),
-            "set NANO_API_KEY_FILE for network access"
-        );
-        let key = key.map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
-        if let Some(key) = &key {
-            ensure!(
-                (32..=256).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()),
-                "expected a single API key of 32 to 256 printable ASCII bytes without spaces"
-            );
-        }
-        Ok(Self { bind, key })
-    }
-
-    fn accepts(&self, value: &str) -> bool {
-        let Some(key) = &self.key else { return true };
-        value.trim().split_once(' ').is_some_and(|(scheme, token)| {
-            scheme.eq_ignore_ascii_case("Bearer")
-                && bool::from(key.as_bytes().ct_eq(token.trim_start().as_bytes()))
-        })
-    }
-}
 
 pub fn serve(
     tok: &Tekken,
@@ -161,11 +117,13 @@ fn connection(tok: &Tekken, queue: &Queue, socket: &TcpStream, access: &Access) 
     })
 }
 
+type Incoming = (String, Vec<u8>, Client);
+
 fn read_request(
     mut input: impl BufRead,
     out: &mut impl Write,
     access: &Access,
-) -> Result<Option<(String, Vec<u8>)>> {
+) -> Result<Option<Incoming>> {
     let mut headers = input.by_ref().take(MAX_HEADERS);
     let mut line = String::new();
     headers.read_line(&mut line)?;
@@ -184,7 +142,7 @@ fn read_request(
     let route = format!("{method} {path}");
     let mut length = None;
     let mut continued = false;
-    let mut authorized = None;
+    let mut authorization = None;
     loop {
         line.clear();
         ensure!(
@@ -196,8 +154,8 @@ fn read_request(
         }
         let (key, value) = line.split_once(':').context("invalid HTTP header")?;
         if key.eq_ignore_ascii_case("authorization") {
-            ensure!(authorized.is_none(), "duplicate Authorization");
-            authorized = Some(access.accepts(value));
+            ensure!(authorization.is_none(), "duplicate Authorization");
+            authorization = Some(value.trim().to_owned());
         } else if key.eq_ignore_ascii_case("content-length") {
             ensure!(length.is_none(), "duplicate Content-Length");
             length = Some(value.trim().parse::<usize>()?);
@@ -212,22 +170,33 @@ fn read_request(
         }
     }
     // Reject unauthenticated requests before 100 Continue or allocating a body.
-    if !matches!(route.as_str(), "GET /health" | "GET /ready")
-        && access.key.is_some()
-        && authorized != Some(true)
-    {
-        let mut http = Http {
-            out,
-            error_status: "401 Unauthorized",
-            streaming: false,
-            responses: None,
-        };
-        http.json(
-            "401 Unauthorized",
-            json!({"error":{"message":"invalid or missing API key","type":"authentication_error"}}),
-        )?;
-        return Ok(None);
-    }
+    let client = match access.authorize(&route, authorization.as_deref()) {
+        Ok(client) => client,
+        Err(denial) => {
+            let (status, kind, message) = match denial {
+                Denial::Unauthorized => (
+                    "401 Unauthorized",
+                    "authentication_error",
+                    "invalid or missing API key",
+                ),
+                Denial::Forbidden => ("403 Forbidden", "permission_error", "insufficient scope"),
+                Denial::Unavailable => (
+                    "503 Service Unavailable",
+                    "server_error",
+                    "authorization unavailable",
+                ),
+            };
+            let mut http = Http {
+                out,
+                error_status: status,
+                streaming: false,
+                responses: None,
+            };
+            http.json(status, json!({"error":{"message":message,"type":kind}}))?;
+            return Ok(None);
+        }
+    };
+    drop(authorization);
     let size = length.unwrap_or_default();
     ensure!(
         !matches!(route.as_str(), "GET /health" | "GET /ready") || size == 0,
@@ -240,7 +209,7 @@ fn read_request(
     }
     let mut body = vec![0; size];
     input.read_exact(&mut body)?;
-    Ok(Some((route, body)))
+    Ok(Some((route, body, client)))
 }
 
 struct Http<'a> {
@@ -325,7 +294,7 @@ impl Http<'_> {
 fn handle(
     tok: &Tekken,
     queue: &Queue,
-    request: Result<(String, Vec<u8>)>,
+    request: Result<Incoming>,
     out: &mut impl Write,
     check_peer: impl Fn() -> io::Result<()>,
 ) -> Result<()> {
@@ -335,7 +304,7 @@ fn handle(
         streaming: false,
         responses: None,
     };
-    let result = request.and_then(|(route, mut body)| {
+    let result = request.and_then(|(route, mut body, client)| {
         if queue.metrics.drain.active()
             && !matches!(
                 route.as_str(),
@@ -392,13 +361,16 @@ fn handle(
             crate::grammar::check_request_numbers(&body)?;
         }
         drop(body);
-        req.complete(tok, queue, chat, &mut http, check_peer)
+        req.complete(tok, &queue.for_client(client), chat, &mut http, check_peer)
     });
     if let Err(error) = result {
         if error.is::<io::Error>() {
             return Err(error);
         }
-        let kind = if http.error_status.starts_with('5') {
+        let kind = if error.is::<scheduler::QuotaExceeded>() {
+            http.error_status = "429 Too Many Requests";
+            "rate_limit_error"
+        } else if http.error_status.starts_with('5') {
             "server_error"
         } else {
             "invalid_request_error"
@@ -627,6 +599,7 @@ impl Request {
             prompt: scheduler::Prompt {
                 ids: ids.clone(),
                 cache_salt: self.cache_salt.take(),
+                client: None,
             },
             decoding,
             generation,
@@ -939,6 +912,7 @@ impl Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, net::Ipv4Addr};
 
     #[test]
     fn request_deadline_applies_even_when_more_data_arrives() -> Result<()> {
@@ -1016,6 +990,70 @@ mod tests {
         assert!(
             read_request(&b"POST /health HTTP/1.1\r\n\r\n"[..], &mut vec![], &access)?.is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn scoped_http_denies_before_continue_and_rejects_excess_tokens() -> Result<()> {
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+        let tok = Tekken::load(std::path::Path::new(
+            &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+        ))?;
+        let key = "synthetic-secret".repeat(4);
+        let monitor = "metrics-only".repeat(4);
+        let path = std::env::temp_dir().join(format!(
+            "nano-http-{}-{}.json",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let mut file = fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        write!(
+            file,
+            "{}",
+            json!({"clients":[
+                {"id":"editor","key":key,"scopes":["inference"],"max_tokens":3},
+                {"id":"collector","key":monitor,"scopes":["metrics"]}
+            ]})
+        )?;
+        drop(file);
+        let access = crate::access::Access::scoped(Ipv4Addr::LOCALHOST, path.clone())?;
+        let (q, rx) = scheduler::queue_for(1);
+        let exchange = |route: &str, token: &str, body: &str| -> Result<String> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let mut socket = TcpStream::connect(listener.local_addr()?)?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let (worker, _) = listener.accept()?;
+            write!(
+                socket,
+                "{route} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+            connection(&tok, &q, &worker, &access)?;
+            drop(worker);
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply)?;
+            assert!(!reply.contains(&key) && !reply.contains(&monitor));
+            Ok(reply)
+        };
+        let body = r#"{"prompt":"test","max_tokens":5,"stream":true}"#;
+        assert!(exchange("POST /v1/completions", &monitor, body)?.starts_with("HTTP/1.1 403 "));
+        assert!(exchange("GET /metrics", &key, "")?.starts_with("HTTP/1.1 403 "));
+        assert!(exchange("GET /metrics", &monitor, "")?.contains("nosia_quota_rejections_total 0"));
+        let over = exchange("POST /v1/completions", &key, body)?;
+        assert!(
+            over.contains("HTTP/1.1 429 ")
+                && over.contains("rate_limit_error")
+                && !over.contains("text/event-stream")
+        );
+        assert!(rx.try_recv().is_err());
+        fs::remove_file(path)?;
+        assert!(exchange("GET /metrics", &monitor, "")?.starts_with("HTTP/1.1 503 "));
+        assert!(exchange("GET /ready", "", "")?.contains("200 OK"));
         Ok(())
     }
 
@@ -1272,7 +1310,7 @@ mod tests {
             handle(
                 &tok,
                 &queue,
-                Ok((route.into(), b"{}".to_vec())),
+                Ok((route.into(), b"{}".to_vec(), Client::default())),
                 &mut out,
                 || Ok(()),
             )?;
@@ -1317,7 +1355,11 @@ mod tests {
             handle(
                 &tok,
                 &queue,
-                Ok((format!("POST /v1/{path}"), body.as_bytes().to_vec())),
+                Ok((
+                    format!("POST /v1/{path}"),
+                    body.as_bytes().to_vec(),
+                    Client::default(),
+                )),
                 &mut out,
                 || Ok(()),
             )?;
@@ -1352,7 +1394,11 @@ mod tests {
         );
         let mut run = |route: &str, body: Value, ids: &[u32]| -> Result<String> {
             let (queue, rx) = scheduler::queue_for(1);
-            let request = (format!("POST /v1/{route}"), serde_json::to_vec(&body)?);
+            let request = (
+                format!("POST /v1/{route}"),
+                serde_json::to_vec(&body)?,
+                Client::default(),
+            );
             let tok = &tok;
             thread::scope(|scope| {
                 let worker = scope.spawn(move || -> Result<String> {
@@ -1424,6 +1470,7 @@ mod tests {
                 prompt: scheduler::Prompt {
                     ids: Arc::from([1]),
                     cache_salt: None,
+                    client: None,
                 },
                 decoding: Decoding::default(),
                 generation: None,

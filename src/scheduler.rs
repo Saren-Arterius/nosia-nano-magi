@@ -1,5 +1,6 @@
 //! All slot transitions and engine calls happen on the thread that loaded the GPU.
 use crate::{
+    access::Client,
     chat::EOS,
     engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
     generation::{Generation, Selection},
@@ -8,8 +9,9 @@ use crate::{
 use anyhow::{Result, anyhow, ensure};
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -34,11 +36,16 @@ const OUTPUT_CAPACITY: usize = 64;
 pub struct Prompt {
     pub ids: Arc<[u32]>,
     pub cache_salt: Option<String>,
+    // Supplied only by the authenticated queue, never by the request body.
+    pub client: Option<String>,
 }
 
 impl Prompt {
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        if next.score || self.cache_salt != next.prompt.cache_salt {
+        if next.score
+            || self.client != next.prompt.client
+            || self.cache_salt != next.prompt.cache_salt
+        {
             return 0;
         }
         // Check each token at most once. A partial final window is usable
@@ -97,6 +104,8 @@ impl Drop for Output {
 
 pub struct Job {
     request: Request,
+    _permit: Option<Permit>,
+    interactive: bool,
     ticket: Ticket,
     tx: SyncSender<Result<Chunk>>,
     state: Arc<AtomicU8>,
@@ -124,10 +133,49 @@ impl Job {
     }
 }
 
+#[derive(Default)]
+struct Usage {
+    requests: usize,
+    tokens: usize,
+}
+
+type Limits = Arc<Mutex<HashMap<String, Usage>>>;
+
+// Keep the reservation on the job while pending or running. This includes
+// the interval between a disconnect and the next cancellation check.
+struct Permit {
+    limits: Limits,
+    id: String,
+    tokens: usize,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut limits = self.limits.lock().unwrap();
+        let usage = limits.get_mut(&self.id).unwrap();
+        usage.requests -= 1;
+        usage.tokens -= self.tokens;
+        if usage.requests == 0 {
+            limits.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct QuotaExceeded;
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client request or token budget exceeded")
+    }
+}
+impl std::error::Error for QuotaExceeded {}
+
 #[derive(Clone)]
 pub struct Queue {
     tx: SyncSender<Job>,
     pub metrics: Metrics,
+    limits: Limits,
+    client: Client,
 }
 
 #[cfg(test)]
@@ -141,17 +189,55 @@ pub fn queue_for(sessions: usize) -> (Queue, Receiver<Job>) {
         Queue {
             tx,
             metrics: Metrics::new(sessions),
+            limits: Limits::default(),
+            client: Client::default(),
         },
         rx,
     )
 }
 
 impl Queue {
-    pub fn submit(&self, request: Request) -> Result<Output> {
+    pub fn for_client(&self, client: Client) -> Self {
+        Self {
+            client,
+            ..self.clone()
+        }
+    }
+
+    fn reserve(&self, tokens: usize) -> Result<Option<Permit>> {
+        let Some(id) = &self.client.id else {
+            return Ok(None);
+        };
+        let mut limits = self.limits.lock().unwrap();
+        // A reload can lower the budget below the amount already in use.
+        if tokens > self.client.max_tokens
+            || limits.get(id).is_some_and(|usage| {
+                usage.requests >= self.client.max_requests
+                    || usage.tokens > self.client.max_tokens - tokens
+            })
+        {
+            self.metrics.quota_rejected();
+            return Err(QuotaExceeded.into());
+        }
+        let usage = limits.entry(id.clone()).or_default();
+        usage.requests += 1;
+        usage.tokens += tokens;
+        Ok(Some(Permit {
+            limits: self.limits.clone(),
+            id: id.clone(),
+            tokens,
+        }))
+    }
+
+    pub fn submit(&self, mut request: Request) -> Result<Output> {
         ensure!(!self.metrics.drain.active(), "server is draining");
+        let permit = self.reserve(request.prompt.ids.len() + request.limit)?;
+        request.prompt.client.clone_from(&self.client.id);
         let (tx, rx) = sync_channel(OUTPUT_CAPACITY);
         let state = Arc::new(AtomicU8::new(OPEN));
         let job = Job {
+            _permit: permit,
+            interactive: self.client.interactive,
             request,
             ticket: self.metrics.enqueue(),
             tx,
@@ -436,14 +522,26 @@ impl Scheduler {
 
     fn admit_shortest(&mut self) -> Option<usize> {
         let mut shortest = None;
-        let mut best = BLOCK + 1;
+        let mut best = (usize::MAX, true, usize::MAX);
         for (index, job) in self.pending.iter().enumerate() {
             let choice = self.choose(&job.request)?;
             let cost = job.request.prompt.ids.len() - choice.cached;
-            if cost < best {
-                best = cost;
+            if cost > BLOCK {
+                continue;
+            }
+            let running = self
+                .slots
+                .iter()
+                .filter_map(|s| s.active.as_ref())
+                .filter(|a| a.job.request.prompt.client == job.request.prompt.client)
+                .count();
+            // Balance slots first. Within a class prefer interactive work
+            // and then cheaper prompts. step() bounds overtaking by SLOTS.
+            let priority = (running, !job.interactive, cost);
+            if priority < best {
+                best = priority;
                 shortest = Some((index, choice));
-                if cost == 0 {
+                if priority == (0, false, 0) || (cost == 0 && job.request.prompt.client.is_none()) {
                     break;
                 }
             }
@@ -842,6 +940,7 @@ mod gpu_tests {
             prompt: Prompt {
                 ids: ids.into(),
                 cache_salt: Some(format!("test{i}")),
+                client: None,
             },
             decoding,
             generation,
@@ -966,6 +1065,7 @@ mod tests {
         Prompt {
             ids: ids.into(),
             cache_salt: salt.map(str::to_owned),
+            client: None,
         }
     }
 
@@ -977,6 +1077,104 @@ mod tests {
             limit,
             score: false,
         }
+    }
+
+    fn client(id: &str, interactive: bool) -> crate::access::Client {
+        crate::access::Client {
+            id: Some(id.to_owned()),
+            max_requests: 2,
+            max_tokens: 20,
+            interactive,
+        }
+    }
+
+    #[test]
+    fn quota_counts_prompt_and_reserved_output_until_release() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let first = a.submit(request(77, 10, 5))?;
+        assert!(a.submit(request(1, 1, 5)).is_err());
+        let other = b.submit(request(77, 10, 5))?;
+        let second = a.submit(request(78, 2, 3))?;
+        assert!(a.submit(request(1, 1, 1)).is_err());
+        drop(first);
+        let mut s = Scheduler::new(2);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+        assert!(a.submit(request(77, 10, 5)).is_ok());
+        assert!(
+            q.metrics
+                .render()
+                .contains("nosia_quota_rejections_total 2\n")
+        );
+        drop((second, other));
+        drop(rx);
+        drop(s);
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn active_and_idle_prefix_hits_require_client_and_salt() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let submit = |q: &Queue, salt: &str, limit| {
+            let mut r = request(77, 4, limit);
+            r.prompt.cache_salt = Some(salt.to_owned());
+            q.submit(r)
+        };
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let owner = submit(&a, "scope", 6)?;
+        s.step(&mut model, &rx);
+        assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
+        for (q, salt, expected) in [(&b, "scope", 0), (&a, "other", 0), (&a, "scope", 4)] {
+            let job = submit(q, salt, 1)?;
+            s.step(&mut model, &rx);
+            assert_eq!(job.rx.try_recv()??.cached_tokens, expected);
+        }
+        assert_eq!(model.copies.len(), 1);
+        drop(owner);
+        let c = q.for_client(client("c", false));
+        let last = submit(&c, "scope", 1)?;
+        s.step(&mut model, &rx);
+        assert_eq!(last.rx.try_recv()??.cached_tokens, 0);
+        assert_eq!(model.copies.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_priority_yields_to_an_unserved_client_and_oldest_work() -> Result<()> {
+        let (q, rx) = queue_for(3);
+        let bg = q.for_client(client("background", false));
+        let fg = q.for_client(client("interactive", true));
+        let a = bg.submit(request(11, 1, 4))?;
+        let b = fg.submit(request(22, 4, 4))?;
+        let c = fg.submit(request(23, 5, 4))?;
+        let mut s = Scheduler::new(3);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+        assert_eq!(b.rx.try_recv()??.ids, [22]);
+        s.step(&mut model, &rx);
+        assert_eq!(a.rx.try_recv()??.ids, [11]);
+        s.step(&mut model, &rx);
+        assert_eq!(c.rx.try_recv()??.ids, [23]);
+        let (q, rx) = queue_for(1);
+        let bg = q.for_client(client("background", false));
+        let fg = q.for_client(client("interactive", true));
+        let oldest = bg.submit(request(11, 2, 1))?;
+        let mut s = Scheduler::new(1);
+        for _ in 0..SLOTS {
+            let recent = fg.submit(request(22, 1, 1))?;
+            s.step(&mut model, &rx);
+            assert_eq!(recent.rx.try_recv()??.ids, [22]);
+        }
+        let _recent = fg.submit(request(22, 1, 1))?;
+        s.step(&mut model, &rx);
+        assert_eq!(oldest.rx.try_recv()??.ids, [11]);
+        Ok(())
     }
 
     #[derive(Default)]

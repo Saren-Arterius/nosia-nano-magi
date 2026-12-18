@@ -3,7 +3,7 @@
 use crate::{
     CONTEXT,
     chat::{Chat, EOS, Reply, StreamPosition},
-    engine::{Engine, SLOTS},
+    engine::{Decoding, Engine, SLOTS},
     scheduler::{self, Queue},
     tokenizer::Tekken,
 };
@@ -406,6 +406,9 @@ struct Request {
     max_completion_tokens: Option<usize>,
     min_tokens: Option<usize>,
     temperature: Option<f64>,
+    seed: Option<i64>,
+    top_p: Option<f64>,
+    top_k: Option<i64>,
     n: Option<usize>,
     #[serde(default)]
     stream: bool,
@@ -454,11 +457,19 @@ impl Request {
         self.logprobs.is_some() || self.prompt_logprobs.is_some()
     }
 
-    fn validate_options(&self, chat: bool) -> Result<Vec<String>> {
-        ensure!(
-            self.temperature.unwrap_or_default() == 0.0 && self.n.unwrap_or(1) == 1,
-            "only greedy decoding with n=1 is supported"
-        );
+    fn validate_options(&self, chat: bool) -> Result<(Vec<String>, Decoding)> {
+        ensure!(self.n.unwrap_or(1) == 1, "only n=1 is supported");
+        if self.temperature.unwrap_or_default() > 0.0 {
+            ensure!(
+                self.top_p.unwrap_or(1.0) == 1.0,
+                "only top_p=1 is supported"
+            );
+            ensure!(
+                matches!(self.top_k, None | Some(-1 | 0)),
+                "omit top_k or use 0 or -1"
+            );
+        }
+        let decoding = Decoding::new(self.temperature, self.seed)?;
         let score = self.score_prompt();
         ensure!(
             !chat || !(self.echo || score),
@@ -489,7 +500,7 @@ impl Request {
             !score || stops.is_empty(),
             "cannot interrupt prompt scoring with stop strings"
         );
-        Ok(stops)
+        Ok((stops, decoding))
     }
 
     fn complete(
@@ -500,7 +511,7 @@ impl Request {
         http: &mut Http,
         check_peer: impl Fn() -> io::Result<()>,
     ) -> Result<()> {
-        let stops = self.validate_options(chat)?;
+        let (stops, mut decoding) = self.validate_options(chat)?;
         let ids: Arc<[u32]> = self.tokens(tok, chat)?.into();
         let limit = self
             .max_completion_tokens
@@ -519,7 +530,7 @@ impl Request {
             ids.iter().all(|&id| id < 262144),
             "token outside Nano vocabulary"
         );
-        let min_eos = if self.ignore_eos { limit } else { min };
+        decoding.min_tokens = if self.ignore_eos { limit } else { min };
         let score = self.score_prompt();
         let mut reply = Reply::new(chat, chat && self.chat.tools_enabled(), stops);
         let response = Completion::new(chat);
@@ -535,7 +546,7 @@ impl Request {
                 ids: ids.clone(),
                 cache_salt: self.cache_salt.take(),
             },
-            min_tokens: min_eos,
+            decoding,
             limit,
             score,
         })?;
@@ -824,6 +835,39 @@ mod tests {
     }
 
     #[test]
+    fn temperatures_supported_on_both_completion_routes() {
+        for chat in [false, true] {
+            for value in [
+                json!({}),
+                json!({"temperature":0}),
+                json!({"temperature":0.7,
+                "seed":-5, "stream":true, "top_p":1, "min_tokens":400, "ignore_eos":true,
+                "chat_template_kwargs":{"enable_thinking":true}}),
+                json!({"temperature":2.0,"n":1}),
+            ] {
+                let req: Request = serde_json::from_value(value).unwrap();
+                assert!(req.validate_options(chat).is_ok());
+            }
+            for (value, field) in [
+                (json!({"temperature":-0.01}), "temperature"),
+                (json!({"temperature":2.01}), "temperature"),
+                (json!({"temperature":0.7,"n":2}), "n=1"),
+                (json!({"temperature":0.7,"top_p":0.5}), "top_p"),
+                (json!({"temperature":0.7,"top_k":10}), "top_k"),
+            ] {
+                let req: Request = serde_json::from_value(value).unwrap();
+                assert!(
+                    req.validate_options(chat)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(field)
+                );
+            }
+        }
+        assert!(serde_json::from_value::<Request>(json!({"seed":0.5})).is_err());
+    }
+
+    #[test]
     fn streaming_accepts_function_tools_but_not_prompt_scoring() {
         let req: Request = serde_json::from_value(json!({
             "stream":true, "tool_choice":"auto",
@@ -967,7 +1011,7 @@ mod tests {
                     ids: Arc::from([1]),
                     cache_salt: None,
                 },
-                min_tokens: 0,
+                decoding: Decoding::default(),
                 limit: 1,
                 score: false,
             })

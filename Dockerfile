@@ -23,7 +23,7 @@ RUN --network=none case "$PROFILE" in \
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
 ARG PROFILE=512k
 LABEL org.opencontainers.image.title="Nosia Nano ${PROFILE}" \
-      org.opencontainers.image.version="7.2.0" \
+      org.opencontainers.image.version="7.2.1" \
       org.opencontainers.image.source="https://github.com/dilolabs/nosia-nano"
 COPY --from=build /libs/ /usr/local/cuda/targets/sbsa-linux/lib/
 COPY --from=build /usr/share/doc/libcublas-13-0/copyright /usr/share/doc/libcublas-13-0/

@@ -9,7 +9,7 @@ mod tokenizer;
 mod weights;
 
 use anyhow::{Context, Result, bail, ensure};
-use engine::{Engine, Mode, VERIFY};
+use engine::{Decoding, Engine, Mode, VERIFY};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -116,6 +116,8 @@ struct Request {
     prompt: Option<String>,
     ids: Option<Vec<u32>>,
     max_tokens: usize,
+    temperature: Option<f64>,
+    seed: Option<i64>,
     // Test mode only: compare predictions along a fixed reference continuation.
     teacher: Option<Vec<u32>>,
 }
@@ -144,19 +146,19 @@ fn run(
     req: &Request,
     ids: &[u32],
     stream: bool,
-    mode: Mode,
+    decoding: Decoding,
     load_s: f64,
 ) -> Result<()> {
     let start = Instant::now();
-    // A teacher already supplies the continuation: follow the greedy target
-    // directly rather than speculating on a different, greedy continuation.
+    // A teacher already supplies the continuation: follow the target directly.
+    let mode = req.mode.unwrap_or_default();
     let mode = if req.teacher.is_some() {
         mode.target()
     } else {
         mode
     };
     let mut chunk = [0; VERIFY];
-    chunk[0] = engine.prefill(ids, mode)?;
+    chunk[0] = engine.prefill(ids, mode, decoding, &mut [])?;
     let first = start.elapsed();
     let mut generated = Vec::with_capacity(req.max_tokens);
     let mut reply = Reply::after(ids);
@@ -279,7 +281,9 @@ fn main() -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let mut loaded = None;
-    let mut submit = |req: Request| -> Result<()> {
+    let mut submit = |mut req: Request| -> Result<()> {
+        req.mode.get_or_insert(default_mode);
+        let decoding = Decoding::new(req.temperature, req.seed)?;
         let ids = req.tokens(&tok)?;
         if loaded.is_none() {
             let started = Instant::now();
@@ -300,7 +304,7 @@ fn main() -> Result<()> {
             &req,
             &ids,
             cmd == "generate",
-            req.mode.unwrap_or(default_mode),
+            decoding,
             *load_s,
         )
     };
@@ -313,6 +317,8 @@ fn main() -> Result<()> {
                 mode: None,
                 prompt: Some(prompt),
                 max_tokens,
+                temperature: None,
+                seed: None,
                 ids: None,
                 teacher: None,
             })?;
@@ -330,6 +336,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_accepts_temperature_and_signed_seed() {
+        let req = serde_json::from_str::<Request>(
+            r#"{"ids":[1],"max_tokens":5,"temperature":0.7,"seed":-5}"#,
+        );
+        assert!(req.is_ok());
+    }
 
     #[test]
     fn no_truncation_or_invalid_inputs() {

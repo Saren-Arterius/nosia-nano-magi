@@ -1,5 +1,29 @@
 # Nosia Nano releases
 
+## 7.2.1 — 2026-12-18
+
+- Both completion endpoints and `batch` support CUDA temperature sampling
+  from 0 to 2, with an optional signed integer `seed`. Zero and omitted
+  temperatures keep greedy decoding. MTP verifies proposals against the
+  sampled target, including when concurrent requests use different settings.
+- Use `temperature: 0.7`, `top_p: 1` and thinking enabled for sparkDash
+  DecodeBench. Leave `top_k` unset. Each request still produces one choice.
+  See [temperature and seeds](README.md#temperature-and-seeds).
+- See the [512K DecodeBench results](BENCHMARK.md#721--sparkdash-decodebench)
+  for one and two concurrent streams.
+
+### Upgrading from 7.2.0
+
+Keep the existing checkpoint, API key and profile. For Docker, use the same
+Compose files and `.env`. Run `docker compose build nano`, then
+`docker compose up -d --no-build --wait --wait-timeout 240 nano` once
+requests have finished. The service reloads the model during the upgrade.
+
+For a native installation, stop the old server and rerun `./install.sh`
+from the new distribution with the original options. Building from source
+requires the CUDA 13 toolkit with cuRAND headers. The prebuilt archive is
+for 270K; use `--long-context` from source for 512K.
+
 ## 7.2.0 — 2026-12-18
 
 ### Serving

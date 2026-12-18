@@ -1,7 +1,7 @@
 //! All slot transitions and engine calls happen on the thread that loaded the GPU.
 use crate::{
     chat::EOS,
-    engine::{Engine, SLOTS, VERIFY},
+    engine::{Decoding, Engine, SLOTS, VERIFY},
     metrics::{Metrics, Outcome, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -56,7 +56,7 @@ impl Prompt {
 
 pub struct Request {
     pub prompt: Prompt,
-    pub min_tokens: usize,
+    pub decoding: Decoding,
     pub limit: usize,
     pub score: bool,
 }
@@ -169,7 +169,8 @@ impl Active {
         for (i, &id) in ids.iter().enumerate() {
             self.generated += 1;
             self.last = Some(id);
-            if self.remaining() == 0 || (id == EOS && self.generated >= self.job.request.min_tokens)
+            if self.remaining() == 0
+                || (id == EOS && self.generated >= self.job.request.decoding.min_tokens)
             {
                 ids.truncate(i + 1);
                 finished = true;
@@ -211,7 +212,7 @@ impl Model for Engine {
         self.prefill_part(
             slot,
             &req.prompt.ids,
-            req.min_tokens,
+            req.decoding,
             active.start,
             active.resume(),
             &mut active.scores,
@@ -482,7 +483,7 @@ mod tests {
     fn request(id: u32, len: usize, limit: usize) -> Request {
         Request {
             prompt: prompt(vec![id; len], None),
-            min_tokens: 0,
+            decoding: Decoding::default(),
             limit,
             score: false,
         }
@@ -686,7 +687,8 @@ mod tests {
         next.prompt.cache_salt = Some(" ".into());
         assert_eq!(old.hit(&next), 0);
         next.prompt.cache_salt = Some("".into());
-        next.min_tokens = 1;
+        next.decoding = Decoding::new(Some(0.7), Some(42)).unwrap();
+        next.decoding.min_tokens = 1;
         assert_eq!(old.hit(&next), next.prompt.ids.len());
         next.score = true;
         assert_eq!(old.hit(&next), 0);
@@ -947,7 +949,7 @@ mod tests {
         let (queue, rx) = queue();
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
         let mut req = request(EOS, 1, 6);
-        req.min_tokens = 3;
+        req.decoding.min_tokens = 3;
         let output = queue.submit(req).unwrap();
         scheduler.step(&mut model, &rx);
         scheduler.step(&mut model, &rx);

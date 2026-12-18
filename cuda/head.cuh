@@ -38,7 +38,7 @@ __global__ void select(const float *scores, int *ids, int *invalid) {
 }
 
 // Use exactly the same per-lane products and warp summation as matvec<true>.
-// Keep the approximate logits elsewhere for the MTP candidate buckets only.
+// Other logits keep their approximate scores for sampling and MTP buckets.
 __global__ void rescore(const BF *w, const float *hidden, float *scores, const int *ids) {
     int index = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     int id = ids[blockIdx.y * count + index];

@@ -3,11 +3,57 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, c_char, c_void},
+    fs::File,
+    io::Read,
     ptr,
 };
 
 pub const SLOTS: usize = 8;
 pub const VERIFY: usize = 6;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Decoding {
+    pub min_tokens: usize,
+    temperature: f32,
+    seed: u64,
+}
+
+impl Decoding {
+    pub fn new(temperature: Option<f64>, seed: Option<i64>) -> Result<Self> {
+        let temperature = temperature.unwrap_or_default();
+        ensure!(
+            (0.0..=2.0).contains(&temperature),
+            "temperature must be between 0 and 2"
+        );
+        if temperature == 0.0 {
+            return Ok(Self::default());
+        }
+        let temperature = temperature as f32;
+        ensure!(temperature > 0.0, "temperature too small for FP32");
+        // Generate once per request. A cached prompt must not reuse a prior draw.
+        let seed = match seed {
+            Some(value) => value as u64,
+            None => {
+                let mut bytes = [0; 8];
+                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                u64::from_ne_bytes(bytes)
+            }
+        };
+        Ok(Self {
+            temperature,
+            seed,
+            min_tokens: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn greedy(min_tokens: usize) -> Self {
+        Self {
+            min_tokens,
+            ..Self::default()
+        }
+    }
+}
 
 unsafe extern "C" {
     fn nc_open(
@@ -41,6 +87,8 @@ unsafe extern "C" {
         result: *mut i32,
         min_tokens: usize,
         logprobs: *mut f32,
+        temperature: f32,
+        seed: u64,
     ) -> *const c_char;
     fn nc_step(handle: *mut c_void, token: u32, result: *mut i32) -> *const c_char;
     fn nc_verify(
@@ -61,6 +109,8 @@ unsafe extern "C" {
         resume: i32,
         scores: *mut f32,
         result: *mut i32,
+        temperature: f32,
+        seed: u64,
     ) -> *const c_char;
     fn nc_decode(
         handle: *mut c_void,
@@ -187,14 +237,11 @@ impl Engine {
         }
         Ok(engine)
     }
-    pub fn prefill(&mut self, tokens: &[u32], mode: Mode) -> Result<u32> {
-        self.prefill_with_options(tokens, mode, 0, &mut [])
-    }
     pub fn prefill_part(
         &mut self,
         slot: usize,
         ids: &[u32],
-        min_tokens: usize,
+        decoding: Decoding,
         start: usize,
         resume: bool,
         scores: &mut [f32],
@@ -213,7 +260,7 @@ impl Engine {
                 slot,
                 ids.as_ptr(),
                 ids.len(),
-                min_tokens,
+                decoding.min_tokens,
                 start,
                 resume.into(),
                 if scores.is_empty() {
@@ -222,6 +269,8 @@ impl Engine {
                     scores.as_mut_ptr()
                 },
                 &mut result,
+                decoding.temperature,
+                decoding.seed,
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))
@@ -282,11 +331,11 @@ impl Engine {
         );
         Ok((groups, proposed as usize))
     }
-    pub fn prefill_with_options(
+    pub fn prefill(
         &mut self,
         tokens: &[u32],
         mode: Mode,
-        min_tokens: usize,
+        decoding: Decoding,
         scores: &mut [f32],
     ) -> Result<u32> {
         ensure!(
@@ -302,12 +351,14 @@ impl Engine {
                 tokens.len(),
                 mode as i32,
                 &mut result,
-                min_tokens,
+                decoding.min_tokens,
                 if scores.is_empty() {
                     ptr::null_mut()
                 } else {
                     scores.as_mut_ptr()
                 },
+                decoding.temperature,
+                decoding.seed,
             ))?;
         }
         Ok(result as u32)

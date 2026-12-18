@@ -3,6 +3,7 @@
 #include "q8.cuh"
 #include "low.cuh"
 #include "head.cuh"
+#include "sampling.cuh"
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
@@ -54,6 +55,8 @@ struct Workspace {
     } errors;
     alignas(16) float last[D], hidden[SLOTS * D];
     DraftList list;
+    sampling::Options sampling;
+    sampling::Candidate draws[SLOTS * sampling::blocks];
 };
 struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
@@ -73,6 +76,21 @@ struct Session {
 };
 // matvec reads the final normalized row with aligned vector loads.
 static_assert(offsetof(Workspace, last) % 16 == 0);
+
+// Captured graphs are shared across requests. Read the current session's
+// settings on device, including for the second row of a speculative pair.
+template <bool Last, bool Multi> __global__ void sample_target(Workspace *s) {
+    int row = blockIdx.y;
+    const auto &lane = s->step.lanes[row];
+    auto *ws = Multi ? lane.workspace : s;
+    int pos = Multi ? lane.position : s->step.position + row;
+    sampling::draw<Last>(ws->sampling, pos, pos < ws->allow_eos, s->logits + row * VOCAB,
+                         s->draws + row * sampling::blocks, s->result.token + row);
+}
+template <int Batch, bool Multi = false> static void sample(Workspace *s) {
+    sample_target<false, Multi><<<dim3(sampling::blocks, Batch), 256>>>(s);
+    sample_target<true, Multi><<<dim3(1, Batch), 256>>>(s);
+}
 
 __global__ void finish_verify(Workspace *s, int batch) {
     int n = accepted_rows(s->step.ids, s->result.token, batch);
@@ -766,8 +784,10 @@ struct Engine {
                                                            l.kind == 'E' ? r->extra : nullptr);
             }
         }
-        if (predict)
+        if (predict) {
             head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
+            sample<Batch, Multi>(s);
+        }
         return gemm.status;
     }
 };
@@ -1163,7 +1183,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     return nullptr;
 }
 extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int mode, int *result,
-                                  size_t min_tokens, float *logprobs) {
+                                  size_t min_tokens, float *logprobs, float temperature,
+                                  uint64_t seed) {
     e->bind(e->sessions[0]);
     e->sessions[0].exact = e->sessions[0].aligned = 0;
     e->sessions[0].ready = false;
@@ -1181,6 +1202,8 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
     TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
     int allow = int(n + min_tokens) - 1;
     int last = int(n) - 1;
+    sampling::Options sampling{seed, temperature, last};
+    TRY(cudaMemcpy(&e->s->sampling, &sampling, sizeof(sampling), cudaMemcpyHostToDevice));
     TRY(cudaMemcpy(&e->s->allow_eos, &allow, sizeof(int), cudaMemcpyHostToDevice));
     TRY(cudaMemcpy(&e->s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
     if (e->mode == Reference) {
@@ -1208,7 +1231,7 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
             return err;
         start += rows;
     }
-    // Both FP4 modes share the same greedy target, with or without drafts.
+    // Both FP4 modes share the same target, with or without drafts.
     if (mode == Fp4 || mode == Fp4q8)
         e->mode = speculative ? Mtp : Q8;
     e->position = int(n);
@@ -1219,7 +1242,8 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 // The prefix ID buffer belongs to its session. Only scratch space is shared
 // between calls: other prefills and decoding steps can run between chunks.
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
-                               size_t minimum, size_t offset, int resume, float *scores, int *out) {
+                               size_t minimum, size_t offset, int resume, float *scores, int *out,
+                               float temperature, uint64_t seed) {
     if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -1266,12 +1290,14 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     TRY(cudaMemset(&s->errors, 0, sizeof(s->errors)));
     if (final) {
         int last = int(n) - 1;
+        sampling::Options sampling{seed, temperature, last};
+        TRY(cudaMemcpy(&s->sampling, &sampling, sizeof(sampling), cudaMemcpyHostToDevice));
         TRY(cudaMemcpy(&s->allow_eos, &seq.allow, sizeof(int), cudaMemcpyHostToDevice));
         TRY(cudaMemcpy(&s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
     }
     if (start == end) {
         // A non-final aligned checkpoint has a hidden state but no prediction.
-        // Always repeat argmax so a changed EOS policy takes effect.
+        // Always reselect with the current EOS policy, temperature and seed.
         if (start != seq.exact) {
             matvec<true><<<VOCAB / 8, 256>>>(e->weight(e->top[3]), s->last, s->logits, VOCAB, D);
             if (auto *err = snapshot(seq, end, false, true))
@@ -1279,6 +1305,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         argmax<false><<<256, 256>>>(s);
         argmax<true><<<1, 256>>>(s);
+        sample<1>(s);
     } else {
         auto *block = s->list.prefix + start;
         if (resume) {

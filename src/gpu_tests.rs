@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Engine, Mode, SLOTS},
+    engine::{Decoding, Engine, Mode, SLOTS},
     tokenizer::Tekken,
     weights::Plan,
 };
@@ -56,7 +56,7 @@ fn gpu_precision() -> Result<()> {
         let mut missed = 0;
         let mut elapsed = 0.;
         for ids in &cases {
-            engine.prefill(&ids[..32], Mode::Fp4q8)?;
+            engine.prefill(&ids[..32], Mode::Fp4q8, Decoding::default(), &mut [])?;
             let mut nll = 0.;
             for pair in ids[32..].windows(2) {
                 let begin = Instant::now();
@@ -94,7 +94,7 @@ fn gpu_precision() -> Result<()> {
 }
 
 fn reference(engine: &mut Engine, ids: &[u32], length: usize) -> Result<Vec<u32>> {
-    let first = engine.prefill_with_options(ids, Mode::Fp4q8, length, &mut [])?;
+    let first = engine.prefill(ids, Mode::Fp4q8, Decoding::greedy(length), &mut [])?;
     let mut tokens = vec![first];
     for i in 1..length {
         tokens.push(engine.next(tokens[i - 1])?);
@@ -114,7 +114,7 @@ fn start(
         if let Some(first) = engine.prefill_part(
             slot,
             ids,
-            minimum,
+            Decoding::greedy(minimum),
             offset,
             from > 0 && offset == from,
             &mut [],
@@ -224,10 +224,10 @@ fn gpu_sessions() -> Result<()> {
     // Scores straddling a chunk boundary must survive other prefills.
     let ids = &jobs[5].0;
     let mut full = vec![0.; ids.len()];
-    let target = engine.prefill_with_options(ids, Mode::Fp4q8, 0, &mut full)?;
+    let target = engine.prefill(ids, Mode::Fp4q8, Decoding::default(), &mut full)?;
     let mut split = vec![f32::NAN; ids.len()];
     for offset in [0, 2048, 6144] {
-        let part = engine.prefill_part(1, ids, 0, offset, false, &mut split)?;
+        let part = engine.prefill_part(1, ids, Decoding::default(), offset, false, &mut split)?;
         assert_eq!(part, (offset == 6144).then_some(target));
         start(&mut engine, 0, &jobs[3].0, 0, 1)?;
     }

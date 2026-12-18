@@ -371,6 +371,7 @@ dependencies = [
  "base64",
  "fancy-regex 0.16.2",
  "jsonschema",
+ "libc",
  "llguidance",
  "serde",
  "serde_json",

@@ -20,7 +20,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{RecvTimeoutError, sync_channel},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -83,13 +83,15 @@ pub fn serve(
     sessions: usize,
     access: &Access,
 ) -> Result<()> {
+    let grace = crate::drain::install()?;
     let listener = TcpListener::bind((access.bind, port))?;
     eprintln!("Serving {MODEL} on http://{}", listener.local_addr()?);
     let (queue, jobs) = scheduler::queue_for(sessions);
     let (connections, sockets) = sync_channel(SLOTS);
     let sockets = Mutex::new(sockets);
     thread::scope(|scope| {
-        let acceptor = scope.spawn(move || accept(listener, connections));
+        let drain = queue.metrics.drain.clone();
+        let acceptor = scope.spawn(move || drain.listen(listener, connections, grace));
         for _ in 0..HTTP_WORKERS {
             let sockets = &sockets;
             let queue = queue.clone();
@@ -106,25 +108,6 @@ pub fn serve(
         scheduler::run(engine, jobs, sessions);
         acceptor.join().expect("HTTP accept thread panicked")
     })
-}
-
-fn accept(listener: TcpListener, connections: SyncSender<TcpStream>) -> Result<()> {
-    for connection in listener.incoming() {
-        let socket = match connection {
-            Ok(socket) => socket,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        connections.send(socket).context("HTTP workers stopped")?;
-    }
-    Ok(())
 }
 
 // One deadline for the whole HTTP request, including slow partial headers.
@@ -229,7 +212,10 @@ fn read_request(
         }
     }
     // Reject unauthenticated requests before 100 Continue or allocating a body.
-    if route != "GET /health" && access.key.is_some() && authorized != Some(true) {
+    if !matches!(route.as_str(), "GET /health" | "GET /ready")
+        && access.key.is_some()
+        && authorized != Some(true)
+    {
         let mut http = Http {
             out,
             error_status: "401 Unauthorized",
@@ -244,7 +230,7 @@ fn read_request(
     }
     let size = length.unwrap_or_default();
     ensure!(
-        route != "GET /health" || size == 0,
+        !matches!(route.as_str(), "GET /health" | "GET /ready") || size == 0,
         "unexpected health check body"
     );
     ensure!(size <= MAX_BODY, "request exceeds 16 MiB");
@@ -350,9 +336,18 @@ fn handle(
         responses: None,
     };
     let result = request.and_then(|(route, mut body)| {
+        if queue.metrics.drain.active()
+            && !matches!(
+                route.as_str(),
+                "GET /health" | "GET /metrics" | "GET /version"
+            )
+        {
+            return http.json("503 Service Unavailable", json!({"status":"draining"}));
+        }
         let chat =
             match route.as_str() {
                 "GET /health" => return http.json("200 OK", json!({"status":"ok"})),
+                "GET /ready" => return http.json("200 OK", json!({"status":"ready"})),
                 "GET /metrics" => return http.metrics(&queue.metrics.render()),
                 "GET /version" => {
                     return http.json(
@@ -1257,7 +1252,34 @@ mod tests {
             cfg!(feature = "long-context")
         );
         assert!(text.ends_with('\n'));
-        assert_eq!(text, get("/metrics")?);
+        // Process-wide compilation timers can advance on other test threads.
+        let local = |s: &str| {
+            s.lines()
+                .filter(|l| l.starts_with("vllm:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(local(&text), local(&get("/metrics")?));
+        assert!(get("/ready")?.contains("\"ready\""));
+        queue.metrics.drain.begin();
+        for route in [
+            "GET /ready",
+            "POST /v1/completions",
+            "POST /v1/responses",
+            "POST /v1/tokenize",
+        ] {
+            let mut out = Vec::new();
+            handle(
+                &tok,
+                &queue,
+                Ok((route.into(), b"{}".to_vec())),
+                &mut out,
+                || Ok(()),
+            )?;
+            assert!(out.starts_with(b"HTTP/1.1 503 "), "{route}");
+        }
+        assert!(get("/health")?.contains("\"ok\""));
+        assert!(get("/metrics")?.contains("nosia_draining 1\n"));
         let version = get("/version")?;
         let info: Value = serde_json::from_str(version.split_once("\r\n\r\n").unwrap().1)?;
         assert_eq!(info["engine"], "nosia-nano");

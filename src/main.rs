@@ -1,4 +1,5 @@
 mod chat;
+mod drain;
 mod engine;
 mod generation;
 #[cfg(test)]

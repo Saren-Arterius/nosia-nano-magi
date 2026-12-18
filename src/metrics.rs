@@ -89,18 +89,24 @@ struct Snapshot {
 }
 
 #[derive(Clone)]
-pub struct Metrics(Arc<Mutex<Snapshot>>);
+pub struct Metrics {
+    counters: Arc<Mutex<Snapshot>>,
+    pub drain: crate::drain::Drain,
+}
 
 impl Metrics {
     pub fn new(sessions: usize) -> Self {
-        Self(Arc::new(Mutex::new(Snapshot {
-            sessions,
-            ..Snapshot::default()
-        })))
+        Self {
+            counters: Arc::new(Mutex::new(Snapshot {
+                sessions,
+                ..Snapshot::default()
+            })),
+            drain: crate::drain::Drain::default(),
+        }
     }
 
     pub fn enqueue(&self) -> Ticket {
-        self.0.lock().unwrap().waiting += 1;
+        self.counters.lock().unwrap().waiting += 1;
         Ticket {
             metrics: self.clone(),
             submitted: Instant::now(),
@@ -116,7 +122,7 @@ impl Metrics {
 
     pub fn render(&self) -> String {
         // Release the lock before formatting or writing to a client.
-        let s = self.0.lock().unwrap().clone();
+        let s = self.counters.lock().unwrap().clone();
         let mut out = String::with_capacity(8192);
         let capacity = s.sessions * CONTEXT;
         let used = s.kv.iter().sum::<usize>();
@@ -131,6 +137,7 @@ impl Metrics {
             };
         }
         metric!(gauge, "nosia_sessions", s.sessions);
+        metric!(gauge, "nosia_draining", u8::from(self.drain.active()));
         let settings = crate::tuning();
         metric!(
             gauge,
@@ -260,16 +267,20 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    pub fn expired(&self) -> bool {
+        self.metrics.drain.expired()
+    }
+
     // One ticket records totals for its whole decode batch.
     pub fn speculation(&self, proposed: usize, accepted: usize) {
-        let mut s = self.metrics.0.lock().unwrap();
+        let mut s = self.metrics.counters.lock().unwrap();
         s.drafted += proposed as u64;
         s.accepted += accepted as u64;
     }
 
     pub fn admit(&mut self, slot: usize, cached: usize) {
         self.slot = Some(slot);
-        let mut s = self.metrics.0.lock().unwrap();
+        let mut s = self.metrics.counters.lock().unwrap();
         s.waiting -= 1;
         s.running += 1;
         s.kv[slot] = cached;
@@ -277,14 +288,14 @@ impl Ticket {
 
     pub fn block(&mut self, computed: usize, elapsed: Duration) {
         self.prefill += elapsed;
-        let mut s = self.metrics.0.lock().unwrap();
+        let mut s = self.metrics.counters.lock().unwrap();
         s.computed += computed as u64;
         s.kv[self.slot.unwrap()] += computed;
     }
 
     pub fn emit(&mut self, count: usize, prompt: usize, cached: usize) {
         let now = Instant::now();
-        let mut s = self.metrics.0.lock().unwrap();
+        let mut s = self.metrics.counters.lock().unwrap();
         if let Some(last) = self.previous.replace(now) {
             // A speculative batch verifies multiple tokens at once. Distribute
             // the step time over those tokens instead of inserting zero gaps.
@@ -309,7 +320,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let mut s = self.metrics.0.lock().unwrap();
+        let mut s = self.metrics.counters.lock().unwrap();
         if let Some(slot) = self.slot {
             s.running -= 1;
             s.kv[slot] = self.retained;
@@ -332,6 +343,14 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_state_is_scrapable_without_client_labels() {
+        let m = Metrics::new(4);
+        assert!(m.render().contains("\nnosia_draining 0\n"));
+        m.drain.begin();
+        assert!(m.render().contains("\nnosia_draining 1\n"));
+    }
 
     #[test]
     fn reports_separate_agent_timings() {

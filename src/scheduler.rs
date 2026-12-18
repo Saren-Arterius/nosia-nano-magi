@@ -120,7 +120,7 @@ impl Job {
     }
 
     fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Relaxed) != OPEN
+        self.state.load(Ordering::Relaxed) != OPEN || self.ticket.expired()
     }
 }
 
@@ -148,6 +148,7 @@ pub fn queue_for(sessions: usize) -> (Queue, Receiver<Job>) {
 
 impl Queue {
     pub fn submit(&self, request: Request) -> Result<Output> {
+        ensure!(!self.metrics.drain.active(), "server is draining");
         let (tx, rx) = sync_channel(OUTPUT_CAPACITY);
         let state = Arc::new(AtomicU8::new(OPEN));
         let job = Job {

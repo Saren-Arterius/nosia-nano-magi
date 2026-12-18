@@ -383,6 +383,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` to select tile prefixes before the stable GPU sort for the advanced sampler when `top_k` is at most 64. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
+| `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -532,7 +533,7 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `nosia_prefix_copy_seconds` | CUDA event time for cross-session K/V, index and snapshot copies; excludes allocation and host ID copying. |
 | `nosia_prefix_snapshots_per_session`, `nosia_prefix_snapshot_bytes_per_session` | Configured bank count and combined snapshot bytes per allocated slot. |
 | `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
-| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled` | Process settings, 0 or 1. |
+| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled` | Process settings, 0 or 1. |
 | `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
 
 Optional integration check: on an idle loopback server, set `NANO_BASE_URL`
@@ -668,11 +669,18 @@ four concurrent parser clients and compares every mask with a fresh parser.
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
 all optimizations off, then restart with one option enabled. Use
-`--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k` or
-`fused-prefill` and a new output file.
+`--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k`,
+`native-expert` or `fused-prefill` and a new output file. `combined`
+enables these options together except for parallel masks.
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.
+For cold prefill at 4K and 32K and seeded decode, code, prose and strict
+JSON, use `python3 tests/performance.py --help`. Run the same script
+against 7.3.0 and each candidate. It checks the observed switches,
+speculative activity, usage and output hashes for two sets of five trials.
+Require at least 3% higher median throughput on each target and at most
+2% regression elsewhere in each set before changing a default.
 For the 500K test, run `python3 tests/prefix_bench.py --policy last-only
 --output last.json` with `NANO_PREFIX_POLICY=last`, then `--policy adaptive
 --output adaptive.json` on the default 512K server. Compare via

@@ -1170,7 +1170,7 @@ mod gpu_tests {
         temp: f64,
         cache: bool,
     ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
-        let (q, rx) = queue_for(4);
+        let (q, rx) = queue_for(s.slots.len());
         let mut outputs = Vec::new();
         for i in 0..n {
             let req = case(tok, i, temp)?;
@@ -1227,26 +1227,40 @@ mod gpu_tests {
         );
         let dir = PathBuf::from(env::var_os("NANO_TEST_DIR").unwrap());
         let tok = Tekken::load(&dir.join("tekken.json"))?;
-        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, 4)?;
+        let mut cached = Tekken::load(&dir.join("tekken.json"))?;
+        cached.grammar_cache = crate::grammar::GrammarCache::new(32 << 20);
+        let width = crate::server_sessions(None)?.min(4);
+        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, width)?;
         let mut corrected = false;
-        for n in [1, 2, 4] {
+        for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
             for temp in [0., 0.7] {
-                let mut s = Scheduler::new(4);
-                engine.set_trials(false, false)?;
+                let mut s = Scheduler::new(width);
+                engine.set_trials(false, false, false)?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
-                if n == 4 && temp > 0. {
-                    for (fast, fused) in [(true, false), (false, true)] {
-                        engine.set_trials(fast, fused)?;
-                        let (ids, _, _) =
-                            run_cases(&mut Scheduler::new(4), &mut engine, &tok, n, temp, false)?;
+                if n == width && temp > 0. {
+                    for (fast, fused, native) in [
+                        (true, false, false),
+                        (false, true, false),
+                        (false, false, true),
+                        (true, true, true),
+                    ] {
+                        engine.set_trials(fast, fused, native)?;
+                        let (ids, _, _) = run_cases(
+                            &mut Scheduler::new(width),
+                            &mut engine,
+                            &tok,
+                            n,
+                            temp,
+                            false,
+                        )?;
                         assert_eq!(
                             ids, reference,
-                            "ordinary top-k={fast}, fused prefill={fused}"
+                            "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
                         );
                     }
-                    engine.set_trials(false, false)?;
+                    engine.set_trials(false, false, false)?;
                     // The preceding runs replaced the physical prefix banks.
-                    s = Scheduler::new(4);
+                    s = Scheduler::new(width);
                     assert_eq!(
                         run_cases(&mut s, &mut engine, &tok, n, temp, false)?.0,
                         reference
@@ -1260,7 +1274,7 @@ mod gpu_tests {
                     assert!(s.mixed_pair);
                 }
                 corrected |= s.continued_correction;
-                let mut cold = Scheduler::new(4);
+                let mut cold = Scheduler::new(width);
                 cold.tuning.pairs = true;
                 cold.tuning.parallel = true;
                 engine.set_partial(true);
@@ -1275,6 +1289,28 @@ mod gpu_tests {
                 if n == 1 {
                     assert!(accepted > 0);
                 }
+                // Compare native experts alone and then all switches used in
+                // the combined HTTP trial. Reuse the same physical banks only
+                // within a single configuration.
+                for combined in [false, true] {
+                    engine.set_trials(combined, combined, true)?;
+                    engine.set_partial(combined);
+                    let mut trial = Scheduler::new(width);
+                    trial.tuning.pairs = combined;
+                    let tokenizer = if combined { &cached } else { &tok };
+                    for hit in [false, true] {
+                        let (ids, draft, _) =
+                            run_cases(&mut trial, &mut engine, tokenizer, n, temp, hit)?;
+                        assert_eq!(
+                            ids, reference,
+                            "native batch {n} T={temp} combined={combined} cached={hit}"
+                        );
+                        if combined {
+                            assert!(draft > 0);
+                        }
+                    }
+                }
+                engine.set_partial(false);
                 eprintln!(
                     "width {n}, T={temp}: {} identical IDs, {accepted}/{proposed} accepted",
                     actual.iter().map(Vec::len).sum::<usize>()

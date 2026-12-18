@@ -6,7 +6,7 @@ usage() {
 Usage: ./install.sh [--prefix DIR] [--model-dir DIR] [--offline | --download] [--long-context]
        ./install.sh [--prefix DIR] --uninstall
 
-Install Nosia Nano 7.6.0 for Linux ARM64 / DGX Spark GB10.
+Install Nosia Nano 7.8.0 for Linux ARM64 / DGX Spark GB10.
   --prefix DIR      Install in DIR/bin and DIR/lib (default: ~/.local)
   --model-dir DIR   Use an existing checkpoint, without modifying it
   --offline         Disable model and Cargo downloads

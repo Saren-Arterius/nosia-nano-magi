@@ -75,6 +75,13 @@ tests remain separate from the CPU checks. No response persistence is enabled.
 
 ## 7.7–7.9 — Validation before 8.0
 
+7.7 includes a [client and receipt checks](tests/sparkmodelbench.md).
+The CPU checks use synthetic data. A fresh complete run on each candidate
+profile is still required before comparing scores.
+
+7.8 adds [streaming agent tasks](README.md#agent-tasks) and offline fixtures.
+Run both protocols against the candidate before reporting model accuracy.
+
 - Rerun the full SparkModelBench protocol for the candidate release. Keep
   historical receipts separate. Report the exact commit, profile, sampling
   settings, checkpoint, driver and toolchain with each measurement.

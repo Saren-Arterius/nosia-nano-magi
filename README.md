@@ -1,4 +1,4 @@
-# Nosia Nano 7.6.0
+# Nosia Nano 7.8.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -18,8 +18,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.6.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.6.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.8.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.8.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -580,7 +580,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.6.0",
+          "name": "Nosia Nano 7.8.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -691,7 +691,35 @@ Maintainers can run `./scripts/package.sh` from a clean Git checkout with
 Rust documentation, GNU tar, gzip and binutils installed. It creates both
 archives and a checksum list in `dist/`.
 
+### Agent tasks
+
+Run `python3 tests/agent_tasks.py --self-test` offline with Python 3.11+.
+For a live evaluation set `NANO_BASE_URL` to an isolated loopback `/v1`
+endpoint and `NANO_API_KEY_FILE` to the key file. Use a new result path:
+
+```sh
+python3 tests/agent_tasks.py --live --repeats 5 --output agent-tasks.json
+```
+
+Each repeat runs lookup, invoice and truncation recovery in sequence on
+both Chat and Responses, with greedy decoding and fresh synthetic data.
+Tools return local fixture data only after a complete call matches the
+expected name and arguments. Recovery retries the same prompt with a
+larger output budget and checks the truncated prefix. The final JSON
+must have the expected fields, types and values.
+
+Reports include synthetic challenges, expected answers, local tool results,
+response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
+nonempty argument or answer delta. Missing usage suppresses throughput.
+The client exits 1 if any task fails. Keep failed runs for analysis.
+
 ## Performance and licensing
+
+The [SparkModelBench instructions](tests/sparkmodelbench.md) cover the
+seven benchmark lanes, the pinned runner and offline receipt validation.
+Use a new directory per run. Only `--live` contacts a server and runs the
+upstream benchmark, which executes model-generated programs in containers.
+The offline self-test uses synthetic data.
 
 With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the 7.2.2 Docker 512K
 server decoded **67.18 tokens/s** for one stream and **96.98 tokens/s**

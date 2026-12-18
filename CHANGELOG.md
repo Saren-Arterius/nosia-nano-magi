@@ -1,5 +1,20 @@
 # Nosia Nano releases
 
+## 7.8.0 — Agent evaluation candidate
+
+- Check streamed lookup, invoice and recovery tasks on Chat and Responses.
+  Verify tool inputs, replay history and compare strict answers with fresh
+  challenges. Keep generated content and call identifiers out of reports.
+- Report accuracy, latency and usage per task. Exclude malformed responses
+  from token counts and keep failed attempts in the accuracy denominator.
+
+## 7.7.0 — Benchmark candidate
+
+- Prepare, collect and validate one candidate run of all seven SparkModelBench
+  lanes. Bind the run to the commit, model, profile and sampling parameters.
+- Check timing, transcripts, benchmark summaries and checksums offline.
+  Keep incorrect answers and timeouts visible. A new measured score is pending.
+
 ## 7.6.0 — Compatibility and distribution candidate
 
 - Add independently sampled choices, indexed streaming, aggregate usage and

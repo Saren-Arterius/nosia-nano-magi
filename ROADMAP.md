@@ -36,6 +36,10 @@ HTTP comparisons and raw-token tests are described in the README.
 
 ## 7.5 — Shared service
 
+The local candidate implements the shared server, including per-client
+admission and drain. Socket tests exercise the HTTP boundary without
+loading weights. Live concurrent model and shutdown trials remain pending.
+
 - Add revocable, independently scoped keys for inference and metrics.
   Partition prefix reuse by authenticated client and `cache_salt`.
 - Introduce per-client queue and token limits, fair admission and configurable

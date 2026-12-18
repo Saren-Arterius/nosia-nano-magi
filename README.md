@@ -1,4 +1,4 @@
-# Nosia Nano 7.4.0
+# Nosia Nano 7.5.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -18,8 +18,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.4.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.4.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.5.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.5.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -557,7 +557,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.4.0",
+          "name": "Nosia Nano 7.5.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }

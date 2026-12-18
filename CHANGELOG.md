@@ -1,5 +1,16 @@
 # Nosia Nano releases
 
+## 7.5.0 — Shared service candidate
+
+- Add reloadable inference and metrics scopes with independent credentials.
+  Partition prompt reuse by authenticated client and cache salt.
+- Account for concurrent requests and reserved tokens, return 429 on quota
+  exhaustion and balance short interactive work with older requests.
+- Expose `/ready`, aggregate quota rejections and the drain state. SIGINT
+  and SIGTERM allow admitted requests to finish up to a configured deadline.
+- Keep the single-key deployment as the default. See [shared access and
+  rotation](README.md#shared-access-and-rotation) for the Compose overlay.
+
 ## 7.4.0 — Agent performance experiments
 
 - Add a bounded, opt-in cache of compiled JSON grammars and validators.

@@ -12,7 +12,9 @@ src=$work/$name-source
 pkg=$work/$name-linux-aarch64
 mkdir -p "$src" "$pkg/bin" "$pkg/scripts" "$out"
 git archive HEAD -- .gitignore .gitattributes Cargo.toml Cargo.lock build.rs \
-    README.md BENCHMARK.md LICENSE NOTICE THIRD_PARTY_NOTICES.md MODEL-LICENSE.md \
+    Dockerfile .dockerignore compose.yaml compose.lan.yaml \
+    README.md CHANGELOG.md BENCHMARK.md LICENSE NOTICE THIRD_PARTY_NOTICES.md MODEL-LICENSE.md \
+    examples/opencode-512k.json \
     install.sh model.sha256 check.sh test_sessions.py sparkbench.py src cuda tests scripts |
     tar -xf - -C "$src"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
@@ -28,7 +30,8 @@ if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' "$work/strings"; then
     echo "Unexpected private build path in release executable" >&2
     exit 1
 fi
-cp "$src"/{README.md,BENCHMARK.md,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md,install.sh,model.sha256} "$pkg/"
+cp "$src"/{README.md,CHANGELOG.md,BENCHMARK.md,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md,install.sh,model.sha256} "$pkg/"
+cp -r "$src/examples" "$pkg/"
 cp "$src/scripts/nosia-nano" "$pkg/scripts/"
 cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$pkg/"
 (cd "$pkg" && sha256sum bin/nosia-nano > binary.sha256)

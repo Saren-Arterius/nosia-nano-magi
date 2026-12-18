@@ -1,11 +1,45 @@
-# Nosia Nano 7.1 — DGX Spark measurements
+# Nosia Nano — DGX Spark measurements
+
+## 7.2.0 — Native and Docker
+
+On 18 December 2026, `tests/serve_bench.py` compared the native server and
+the Docker Compose service on one NVIDIA DGX Spark GB10. Both used the same
+checkpoint, FP4 + MTP, CUDA 13.0, cuBLAS 13.1.0.3 and driver 580.196.07.
+The client used authenticated HTTP on loopback with streamed completions.
+
+Each run warmed up the loaded engine, then measured five pairs of requests
+with 4,096 input tokens and 96 output tokens. Each pair used a fresh cache
+salt followed by an exact replay. The table shows median time to first
+nonempty text and end-to-end throughput (96 divided by median elapsed
+seconds through `[DONE]`). Cold means no prefix reuse. Model load time is
+excluded.
+
+| Profile | Server | Cold first text (ms) | Cached first text (ms) | Cold tokens/s | Cached tokens/s |
+|---|---|---:|---:|---:|---:|
+| 270K × 8 | Native | 794.46 | 1.52 | 43.38 | 69.13 |
+| 270K × 8 | Docker | 808.34 | 1.91 | 43.08 | 68.94 |
+| 512K × 4 | Native | 774.91 | 1.33 | 43.90 | 69.07 |
+| 512K × 4 | Docker | 778.03 | 1.57 | 43.73 | 69.07 |
+
+All four runs returned the same completion text (SHA-256
+`cfbb9c3816afb335db45440c9af829e89cdef947fa802ea46526d13c301e0715`).
+The session counts describe the server configuration. The timing test used
+one client and one prompt. These measurements do not establish throughput
+under concurrent load or a SparkIndex score for 7.2.0.
+
+In a separate OpenCode 2.6.4 test, the 512K container processed 506,195
+input tokens, called `read`, reused 505,856 tokens on the next turn and
+returned both the reference at the start of the prompt and the file contents.
+The complete tool round trip took 223.6 seconds.
+
+## 7.1 — SparkIndex 2.1
 
 On 18 December 2026, the v7.1 engine completed all seven SparkModelBench
 lanes on one NVIDIA DGX Spark GB10, Linux ARM64, CUDA 13.0, driver 580.196.07.
 The **local** SparkIndex 2.1 score was **92.2/100**. The result has not
 been submitted to the public leaderboard.
 
-## Conditions
+### Conditions
 
 - [SparkModelBench](https://github.com/enntity/sparkmodelbench/tree/a569d6d688ce470ed3c6ad17887805106a00448b),
   protocol v2, `sparkmodelbench-v1`, low effort, all default lengths and trials.
@@ -29,7 +63,7 @@ been submitted to the public leaderboard.
 | Decode | 12.0 / 12 |
 | Concurrency | 8.0 / 8 |
 
-## Results
+### Results
 
 - Median decode: 84.42 tokens/s code, 80.75 prose, 111.66 structured;
   geometric mean 91.31. All 15 generation checks passed.
@@ -44,9 +78,9 @@ been submitted to the public leaderboard.
   by 0.002531 nat/token versus the Q8 baseline. The BF16 argmax was recovered
   on all 512 positions. This finite check does not guarantee exact decoding.
 
-## Provenance
+### Provenance
 
-The distribution executable is rebuilt from the same Rust and CUDA engine
+The 7.1.0 distribution executable was rebuilt from the same Rust and CUDA engine
 sources with local paths remapped. These measurements refer to the original
 benchmark build. The release includes separate SHA-256 checksums.
 

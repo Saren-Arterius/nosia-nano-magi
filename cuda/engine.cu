@@ -66,7 +66,7 @@ struct Session {
     cudaGraphExec_t graphs[2][GRAPHS]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, aligned = 0;
     bool ready = false;
-    BF *keys() const { return data + 9 * capacity * 512; }
+    BF *keys() const { return data + kv_offset(9, capacity); }
     Lane lane() const {
         return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow};
     }
@@ -424,7 +424,7 @@ struct Engine {
             matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
             matvec<<<dim3(32, n), 256>>>(weight(w[6]), r->x, r->v, 256, D);
         }
-        cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, cache + 8 * capacity * 512, position, index,
+        cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, cache + kv_offset(8, capacity), position, index,
                                         lanes, 8);
         return gemm.status;
     }
@@ -434,7 +434,7 @@ struct Engine {
         auto *index = s->step.draft_position + i;
         draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
         compressed_mv(packed[72][4], r->x, r->q, 4096, D);
-        decode_attention(r->q, cache + 8 * capacity * 512, r->mixed, prompt->scores, 1, 0, index,
+        decode_attention(r->q, cache + kv_offset(8, capacity), r->mixed, prompt->scores, 1, 0, index,
                          dsa->selected);
         dynamic_mx<<<4096 / 128, 128>>>(r->mixed);
         compressed_mv(packed[72][7], r->mixed, r->update, D, 4096);
@@ -679,7 +679,7 @@ struct Engine {
                     project(4, r->q, 4096);
                 project(5, r->k, 256);
                 project(6, r->v, 256);
-                auto *kv = cache + capacity * 512 * l.slot;
+                auto *kv = cache + kv_offset(l.slot, capacity);
                 cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, kv, position, index, lanes, l.slot);
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
@@ -781,7 +781,9 @@ struct Engine {
             return cudaGetErrorString(rc);                                                         \
     } while (0)
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
-                               const uint64_t *top) {
+                               const uint64_t *top, size_t context, size_t reserved) {
+    if (context != CONTEXT || !reserved || reserved > SLOTS)
+        return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
     if (prop.major != 12 || prop.minor != 1)
@@ -798,8 +800,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
     // can otherwise be refused solely because the checkpoint is cached.
     auto fp4 = e->dense_layout();
-    size_t required = bytes + sizeof(Workspace) + sizeof(Prompt) + extra + fp4 + (4ULL << 30) +
-                      cache_bytes(CONTEXT) + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    size_t per_session = sizeof(Workspace) + cache_bytes(CONTEXT) + 2 * sizeof(Snapshot);
+    size_t required = bytes + reserved * per_session + sizeof(Prompt) + extra + fp4 +
+                      (4ULL << 30) + sizeof(IndexBuffers) + SCRATCH_BYTES;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -812,16 +815,20 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
             free = std::min(total, kib * 1024);
         }
         if (free < required)
-            return "insufficient GPU memory: stop other inference engines";
+            return "insufficient GPU memory: reduce reserved sessions or stop other inference engines";
     }
     TRY(cudaMalloc(&e->base, bytes));
-    auto &primary = e->sessions[0];
-    primary.capacity = CONTEXT;
-    TRY(cudaMalloc(&primary.ws, sizeof(Workspace)));
+    for (size_t i = 0; i < reserved; ++i) {
+        auto &seq = e->sessions[i];
+        seq.capacity = CONTEXT;
+        TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
+        TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT)));
+        if (reserved > 1)
+            TRY(cudaMalloc(&seq.saved, 2 * sizeof(Snapshot)));
+    }
     TRY(cudaMalloc(&e->prompt, sizeof(Prompt)));
     TRY(cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
-    TRY(cudaMalloc(&primary.data, cache_bytes(CONTEXT)));
-    e->bind(primary);
+    e->bind(e->sessions[0]);
     TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
@@ -946,7 +953,7 @@ static const char *reserve(Session &seq, int needed, int keep) {
                                seq.capacity * 512 * sizeof(BF), keep * 512 * sizeof(BF), 9,
                                cudaMemcpyDeviceToDevice);
         if (!rc)
-            rc = cudaMemcpy2D(data + 9 * capacity * 512, capacity * 128 * sizeof(BF), seq.keys(),
+            rc = cudaMemcpy2D(data + kv_offset(9, capacity), capacity * 128 * sizeof(BF), seq.keys(),
                               seq.capacity * 128 * sizeof(BF), keep * 128 * sizeof(BF), 9,
                               cudaMemcpyDeviceToDevice);
         if (rc) {
@@ -1308,13 +1315,14 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
 }
 
 extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const uint32_t *tokens,
-                                 const size_t *remaining, uint32_t *out, int *count) {
+                                 const size_t *remaining, uint32_t *out, int *count, int *proposed) {
     if (!n || n > SLOTS)
         return "invalid batch size";
     Workspace::Step step{};
     bool used[SLOTS]{}, dense = true;
     bool paired =
         n > 1 && n <= size_t(e->pair_limit) && *std::min_element(remaining, remaining + n) >= 2;
+    *proposed = paired ? int(n) : 0;
     for (size_t i = 0; i < n; ++i) {
         size_t id = slots[i];
         if (id >= SLOTS || used[id] || tokens[i] >= VOCAB || !remaining[i])
@@ -1351,8 +1359,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
                 return err;
             out[0] = next;
         } else {
-            int proposed;
-            if (auto *err = nc_verify(e, tokens[0], width, out, count, &proposed))
+            if (auto *err = nc_verify(e, tokens[0], width, out, count, proposed))
                 return err;
         }
         seq.pos = e->position;

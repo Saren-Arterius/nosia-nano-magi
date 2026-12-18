@@ -3,14 +3,15 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--prefix DIR] [--model-dir DIR] [--offline | --download]
+Usage: ./install.sh [--prefix DIR] [--model-dir DIR] [--offline | --download] [--long-context]
        ./install.sh [--prefix DIR] --uninstall
 
-Install Nosia Nano 7.1.0 for Linux ARM64 / DGX Spark GB10.
+Install Nosia Nano 7.2.0 for Linux ARM64 / DGX Spark GB10.
   --prefix DIR      Install in DIR/bin and DIR/lib (default: ~/.local)
   --model-dir DIR   Use an existing checkpoint, without modifying it
   --offline         Disable model and Cargo downloads
   --download        Allow downloading missing model files without a prompt
+  --long-context    Build for 524288 tokens and 2–4 server sessions (source only)
   --uninstall       Remove this installation, keeping the model
   -h, --help        Show help
 EOF
@@ -20,7 +21,7 @@ need() { command -v "$1" >/dev/null || die "Missing command: $1"; }
 
 prefix=${PREFIX:-"$HOME/.local"}
 model=${MODEL_DIR:-}
-offline=0 download=0 remove=0
+offline=0 download=0 remove=0 long_context=0
 while (( $# )); do
     case $1 in
         --prefix|--model-dir)
@@ -29,6 +30,7 @@ while (( $# )); do
             shift ;;
         --offline) offline=1 ;;
         --download) download=1 ;;
+        --long-context) long_context=1 ;;
         --uninstall) remove=1 ;;
         --help|-h) usage; exit ;;
         *) die "Unknown option: $1 (see --help)" ;;
@@ -90,16 +92,26 @@ if [[ -d $CUDA_HOME/lib64 ]]; then
     export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 if [[ -f $root/binary.sha256 || -e $root/bin/nosia-nano ]]; then
+    (( !long_context )) || die '--long-context requires a source archive or Git checkout'
     (cd "$root" && sha256sum --strict -c binary.sha256) || die 'Binary checksum failed'
     engine=$root/bin/nosia-nano
 else
     need cargo
     need g++
     [[ -x $CUDA_HOME/bin/nvcc ]] || die 'CUDA Toolkit 13 required. Set CUDA_HOME.'
-    flags=(--locked --release --target-dir "$root/target")
-    if (( offline )); then flags+=(--offline); fi
-    (cd "$root" && cargo build "${flags[@]}")
-    engine=$root/target/release/nosia-nano
+    target=$root/target
+    flags=(--locked --release)
+    if (( long_context )); then
+        flags+=(--features=long-context)
+        target=$root/target/long
+    fi
+    if (( offline )); then
+        # A rustup proxy runs before Cargo can process --offline.
+        export RUSTUP_AUTO_INSTALL=0
+        flags+=(--offline)
+    fi
+    (cd "$root" && cargo build "${flags[@]}" --target-dir "$target")
+    engine=$target/release/nosia-nano
 fi
 if ! libs=$(LC_ALL=C ldd "$engine" 2>&1) || [[ $libs == *"not found"* ]]; then
     die "Cannot load engine. Check glibc, CUDA 13 runtime and cuBLAS: $libs"

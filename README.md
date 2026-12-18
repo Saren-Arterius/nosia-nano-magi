@@ -1,15 +1,21 @@
-# Nosia Nano 7.1.0
+# Nosia Nano 7.2.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves a loopback
-OpenAI-compatible API and a CLI. It supports streaming, tool calls, up to
-eight active sessions and a context limit of 270,336 tokens including output.
-Installation and inference need no Python, PyTorch, Docker or vLLM.
+on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
+OpenAI-compatible API and a CLI. It supports streamed function calls and
+two context profiles: 270,336 tokens with up to eight sessions by default,
+or [524,288 tokens with up to four sessions](#512k-context).
+Choose a native executable or [Docker Compose](#docker-compose). Neither
+runtime requires Python, PyTorch or vLLM.
+
+See the [7.2.0 release notes and upgrade instructions](CHANGELOG.md).
 
 ## Quick start
 
-Extract `nosia-nano-7.1.0-linux-aarch64.tar.gz` and open its directory.
-The same commands work in the source archive or a Git checkout.
+Extract `nosia-nano-7.2.0-linux-aarch64.tar.gz` for the prebuilt 270K
+engine, or `nosia-nano-7.2.0-source.tar.gz` for both build profiles and
+Docker Compose. Open the extracted directory. The following commands
+install the standard native build from either archive or a Git checkout.
 
 ```bash
 ./install.sh
@@ -41,7 +47,7 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
   }'
 ```
 
-## Requirements
+## Native requirements
 
 | Installation | Required software |
 |---|---|
@@ -81,6 +87,91 @@ For offline source installation, run `cargo fetch --locked` while connected
 on the build machine first. If you have the release checksums, verify the
 archives with `sha256sum -c SHA256SUMS` before extraction.
 
+## Docker Compose
+
+Use the source tree on a Linux ARM64 Spark with a CUDA 13 compatible host
+driver, NVIDIA Container Toolkit, Docker with BuildKit and Compose 2.30+
+(`gpus: all`). The multi-stage build pins Rust and CUDA by image digest.
+It downloads crates from the lock file and builds offline. The final image
+uses the CUDA base runtime and adds cuBLAS, cuBLASLt, the engine and notices.
+No host Rust or CUDA compiler is required. Review the [model license](MODEL-LICENSE.md)
+and obtain the checkpoint separately. Stop any running native server before
+loading a container; the two copies will not fit on one Spark.
+
+```bash
+# Point to the directory containing params.json and the four shards.
+export MODEL_DIR="$HOME/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6"
+manifest="$PWD/model.sha256"
+(cd "$MODEL_DIR" && sha256sum --strict -c "$manifest")
+
+# One time only. Never commit the key or put it in a build argument.
+mkdir -p -m 700 "$HOME/.config/nosia-nano"
+(umask 077; set -C; openssl rand -hex 32 > "$HOME/.config/nosia-nano/api-key")
+export NANO_UID="$(id -u)" NANO_GID="$(id -g)"
+
+docker compose build
+docker compose up -d --no-build --wait --wait-timeout 240
+docker compose ps
+curl -fsS http://127.0.0.1:8888/health
+printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" |
+  curl -fsS -H @- http://127.0.0.1:8888/v1/models
+```
+
+By default Compose publishes **127.0.0.1:8888** and runs the **512K** build
+with four sessions. For the standard build, use `NANO_PROFILE=270k docker
+compose up -d --build --wait --wait-timeout 240` (eight sessions by default).
+Keep `NANO_PROFILE`, `MODEL_DIR`, `NANO_UID` and `NANO_GID` in a local `.env`
+for persistent configuration. `NANO_PORT` changes the host port. Use a
+non-root UID that can read the key and all model files. The seven model
+files and `NANO_API_KEY_FILE` (default `~/.config/nosia-nano/api-key`) are
+individual read-only bind mounts. Docker resolves snapshot symlinks on the
+host. Recreate the container after replacing any of the mounted files.
+
+For a **trusted LAN only**, add the following to `.env`, using the actual
+server IPv4 address, then run `docker compose up -d --build --wait`:
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.lan.yaml
+NANO_LAN_IP=192.0.2.10
+```
+
+This keeps the loopback port and adds the LAN port. Inside the container
+the engine listens on `0.0.0.0:18765`. Docker publishes the ports directly;
+no systemd relay is needed. HTTP exposes the Bearer key and conversations
+in cleartext. Prefer loopback plus `ssh -N -L 18888:127.0.0.1:8888 user@spark`
+and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
+before the API. Do not expose this service directly to the Internet.
+
+`docker compose logs -f nano` shows load time and session count. The public
+`GET /health` checks HTTP readiness after model load; it does not generate
+tokens. `restart: unless-stopped` restarts the container on process exit
+or daemon restart. An unhealthy status alone does not restart it.
+`docker compose down` stops and removes the service but keeps the weights,
+key and built images. Then use the native commands above to switch back.
+
+### 512K context
+
+From a source archive or Git checkout, install the long-context build in a
+separate prefix. Stop the standard server before starting this one.
+
+```bash
+./install.sh --long-context --prefix "$HOME/apps/nano-512k"
+NANO_SESSIONS=4 "$HOME/apps/nano-512k/bin/nosia-nano" serve
+```
+
+The long-context server reserves all configured GPU caches at startup.
+`NANO_SESSIONS` accepts 2, 3 or 4 (default 4). Each cache uses 5.625 GiB
+for K/V and DSA keys, plus recurrent state and snapshots. Four caches
+use 22.5 GiB for K/V and keys alone. If startup reports insufficient
+memory, lower `NANO_SESSIONS` and retry. The standard build keeps its
+original on-demand allocation and accepts 2 to 8 sessions (default 8).
+
+`GET /v1/models` reports the active `max_model_len`. The limit includes the
+prompt, chat template, tool definitions and requested output. For example,
+reserving 8,192 output tokens leaves 516,096 input tokens in the 512K build.
+HTTP requests are limited to 16 MiB. For large inputs use HTTP or `batch`
+with token IDs; CLI text prompts are limited to 64 KiB.
+
 ## CLI and API
 
 ```bash
@@ -101,7 +192,139 @@ The HTTP server exposes `GET /v1/models`, `POST /tokenize`,
 `POST /v1/completions` and `POST /v1/chat/completions`. It implements a
 subset of the OpenAI API: use greedy decoding (`temperature: 0`, `n: 1`).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
-prefix reuse. Port 8888 is excluded.
+prefix reuse. Send the headers and body within 30 seconds; long generations
+can continue beyond this deadline.
+
+The native server defaults to loopback. `NANO_BIND` accepts an IPv4
+address. All non-loopback binds require `NANO_API_KEY_FILE`; setting it
+also enables authentication on loopback. Use one random key of 32–256
+printable ASCII characters without spaces. The server reads it once
+at startup. All API requests except `GET /health` require
+`Authorization: Bearer <key>` when enabled. Example for a trusted LAN:
+
+```bash
+# Replace the example address with the Spark's LAN address.
+NANO_BIND=192.0.2.10 NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key" \
+  nosia-nano serve 8888
+```
+
+### Prometheus and sparkDash
+
+Both server profiles expose `GET /metrics` (Prometheus text 0.0.4) and
+`GET /version` (JSON) at the root of the HTTP service. They use the same
+authentication as `/v1/models`. Scrapes never start inference. For Compose:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" |
+  curl --noproxy '*' -fsS -H @- http://127.0.0.1:8888/metrics
+```
+
+The `vllm:` series follow the interface used by sparkDash's OpenAI-compatible
+collector. Its backend label can therefore read `vllm`; `/version` identifies
+the actual engine as Nosia Nano. The exporter does not configure sparkDash
+or persist any samples. A collector using the server key also has inference
+access. Keep that key in a protected credentials file. Example Prometheus
+job for a collector sharing the host network:
+
+```yaml
+scrape_configs:
+  - job_name: nosia-nano
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["127.0.0.1:8888"]
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/api-key
+```
+
+Counters reset when the server restarts. Apply `rate()` to counters to
+obtain rates, e.g. `rate(vllm:generation_tokens_total[1m])`. No prompts,
+user identifiers, salts, tool arguments or credentials appear in labels.
+
+| Metric | Meaning |
+|---|---|
+| `vllm:num_requests_running`, `vllm:num_requests_waiting` | Admitted jobs and jobs awaiting a slot, including the input channel. |
+| `nosia_requests_total{outcome}` | Scheduler jobs completed, cancelled, failed (`error`) or rejected at submission. HTTP validation and auth errors are excluded. |
+| `vllm:prompt_tokens_total`, `vllm:prompt_tokens_cached_total` | Prompt length including hits, and tokens reused, recorded at first token. `prefix_cache_queries_total` and `prefix_cache_hits_total` expose the same counts for the cache ratio. |
+| `nosia_prefill_computed_tokens_total` | New tokens processed per successful prefill block, including work on later cancellations. |
+| `vllm:generation_tokens_total` | Live engine output including reasoning and control tokens, before HTTP stop-string filtering. |
+| `vllm:request_prefill_time_seconds`, `vllm:request_prefill_kv_computed_tokens` | Summary sums and counts for finished prefills. Time sums the engine calls for each request, excluding queueing and other jobs. |
+| `vllm:time_to_first_token_seconds`, `vllm:e2e_request_latency_seconds`, `vllm:inter_token_latency_seconds` | Cumulative histograms. First token and completion are timed from enqueue, excluding tokenization and network writes. Decode step time is shared across tokens emitted together. |
+| `vllm:request_decode_time_seconds`, `vllm:request_time_per_output_token_seconds` | First-to-last token time and its per-token average, for completed multi-token jobs. |
+| `vllm:spec_decode_num_draft_tokens_total`, `vllm:spec_decode_num_accepted_tokens_total` | MTP proposals submitted for verification and accepted draft tokens, excluding the target token. |
+| `nosia_context_tokens`, `nosia_sessions`, `nosia_kv_cache_used_tokens` | Per-session context, configured slots and logical KV positions used by active requests and retained prompts. |
+| `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
+
+Optional integration check: on an idle loopback server, set `NANO_BASE_URL`
+and `NANO_API_KEY_FILE` as below, then run
+`SPARKDASH_DIR="$HOME/sparkDash" node tests/sparkdash.mjs` with a trusted
+checkout and its Node dependencies installed. This imports `LlmProbe` in
+a separate process and sends two short completions to verify cache reuse.
+It does not contact the dashboard API or write its settings.
+
+### Tool calls and OpenCode
+
+`/v1/chat/completions` accepts function tools with `tool_choice: "auto"`
+(default) or `"none"`, with or without streaming. In a stream, each
+`delta.tool_calls` entry starts with an index, ID, type and function name.
+Concatenate `function.arguments` fragments by index. Only execute a call
+after `finish_reason: "tool_calls"` and validation of the complete JSON.
+The client runs the tool and returns a `role: "tool"` message with the same
+`tool_call_id` after the assistant message. `stream_options.include_usage`
+adds a usage event before `[DONE]`.
+
+For OpenCode v2 with the default Compose service, see the complete
+[512K configuration](examples/opencode-512k.json). It expects the key in
+`~/.config/nosia-nano/api-key` and connects to loopback port `8888`.
+For the standard native server, merge the following into `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "nosia/nano",
+  "providers": {
+    "nosia": {
+      "name": "Nosia DGX Spark",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:18765/v1" },
+      "body": { "temperature": 0, "reasoning_effort": "low" },
+      "models": {
+        "nano": {
+          "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "name": "Nosia Nano 7.2.0",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "limit": { "context": 270336, "output": 8192 }
+        }
+      }
+    }
+  }
+}
+```
+
+Remove any previous `body.tools`, `body.tool_choice` or `body.stream`
+overrides so OpenCode can send its tool definitions and request streaming.
+Set `limit.context` to `524288` when using the long-context server.
+For Compose, copy the key securely to `~/.config/nosia-nano/api-key`
+on the OpenCode machine (mode `0600`). Set `providers.nosia.settings`
+to `{"baseURL":"http://127.0.0.1:8888/v1","apiKey":"{file:~/.config/nosia-nano/api-key}"}`,
+adjusting the address for the LAN or SSH tunnel.
+The model requests tool calls; OpenCode applies local permissions and
+executes the tools on the client machine.
+
+For a project dedicated to the 512K profile, add this top-level setting
+to its `opencode.json` to keep a 500K prompt through a tool round trip:
+
+```json
+{
+  "compaction": { "auto": true, "background": false, "buffer": 16384 }
+}
+```
+
+OpenCode v2 normally reserves 15% for [compaction](https://opencode.ai/docs/compaction).
+With this setting it starts summarizing at 507,904 tokens. The 16,384-token
+reserve must cover the next tool result and output. Increase it for large
+tool results. This setting applies to every model in that configuration.
 
 ## Development
 
@@ -112,7 +335,32 @@ cargo build --release --locked
 bash tests/install.sh                       # isolated fixtures; no model required
 ./check.sh                                  # Rust and CUDA checks on a GB10
 python3 test_sessions.py                    # against a fresh server on port 18765
+python3 tests/stream_tools.py               # tool calls, results and SSE parity
 ```
+
+For Docker, build both images with `NANO_PROFILE=270k docker compose build`
+and `NANO_PROFILE=512k docker compose build`, then run `bash tests/docker.sh`
+with `MODEL_DIR` set. To run HTTP checks against a running container, export
+`NANO_BASE_URL=http://127.0.0.1:8888/v1` and
+`NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"`. Run `test_sessions.py`
+against a fresh eight-session server. `python3 tests/serve_bench.py` checks
+authentication when configured, warms up the engine, then measures five
+uncached requests and their cached replays. Compare the output hash and
+median timings with identical model, profile and libraries. This small
+HTTP comparison is independent of SparkIndex.
+
+For the optional 512K profile:
+
+```bash
+cargo build --release --locked --features long-context --target-dir target/long
+cargo test --locked --features long-context
+# With a running long-context server, match its NANO_SESSIONS setting:
+NANO_SESSIONS=4 python3 tests/long_context.py
+```
+
+The long test takes several minutes. It submits a 524,224-token prompt,
+checks retrieval, replays that prompt alongside shorter independent
+sessions, and verifies the exact limit and rejection of an extra token.
 
 Python 3 is used by the developer checks. Set `MODEL_DIR` for `check.sh`
 if your checkpoint is outside the standard cache. To run the full-model
@@ -124,11 +372,13 @@ archives and a checksum list in `dist/`.
 
 ## Performance and licensing
 
-The original v7.1 build scored **92.2/100** in a local SparkIndex 2.1
-reconstruction. See [measurements and limitations](BENCHMARK.md).
+See [native and Docker measurements for 7.2.0](BENCHMARK.md#720--native-and-docker).
+The **92.2/100** local SparkIndex 2.1 score applies to the
+[original v7.1 build](BENCHMARK.md#71--sparkindex-21).
 
 The engine is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE)
-and [dependency licenses](THIRD_PARTY_NOTICES.md). NVIDIA software is
-provided separately. Model weights are excluded and subject to the
+and [dependency licenses](THIRD_PARTY_NOTICES.md). NVIDIA libraries are
+separate dependencies for native installations; the container includes
+NVIDIA software subject to its own licenses. Model weights are excluded and subject to the
 [Mistral 5 Ecosystem Open-Weight License](MODEL-LICENSE.md), including
 separate commercial licensing requirements for certain uses and businesses.

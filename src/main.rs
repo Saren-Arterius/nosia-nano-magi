@@ -2,6 +2,7 @@ mod chat;
 mod engine;
 #[cfg(test)]
 mod gpu_tests;
+mod metrics;
 mod scheduler;
 mod server;
 mod tokenizer;
@@ -20,8 +21,27 @@ use std::{
 use tokenizer::Tekken;
 use weights::Plan;
 
-pub const CONTEXT: usize = 270336;
+pub const CONTEXT: usize = if cfg!(feature = "long-context") {
+    524_288
+} else {
+    270_336
+};
 const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+
+fn server_sessions(value: Option<&str>) -> Result<usize> {
+    let max = if cfg!(feature = "long-context") {
+        4
+    } else {
+        engine::SLOTS
+    };
+    let Some(value) = value else { return Ok(max) };
+    let n: usize = value.parse().context("invalid NANO_SESSIONS")?;
+    ensure!(
+        (2..=max).contains(&n),
+        "expected NANO_SESSIONS in 2..={max}"
+    );
+    Ok(n)
+}
 
 fn validate(ids: &[u32], max: usize) -> Result<()> {
     ensure!(
@@ -232,11 +252,26 @@ fn main() -> Result<()> {
     }
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
-        ensure!(args.next().is_none() && port != 0 && port != 8888, HELP);
+        ensure!(args.next().is_none() && port != 0, HELP);
+        let access = server::Access::from_env()?;
+        let sessions = match env::var("NANO_SESSIONS") {
+            Ok(value) => server_sessions(Some(&value))?,
+            Err(env::VarError::NotPresent) => server_sessions(None)?,
+            Err(e) => return Err(e.into()),
+        };
+        // Standard sessions grow on demand. In long mode all caches must fit at startup.
+        let reserved = if cfg!(feature = "long-context") {
+            sessions
+        } else {
+            1
+        };
         let start = Instant::now();
-        let mut engine = Engine::load(&Plan::load(&dir)?)?;
-        eprintln!("Loaded FP4 + MTP in {:.2} s", start.elapsed().as_secs_f64());
-        return server::serve(&tok, &mut engine, port);
+        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, reserved)?;
+        eprintln!(
+            "Loaded FP4 + MTP in {:.2} s, {sessions} sessions, {CONTEXT} positions per session",
+            start.elapsed().as_secs_f64()
+        );
+        return server::serve(&tok, &mut engine, port, sessions, &access);
     }
     let default_mode = match env::var("NANO_MODE") {
         Ok(m) => serde_json::from_value::<Mode>(m.into()).context("invalid NANO_MODE")?,
@@ -301,11 +336,30 @@ mod tests {
         assert!(validate(&[1; 2047], 1).is_ok());
         assert!(validate(&[1; 2047], 2).is_ok());
         assert!(validate(&vec![1; 262144], 8192).is_ok());
-        assert!(validate(&vec![1; 262144], 8193).is_err());
+        let expected = if cfg!(feature = "long-context") {
+            524_288
+        } else {
+            270_336
+        };
+        assert!(validate(&vec![1; expected - 8192], 8192).is_ok());
+        assert!(validate(&vec![1; expected - 8192], 8193).is_err());
         assert!(validate(&[], 1).is_err());
         assert!(validate(&[262144], 1).is_err());
         assert!(validate(&[1], 0).is_err());
         assert!(validate(&[1], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn session_limits_match_the_build() {
+        let max = if cfg!(feature = "long-context") { 4 } else { 8 };
+        assert_eq!(server_sessions(None).unwrap(), max);
+        for n in 0..=9 {
+            assert_eq!(
+                server_sessions(Some(&n.to_string())).is_ok(),
+                (2..=max).contains(&n)
+            );
+        }
+        assert!(server_sessions(Some("invalid")).is_err());
     }
 
     #[test]

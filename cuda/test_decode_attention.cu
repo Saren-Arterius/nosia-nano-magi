@@ -2,6 +2,9 @@
 #include <cassert>
 #include <cstdio>
 
+static_assert(kv_offset(8, 524288) == (size_t(1) << 31));
+static_assert(kv_offset(8, 524288, 524287) + 512 == 9ULL * 524288 * 512);
+
 template <class T> T *alloc(size_t count) {
     T *ptr;
     assert(!cudaMallocManaged(&ptr, count * sizeof(T)));

@@ -55,6 +55,8 @@ install=(./install.sh --prefix "$prefix")
 ./install.sh --help > /dev/null
 reject "${install[@]}" --unknown
 reject "${install[@]}" --offline --download
+reject "${install[@]}" --long-context --offline --model-dir "$FIXTURES"
+grep -q 'source' "$tmp/error"
 reject "${install[@]}" --offline
 reject "${install[@]}"
 reject "${install[@]}" --model-dir "$tmp/absent"
@@ -71,11 +73,13 @@ grep -qx unrelated "$cli"
 rm "$cli"
 
 "${install[@]}" --offline --model-dir "$FIXTURES"
-"$cli" --version | grep -q '7.1.0'
+"$cli" --version | grep -Fxq 'nosia-nano 7.2.0'
 "$cli" generate 'two words' 32 > "$tmp/output"
 printf 'fp4\n%s\ngenerate\ntwo words\n32\n' "$FIXTURES" | diff -u - "$tmp/output"
 "$cli" serve | tail -2 | diff -u <(printf 'serve\n18765\n') -
-reject "$cli" serve 8888
+"$cli" serve 8888 | tail -2 | diff -u <(printf 'serve\n8888\n') -
+reject "$cli" serve 0
+reject "$cli" serve 65536
 "${install[@]}" --offline --model-dir "$FIXTURES"
 cp bin/nosia-nano "$tmp/good"
 echo '# changed' >> bin/nosia-nano
@@ -109,4 +113,27 @@ cd "$HOME"
 "$cli" inspect
 "$pkg/install.sh" --prefix "$prefix" --uninstall
 [[ -s $model/params.json && ! -e $cli ]]
+
+# The 512K profile needs a source build; a binary package must not silently
+# install the standard profile when the longer context is requested.
+cd "$pkg"
+mv bin/nosia-nano "$tmp/mock-engine"
+rm binary.sha256
+export CUDA_HOME="$tmp/cuda"
+mkdir -p "$CUDA_HOME/bin"
+ln -s /bin/true "$CUDA_HOME/bin/nvcc"
+cat > "$tmp/mocks/cargo" <<'EOF'
+#!/bin/bash
+set -eu
+[[ ${RUSTUP_AUTO_INSTALL:-1} == 0 ]]
+printf '%s\n' "$@" > "$FIXTURES/build-flags"
+target=${!#}
+mkdir -p "$target/release"
+cp "$FIXTURES/../mock-engine" "$target/release/nosia-nano"
+EOF
+chmod +x "$tmp/mocks/cargo"
+"${install[@]}" --offline --long-context --model-dir "$FIXTURES"
+grep -Fxq -- '--offline' "$FIXTURES/build-flags"
+grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"
+"${install[@]}" --uninstall
 echo "Installer checks passed."

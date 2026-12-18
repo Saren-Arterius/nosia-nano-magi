@@ -15,6 +15,8 @@ unsafe extern "C" {
         bytes: u64,
         layers: *const Layer,
         top: *const u64,
+        context: usize,
+        reserved: usize,
     ) -> *const c_char;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
@@ -68,6 +70,7 @@ unsafe extern "C" {
         remaining: *const usize,
         output: *mut u32,
         count: *mut i32,
+        proposed: *mut i32,
     ) -> *const c_char;
     fn nc_close(handle: *mut c_void);
 }
@@ -157,6 +160,10 @@ impl Engine {
     }
 
     pub fn load(plan: &Plan) -> Result<Self> {
+        Self::load_reserved(plan, 1)
+    }
+
+    pub fn load_reserved(plan: &Plan, reserved: usize) -> Result<Self> {
         ensure!(
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
@@ -170,6 +177,8 @@ impl Engine {
                 plan.bytes,
                 plan.layers.as_ptr(),
                 plan.model.as_ptr(),
+                crate::CONTEXT,
+                reserved,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
@@ -218,12 +227,22 @@ impl Engine {
         Ok((result >= 0).then_some(result as u32))
     }
 
+    #[cfg(test)]
     pub fn decode_batch(
         &mut self,
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
+        Ok(self.decode_measured(slots, tokens, remaining)?.0)
+    }
+
+    pub fn decode_measured(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        remaining: &[usize],
+    ) -> Result<(Vec<Vec<u32>>, usize)> {
         let n = slots.len();
         ensure!(
             (1..=SLOTS).contains(&n) && tokens.len() == n && remaining.len() == n,
@@ -231,6 +250,7 @@ impl Engine {
         );
         let mut out = [0; SLOTS];
         let mut counts = [0; SLOTS];
+        let mut proposed = 0;
         // The FFI packs accepted tokens in slot order, up to SLOTS total.
         unsafe {
             check(nc_decode(
@@ -241,6 +261,7 @@ impl Engine {
                 remaining.as_ptr(),
                 out.as_mut_ptr(),
                 counts.as_mut_ptr(),
+                &mut proposed,
             ))?;
         }
         let mut groups = Vec::with_capacity(n);
@@ -255,7 +276,11 @@ impl Engine {
             groups.push(out[cursor..cursor + length].to_vec());
             cursor += length;
         }
-        Ok(groups)
+        ensure!(
+            proposed >= 0 && cursor - n <= proposed as usize,
+            "invalid draft count"
+        );
+        Ok((groups, proposed as usize))
     }
     pub fn prefill_with_options(
         &mut self,

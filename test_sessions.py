@@ -3,9 +3,9 @@
 import concurrent.futures
 import json
 import threading
-import urllib.request
 
 from sparkbench import BASE, MODEL, request
+from tests.nano_http import send
 
 
 def stream(ids, salt, count=20, barrier=None, ready=None, cancel=False):
@@ -25,12 +25,7 @@ def stream(ids, salt, count=20, barrier=None, ready=None, cancel=False):
     chunks = []
     usage = None
     done = False
-    req = urllib.request.Request(
-        BASE + "/v1/completions",
-        json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=600) as response:
+    with send(BASE + "/v1/completions", body, timeout=600) as response:
         for line in response:
             if not line.startswith(b"data: "):
                 continue

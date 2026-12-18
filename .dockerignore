@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!cuda/*.cuh
+!cuda/engine.cu
+!src/*.rs
+!LICENSE
+!NOTICE
+!THIRD_PARTY_NOTICES.md
+!MODEL-LICENSE.md
+!model.sha256

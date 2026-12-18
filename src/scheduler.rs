@@ -2,15 +2,17 @@
 use crate::{
     chat::EOS,
     engine::{Engine, SLOTS, VERIFY},
+    metrics::{Metrics, Outcome, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
     cmp::Reverse,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        atomic::{AtomicU8, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
+    time::Instant,
 };
 
 const BLOCK: usize = 2048;
@@ -66,50 +68,80 @@ pub struct Chunk {
     pub finished: bool,
 }
 
+const OPEN: u8 = 0;
+const CANCELLED: u8 = 1;
+const STOP_STRING: u8 = 2;
+
 pub struct Output {
     pub rx: Receiver<Result<Chunk>>,
-    cancelled: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+}
+
+impl Output {
+    pub fn stop(&self) {
+        self.state.store(STOP_STRING, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        let _ = self
+            .state
+            .compare_exchange(OPEN, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
 pub struct Job {
     request: Request,
+    ticket: Ticket,
     tx: SyncSender<Result<Chunk>>,
-    cancelled: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl Job {
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) != OPEN
     }
 }
 
 #[derive(Clone)]
-pub struct Queue(SyncSender<Job>);
+pub struct Queue {
+    tx: SyncSender<Job>,
+    pub metrics: Metrics,
+}
 
+#[cfg(test)]
 pub fn queue() -> (Queue, Receiver<Job>) {
+    queue_for(SLOTS)
+}
+
+pub fn queue_for(sessions: usize) -> (Queue, Receiver<Job>) {
     let (tx, rx) = sync_channel(SLOTS);
-    (Queue(tx), rx)
+    (
+        Queue {
+            tx,
+            metrics: Metrics::new(sessions),
+        },
+        rx,
+    )
 }
 
 impl Queue {
     pub fn submit(&self, request: Request) -> Result<Output> {
         let (tx, rx) = sync_channel(OUTPUT_CAPACITY);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(OPEN));
         let job = Job {
             request,
+            ticket: self.metrics.enqueue(),
             tx,
-            cancelled: cancelled.clone(),
+            state: state.clone(),
         };
-        self.0
-            .try_send(job)
-            .map_err(|_| anyhow!("generation queue unavailable"))?;
-        Ok(Output { rx, cancelled })
+        if let Err(error) = self.tx.try_send(job) {
+            let (TrySendError::Full(mut job) | TrySendError::Disconnected(mut job)) = error;
+            job.ticket.outcome = Outcome::Rejected;
+            return Err(anyhow!("generation queue unavailable"));
+        }
+        Ok(Output { rx, state })
     }
 }
 
@@ -144,13 +176,22 @@ impl Active {
                 break;
             }
         }
+        self.job
+            .ticket
+            .emit(ids.len(), self.job.request.prompt.ids.len(), self.cached);
         let chunk = Chunk {
             ids,
             cached_tokens: self.cached,
             scores: std::mem::take(&mut self.scores),
             finished,
         };
-        self.job.tx.try_send(Ok(chunk)).is_err() || finished
+        if self.job.tx.try_send(Ok(chunk)).is_err() {
+            return true;
+        }
+        if finished {
+            self.job.ticket.outcome = Outcome::Completed;
+        }
+        finished
     }
 }
 
@@ -161,7 +202,7 @@ trait Model {
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
-    ) -> Result<Vec<Vec<u32>>>;
+    ) -> Result<(Vec<Vec<u32>>, usize)>;
 }
 
 impl Model for Engine {
@@ -182,8 +223,8 @@ impl Model for Engine {
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
-    ) -> Result<Vec<Vec<u32>>> {
-        self.decode_batch(slots, tokens, remaining)
+    ) -> Result<(Vec<Vec<u32>>, usize)> {
+        self.decode_measured(slots, tokens, remaining)
     }
 }
 
@@ -194,21 +235,38 @@ struct Slot {
     active: Option<Active>,
 }
 
-#[derive(Default)]
 struct Scheduler {
-    slots: [Slot; SLOTS],
+    slots: Vec<Slot>,
     clock: u64,
     pending: Vec<Job>,
     short_burst: usize,
     decode_due: usize,
 }
 
-pub fn run(engine: &mut Engine, incoming: Receiver<Job>) {
-    let mut scheduler = Scheduler::default();
+pub fn run(engine: &mut Engine, incoming: Receiver<Job>, sessions: usize) {
+    let mut scheduler = Scheduler::new(sessions);
     while scheduler.step(engine, &incoming) {}
 }
 
+#[cfg(test)]
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new(SLOTS)
+    }
+}
+
 impl Scheduler {
+    fn new(sessions: usize) -> Self {
+        assert!((1..=SLOTS).contains(&sessions));
+        Self {
+            slots: (0..sessions).map(|_| Slot::default()).collect(),
+            clock: 0,
+            pending: Vec::new(),
+            short_burst: 0,
+            decode_due: 0,
+        }
+    }
+
     fn choose(&self, request: &Request) -> Option<(usize, usize)> {
         self.slots
             .iter()
@@ -238,7 +296,8 @@ impl Scheduler {
     }
 
     fn admit(&mut self, index: usize, slot: usize, cached: usize) {
-        let job = self.pending.remove(index);
+        let mut job = self.pending.remove(index);
+        job.ticket.admit(slot, cached);
         let scores = if job.request.score {
             vec![0.0; job.request.prompt.ids.len()]
         } else {
@@ -257,7 +316,12 @@ impl Scheduler {
 
     fn release(&mut self, slot: usize) {
         let s = &mut self.slots[slot];
-        let a = s.active.take().unwrap();
+        let mut a = s.active.take().unwrap();
+        if a.job.state.load(Ordering::Relaxed) == STOP_STRING
+            && matches!(a.job.ticket.outcome, Outcome::Cancelled)
+        {
+            a.job.ticket.outcome = Outcome::Completed;
+        }
         // The first generated token proves prefill has completed. Do not
         // publish a partial snapshot, even when resuming an existing prompt.
         s.cache = a.last.map(|_| a.job.request.prompt);
@@ -266,7 +330,8 @@ impl Scheduler {
     }
 
     fn fail(&mut self, slot: usize, error: &anyhow::Error) {
-        let a = self.slots[slot].active.as_ref().unwrap();
+        let a = self.slots[slot].active.as_mut().unwrap();
+        a.job.ticket.outcome = Outcome::Error;
         let _ = a.job.tx.try_send(Err(anyhow!("{error:#}")));
         self.release(slot);
     }
@@ -274,7 +339,9 @@ impl Scheduler {
     fn prefill(&mut self, model: &mut impl Model, slot: usize) {
         let a = self.slots[slot].active.as_mut().unwrap();
         let end = prefill_end(a.start, a.job.request.prompt.ids.len());
+        let started = Instant::now();
         let result = model.prefill(slot, a).and_then(|first| {
+            a.job.ticket.block(end - a.start, started.elapsed());
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
                 "inconsistent prefill progress"
@@ -311,10 +378,15 @@ impl Scheduler {
                 remaining.push(a.remaining());
             }
         }
-        let result = model.decode(&slots, &tokens, &remaining).and_then(|batch| {
-            ensure!(batch.len() == slots.len(), "wrong decode batch size");
-            Ok(batch)
-        });
+        let result = model
+            .decode(&slots, &tokens, &remaining)
+            .and_then(|(batch, proposed)| {
+                ensure!(batch.len() == slots.len(), "wrong decode batch size");
+                let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
+                let first = self.slots[slots[0]].active.as_ref().unwrap();
+                first.job.ticket.speculation(proposed, accepted);
+                Ok(batch)
+            });
         match result {
             Err(error) => {
                 for slot in slots {
@@ -339,7 +411,7 @@ impl Scheduler {
     fn step(&mut self, model: &mut impl Model, incoming: &Receiver<Job>) -> bool {
         let mut partial = None;
         let mut decoding = false;
-        for i in 0..SLOTS {
+        for i in 0..self.slots.len() {
             if let Some(a) = &self.slots[i].active {
                 if a.job.cancelled() {
                     self.release(i);
@@ -438,14 +510,133 @@ mod tests {
             slots: &[usize],
             tokens: &[u32],
             remaining: &[usize],
-        ) -> Result<Vec<Vec<u32>>> {
+        ) -> Result<(Vec<Vec<u32>>, usize)> {
             self.batches.push(slots.to_vec());
             ensure!(!self.fail_decode, "decode failed");
-            Ok(tokens
-                .iter()
-                .zip(remaining)
-                .map(|(&id, &n)| vec![id; n.min(VERIFY)])
-                .collect())
+            let proposed = remaining.iter().map(|&n| n.min(VERIFY) - 1).sum();
+            Ok((
+                tokens
+                    .iter()
+                    .zip(remaining)
+                    .map(|(&id, &n)| vec![id; n.min(VERIFY)])
+                    .collect(),
+                proposed,
+            ))
+        }
+    }
+
+    #[test]
+    fn metrics_track_prefill_replay_and_speculative_generation() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
+        let first = queue.submit(request(17, BLOCK + 1, 4)).unwrap();
+        assert!(
+            queue
+                .metrics
+                .render()
+                .contains("vllm:num_requests_waiting 1\n")
+        );
+        scheduler.step(&mut model, &rx);
+        let during = queue.metrics.render();
+        assert!(during.contains("vllm:num_requests_running 1\n"));
+        assert!(during.contains("nosia_prefill_computed_tokens_total 2048\n"));
+        assert!(during.contains("vllm:generation_tokens_total 0\n"));
+        scheduler.step(&mut model, &rx);
+        assert!(
+            queue
+                .metrics
+                .render()
+                .contains("vllm:generation_tokens_total 1\n")
+        );
+        scheduler.step(&mut model, &rx);
+        assert_eq!(first.rx.try_iter().count(), 2);
+        let _again = queue.submit(request(17, BLOCK + 1, 1)).unwrap();
+        scheduler.step(&mut model, &rx);
+        let after = queue.metrics.render();
+        for line in [
+            "vllm:num_requests_waiting 0",
+            "vllm:num_requests_running 0",
+            "vllm:prompt_tokens_total 4098",
+            "vllm:prompt_tokens_cached_total 2049",
+            "vllm:prefix_cache_queries_total 4098",
+            "vllm:prefix_cache_hits_total 2049",
+            "vllm:generation_tokens_total 5",
+            "vllm:spec_decode_num_draft_tokens_total 2",
+            "vllm:spec_decode_num_accepted_tokens_total 2",
+            "vllm:time_to_first_token_seconds_count 2",
+            "vllm:inter_token_latency_seconds_count 3",
+            "vllm:e2e_request_latency_seconds_count 2",
+            "vllm:request_decode_time_seconds_count 1",
+            "vllm:request_time_per_output_token_seconds_count 1",
+            "vllm:request_prefill_kv_computed_tokens_sum 2049",
+            "nosia_kv_cache_used_tokens 2049",
+        ] {
+            assert!(after.lines().any(|l| l == line), "missing {line}");
+        }
+        assert_eq!(after, queue.metrics.render());
+    }
+
+    #[test]
+    fn metrics_stop_string_is_a_completion() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
+        let output = queue.submit(request(17, 4, 100)).unwrap();
+        scheduler.step(&mut model, &rx);
+        assert_eq!(output.rx.try_recv().unwrap().unwrap().ids, [17]);
+        output.stop();
+        drop(output);
+        drop(queue.submit(request(19, 3, 10)).unwrap());
+        scheduler.step(&mut model, &rx);
+        let text = queue.metrics.render();
+        assert!(text.contains("nosia_requests_total{outcome=\"completed\"} 1\n"));
+        assert!(text.contains("nosia_requests_total{outcome=\"cancelled\"} 1\n"));
+        assert!(text.contains("vllm:e2e_request_latency_seconds_count 1\n"));
+    }
+
+    #[test]
+    fn metrics_release_cancelled_failed_and_rejected_work() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
+        let _failed = queue.submit(request(7, 1, 1)).unwrap();
+        for _ in 1..SLOTS {
+            drop(queue.submit(request(8, 2, 1)).unwrap());
+        }
+        assert!(queue.submit(request(9, 1, 1)).is_err());
+        model.fail_prefill = true;
+        scheduler.step(&mut model, &rx);
+        let text = queue.metrics.render();
+        for line in [
+            "vllm:num_requests_waiting 0",
+            "vllm:num_requests_running 0",
+            "nosia_requests_total{outcome=\"error\"} 1",
+            "nosia_requests_total{outcome=\"rejected\"} 1",
+            "nosia_requests_total{outcome=\"cancelled\"} 7",
+            "nosia_kv_cache_used_tokens 0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn limited_server_queues_work_beyond_its_reserved_caches() {
+        for limit in 2..=4 {
+            let (queue, rx) = queue();
+            let mut scheduler = Scheduler::new(limit);
+            let mut model = Mock::default();
+            let outputs: Vec<_> = (0..=limit)
+                .map(|i| queue.submit(request(10 + i as u32, 1, 3)).unwrap())
+                .collect();
+            for _ in 0..=limit {
+                scheduler.step(&mut model, &rx);
+            }
+            assert_eq!(model.batches, [(0..limit).collect::<Vec<_>>()]);
+            assert!(outputs[limit].rx.try_recv().is_err());
+            scheduler.step(&mut model, &rx);
+            assert_eq!(
+                outputs[limit].rx.try_recv().unwrap().unwrap().cached_tokens,
+                0
+            );
+            assert_eq!(model.prefills.last().unwrap().0, 0);
         }
     }
 

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "nosia/nano",
+  "compaction": { "auto": true, "background": false, "buffer": 16384 },
+  "providers": {
+    "nosia": {
+      "name": "Nosia DGX Spark",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8888/v1",
+        "apiKey": "{file:~/.config/nosia-nano/api-key}"
+      },
+      "body": { "temperature": 0, "reasoning_effort": "low" },
+      "models": {
+        "nano": {
+          "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "name": "Nosia Nano 7.2.0",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "limit": { "context": 524288, "output": 8192 }
+        }
+      }
+    }
+  }
+}

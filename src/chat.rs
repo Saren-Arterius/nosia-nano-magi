@@ -355,24 +355,40 @@ fn encode_assistant<'a>(
     Ok(())
 }
 
-#[derive(Default)]
 struct GeneratedCall {
-    name: Vec<u8>,
-    arguments: Option<Vec<u8>>,
+    id: String,
+    name: String,
+    arguments: Option<String>,
 }
 
 impl GeneratedCall {
-    fn openai(&self) -> Value {
+    fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self {
+            id: format!("{id:09x}"),
+            name: String::new(),
+            arguments: None,
+        }
+    }
+
+    fn openai(&self) -> Value {
         json!({
-            "id":format!("{id:09x}"), "type":"function",
+            "id":self.id, "type":"function",
             "function":{
-                "name": String::from_utf8_lossy(&self.name),
-                "arguments": String::from_utf8_lossy(self.arguments.as_deref().unwrap_or_default())
+                "name": self.name,
+                "arguments": self.arguments.as_deref().unwrap_or_default()
             }
         })
     }
+}
+
+#[derive(Default)]
+pub struct StreamPosition {
+    content: usize,
+    reasoning: usize,
+    calls: usize,
+    arguments: usize,
 }
 
 #[derive(Default)]
@@ -399,8 +415,31 @@ impl Reply {
         }
     }
 
-    pub fn has_calls(&self) -> bool {
+    fn has_calls(&self) -> bool {
         !self.calls.is_empty()
+    }
+
+    pub fn finish(&mut self, eos: bool) -> Result<&'static str> {
+        self.flush();
+        if !eos && !self.stopped {
+            return Ok("length");
+        }
+        if !self.has_calls() {
+            return Ok("stop");
+        }
+        // A missing [ARGS] means the stream never announced this call.
+        // Fail the whole turn instead of asking the client to execute a subset.
+        for call in &self.calls {
+            ensure!(
+                !call.name.trim().is_empty()
+                    && call
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                "incomplete generated tool call"
+            );
+        }
+        Ok("tool_calls")
     }
 
     pub fn message(&self) -> Value {
@@ -418,33 +457,64 @@ impl Reply {
         msg
     }
 
+    // Called after each token and once after flushing the last UTF-8 bytes.
+    pub fn delta(&self, sent: &mut StreamPosition) -> Option<Value> {
+        if self.reasoning.len() > sent.reasoning {
+            let text = &self.reasoning[sent.reasoning..];
+            sent.reasoning = self.reasoning.len();
+            return Some(json!({"reasoning_content":text}));
+        }
+        if self.content.len() > sent.content {
+            let text = &self.content[sent.content..];
+            sent.content = self.content.len();
+            return Some(if self.chat {
+                json!({"content":text})
+            } else {
+                json!(text)
+            });
+        }
+
+        let call = self.calls.last()?;
+        // [ARGS] delimits the complete function name, even if it spans tokens.
+        let args = call.arguments.as_deref()?;
+        let index = self.calls.len() - 1;
+        if sent.calls != self.calls.len() {
+            sent.calls = self.calls.len();
+            sent.arguments = args.len();
+            let mut header = call.openai();
+            header["index"] = json!(index);
+            return Some(json!({"tool_calls":[header]}));
+        }
+        let fragment = &args[sent.arguments..];
+        if fragment.is_empty() {
+            return None;
+        }
+        sent.arguments = args.len();
+        Some(json!({"tool_calls":[{"index":index, "function":{"arguments":fragment}}]}))
+    }
+
     pub fn push(&mut self, id: u32, piece: &[u8], allow_stop: bool) {
         if id < 1000 {
             self.flush();
             match id {
                 THINK if self.chat => self.thinking = true,
                 END_THINK | EOS => self.thinking = false,
-                TOOL_CALL if self.tools && !self.thinking => {
-                    self.calls.push(GeneratedCall::default())
+                TOOL_CALL if self.tools && !self.thinking => self.calls.push(GeneratedCall::new()),
+                ARGS if let Some(call) = self.calls.last_mut() => {
+                    call.arguments.get_or_insert_default();
                 }
-                ARGS if let Some(call) = self.calls.last_mut() => call.arguments = Some(Vec::new()),
                 _ => {}
             }
             return;
         }
-        if !self.thinking
-            && let Some(call) = self.calls.last_mut()
-        {
-            call.arguments
-                .as_mut()
-                .unwrap_or(&mut call.name)
-                .extend_from_slice(piece);
-            return;
-        }
+        self.pending.extend_from_slice(piece);
         if self.thinking {
             self.reasoning_tokens += 1;
+        } else if self.has_calls() {
+            // Stop strings in a function name or JSON value are literal data.
+            self.append_complete(self.pending.len());
+            return;
         }
-        self.pending.extend_from_slice(piece);
 
         // Keep only an unfinished UTF-8 character or a possible stop prefix.
         // In the usual case (no stop strings), emit each piece immediately.
@@ -472,6 +542,10 @@ impl Reply {
                 .unwrap_or(0);
             end = end.min(self.pending.len() - keep);
         }
+        self.append_complete(end);
+    }
+
+    fn append_complete(&mut self, mut end: usize) {
         // Replace invalid bytes, but leave an incomplete final code point
         // for the next piece, even if earlier bytes were invalid.
         let mut start = 0;
@@ -487,13 +561,15 @@ impl Reply {
         self.append(end);
     }
 
-    pub fn flush(&mut self) {
+    fn flush(&mut self) {
         self.append(self.pending.len());
     }
 
     fn append(&mut self, end: usize) {
         let text = if self.thinking {
             &mut self.reasoning
+        } else if let Some(call) = self.calls.last_mut() {
+            call.arguments.as_mut().unwrap_or(&mut call.name)
         } else {
             &mut self.content
         };
@@ -505,6 +581,29 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_finish_an_incomplete_call_as_executable() {
+        let mut reply = Reply::new(true, true, vec![]);
+        let mut sent = StreamPosition::default();
+        reply.push(TOOL_CALL, b"", true);
+        reply.push(1000, b"read", true);
+        assert!(reply.delta(&mut sent).is_none());
+        assert_eq!(reply.finish(false).unwrap(), "length");
+        reply.push(EOS, b"", true);
+        assert!(reply.finish(true).is_err());
+        assert!(reply.delta(&mut sent).is_none());
+
+        let mut reply = Reply::new(true, true, vec![]);
+        reply.push(TOOL_CALL, b"", true);
+        reply.push(1000, b"list", true);
+        reply.push(ARGS, b"", true);
+        reply.push(1000, b"{}", true);
+        assert_eq!(reply.finish(true).unwrap(), "tool_calls");
+        reply.push(TOOL_CALL, b"", true);
+        reply.push(1000, b"read", true);
+        assert!(reply.finish(true).is_err());
+    }
 
     #[test]
     #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]

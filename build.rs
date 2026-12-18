@@ -16,7 +16,11 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/long.cuh");
     println!("cargo:rerun-if-changed=cuda/select.cuh");
     println!("cargo:rerun-if-changed=cuda/sparse.cuh");
-    let status = Command::new(cuda.join("bin/nvcc"))
+    let mut nvcc = Command::new(cuda.join("bin/nvcc"));
+    if cfg!(feature = "long-context") {
+        nvcc.arg("-DNANO_LONG_CONTEXT");
+    }
+    let status = nvcc
         .args([
             "-std=c++17",
             "-gencode=arch=compute_121a,code=sm_121a",

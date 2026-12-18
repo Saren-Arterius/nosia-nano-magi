@@ -1,17 +1,14 @@
-"""Loopback HTTP test client. No benchmark checkout is required."""
+"""HTTP test client. No benchmark checkout is required."""
 
 import json
-import urllib.request
 
-BASE = "http://127.0.0.1:18765"
+from tests.nano_http import BASE as API
+from tests.nano_http import send
+
+BASE = API.removesuffix("/v1")
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 
 
 def request(path, **body):
-    req = urllib.request.Request(
-        BASE + path,
-        json.dumps({"model": MODEL, **body}).encode() if body else None,
-        {"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with send(BASE + path, {"model": MODEL, **body} if body else None) as resp:
         return json.load(resp)

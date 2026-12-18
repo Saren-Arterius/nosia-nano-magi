@@ -63,13 +63,14 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "nosia-nano"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "anyhow",
  "base64",
  "fancy-regex",
  "serde",
  "serde_json",
+ "subtle",
 ]
 
 [[package]]
@@ -149,6 +150,12 @@ dependencies = [
  "serde_core",
  "zmij",
 ]
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"

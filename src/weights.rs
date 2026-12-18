@@ -82,6 +82,12 @@ impl Plan {
     pub fn load(dir: &Path) -> Result<Self> {
         let p: Value = serde_json::from_reader(File::open(dir.join("params.json"))?)?;
         ensure!(
+            p["max_position_embeddings"]
+                .as_u64()
+                .is_some_and(|n| n >= crate::CONTEXT as u64),
+            "checkpoint does not support the configured context length"
+        );
+        ensure!(
             p["hybrid_layer_pattern"] == PATTERN
                 && p["dim"] == 3072
                 && p["vocab_size"] == 262144

@@ -1,0 +1,53 @@
+name: nosia-nano
+x-read-only-file: &file
+  type: bind
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  nano:
+    image: nosia-nano:7.2.0-${NANO_PROFILE:-512k}
+    platform: linux/arm64
+    build:
+      context: .
+      args:
+        PROFILE: ${NANO_PROFILE:-512k}
+    restart: unless-stopped
+    init: true
+    gpus: all
+    user: "${NANO_UID:-1000}:${NANO_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      - NANO_SESSIONS
+      - NANO_API_KEY_FILE=/run/secrets/api-key
+    ports:
+      - "127.0.0.1:${NANO_PORT:-8888}:18765"
+    volumes:
+      # Resolve snapshot symlinks on the host without exposing the entire cache.
+      - <<: *file
+        source: ${MODEL_DIR:?Set MODEL_DIR to the checkpoint directory}/params.json
+        target: /model/params.json
+      - <<: *file
+        source: ${MODEL_DIR}/tekken.json
+        target: /model/tekken.json
+      - <<: *file
+        source: ${MODEL_DIR}/consolidated.safetensors.index.json
+        target: /model/consolidated.safetensors.index.json
+      - <<: *file
+        source: ${MODEL_DIR}/consolidated-00001-of-00004.safetensors
+        target: /model/consolidated-00001-of-00004.safetensors
+      - <<: *file
+        source: ${MODEL_DIR}/consolidated-00002-of-00004.safetensors
+        target: /model/consolidated-00002-of-00004.safetensors
+      - <<: *file
+        source: ${MODEL_DIR}/consolidated-00003-of-00004.safetensors
+        target: /model/consolidated-00003-of-00004.safetensors
+      - <<: *file
+        source: ${MODEL_DIR}/consolidated-00004-of-00004.safetensors
+        target: /model/consolidated-00004-of-00004.safetensors
+      - <<: *file
+        source: ${NANO_API_KEY_FILE:-${HOME}/.config/nosia-nano/api-key}
+        target: /run/secrets/api-key

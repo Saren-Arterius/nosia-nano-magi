@@ -1,0 +1,297 @@
+//! Bounded process-local inference statistics. Nothing here holds a prompt or a client ID.
+use crate::{CONTEXT, engine::SLOTS};
+use std::{
+    fmt::Write,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const BOUNDS: [f64; 22] = [
+    0., 0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.5, 1., 2., 5., 10., 20., 30., 60.,
+    120., 240., 360., 600.,
+];
+
+#[derive(Clone, Default)]
+struct Histogram {
+    bins: [u64; BOUNDS.len() + 1],
+    sum: Duration,
+}
+
+impl Histogram {
+    fn observe(&mut self, elapsed: Duration) {
+        let value = elapsed.as_secs_f64();
+        self.bins[BOUNDS.partition_point(|&b| b < value)] += 1;
+        self.sum += elapsed;
+    }
+
+    fn write(&self, out: &mut String, name: &str) {
+        writeln!(out, "# TYPE vllm:{name} histogram").unwrap();
+        let mut count = 0;
+        for (i, n) in self.bins.iter().enumerate() {
+            count += n;
+            let upper = BOUNDS
+                .get(i)
+                .map_or_else(|| "+Inf".to_owned(), f64::to_string);
+            writeln!(out, "vllm:{name}_bucket{{le=\"{upper}\"}} {count}").unwrap();
+        }
+        writeln!(
+            out,
+            "vllm:{name}_sum {}\nvllm:{name}_count {count}",
+            self.sum.as_secs_f64()
+        )
+        .unwrap();
+    }
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    sessions: usize,
+    waiting: usize,
+    running: usize,
+    kv: [usize; SLOTS],
+    outcomes: [u64; 4],
+    computed: u64,
+    prompt: u64,
+    cached: u64,
+    generated: u64,
+    drafted: u64,
+    accepted: u64,
+    prefill_time: Duration,
+    prefills: u64,
+    decode_time: Duration,
+    per_token_time: Duration,
+    decodes: u64,
+    ttft: Histogram,
+    latency: Histogram,
+    inter_token: Histogram,
+}
+
+#[derive(Clone)]
+pub struct Metrics(Arc<Mutex<Snapshot>>);
+
+impl Metrics {
+    pub fn new(sessions: usize) -> Self {
+        Self(Arc::new(Mutex::new(Snapshot {
+            sessions,
+            ..Snapshot::default()
+        })))
+    }
+
+    pub fn enqueue(&self) -> Ticket {
+        self.0.lock().unwrap().waiting += 1;
+        Ticket {
+            metrics: self.clone(),
+            submitted: Instant::now(),
+            slot: None,
+            prefill: Duration::ZERO,
+            first: None,
+            previous: None,
+            decoded: 0,
+            retained: 0,
+            outcome: Outcome::Cancelled,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        // Release the lock before formatting or writing to a client.
+        let s = self.0.lock().unwrap().clone();
+        let mut out = String::with_capacity(8192);
+        let capacity = s.sessions * CONTEXT;
+        let used = s.kv.iter().sum::<usize>();
+        macro_rules! metric {
+            ($kind:ident, $name:literal, $value:expr) => {
+                writeln!(
+                    out,
+                    concat!("# TYPE ", $name, " ", stringify!($kind), "\n", $name, " {}"),
+                    $value
+                )
+                .unwrap()
+            };
+        }
+        metric!(gauge, "nosia_sessions", s.sessions);
+        metric!(gauge, "nosia_context_tokens", CONTEXT);
+        metric!(gauge, "nosia_kv_cache_used_tokens", used);
+        metric!(gauge, "vllm:num_requests_waiting", s.waiting);
+        metric!(gauge, "vllm:num_requests_running", s.running);
+        metric!(
+            gauge,
+            "vllm:kv_cache_usage_perc",
+            used as f64 / capacity as f64
+        );
+        writeln!(out, "# TYPE vllm:cache_config_info gauge").unwrap();
+        write!(
+            out,
+            "vllm:cache_config_info{{kv_cache_size_tokens=\"{capacity}\""
+        )
+        .unwrap();
+        // Only the long profile reserves all K/V and DSA banks up front.
+        if cfg!(feature = "long-context") {
+            write!(out, ",kv_cache_memory_bytes=\"{}\"", capacity * 9 * 640 * 2).unwrap();
+        }
+        writeln!(out, "}} 1").unwrap();
+        writeln!(out, "# TYPE nosia_requests_total counter").unwrap();
+        for (label, n) in ["completed", "cancelled", "error", "rejected"]
+            .iter()
+            .zip(s.outcomes)
+        {
+            writeln!(out, "nosia_requests_total{{outcome=\"{label}\"}} {n}").unwrap();
+        }
+        metric!(counter, "nosia_prefill_computed_tokens_total", s.computed);
+        metric!(counter, "vllm:prompt_tokens_total", s.prompt);
+        metric!(counter, "vllm:prompt_tokens_cached_total", s.cached);
+        metric!(counter, "vllm:prefix_cache_queries_total", s.prompt);
+        metric!(counter, "vllm:prefix_cache_hits_total", s.cached);
+        metric!(counter, "vllm:generation_tokens_total", s.generated);
+        metric!(
+            counter,
+            "vllm:spec_decode_num_draft_tokens_total",
+            s.drafted
+        );
+        metric!(
+            counter,
+            "vllm:spec_decode_num_accepted_tokens_total",
+            s.accepted
+        );
+        for (name, sum, count) in [
+            (
+                "request_prefill_time_seconds",
+                s.prefill_time.as_secs_f64(),
+                s.prefills,
+            ),
+            (
+                "request_prefill_kv_computed_tokens",
+                (s.prompt - s.cached) as f64,
+                s.prefills,
+            ),
+            (
+                "request_decode_time_seconds",
+                s.decode_time.as_secs_f64(),
+                s.decodes,
+            ),
+            (
+                "request_time_per_output_token_seconds",
+                s.per_token_time.as_secs_f64(),
+                s.decodes,
+            ),
+        ] {
+            writeln!(
+                out,
+                "# TYPE vllm:{name} summary\nvllm:{name}_sum {sum}\nvllm:{name}_count {count}"
+            )
+            .unwrap();
+        }
+        s.ttft.write(&mut out, "time_to_first_token_seconds");
+        s.latency.write(&mut out, "e2e_request_latency_seconds");
+        s.inter_token.write(&mut out, "inter_token_latency_seconds");
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    Error,
+    Rejected,
+}
+
+/// Follows a job through both queues and the slot, including every early drop.
+pub struct Ticket {
+    metrics: Metrics,
+    submitted: Instant,
+    slot: Option<usize>,
+    prefill: Duration,
+    first: Option<Instant>,
+    previous: Option<Instant>,
+    decoded: u32,
+    retained: usize,
+    pub outcome: Outcome,
+}
+
+impl Ticket {
+    // One ticket records totals for its whole decode batch.
+    pub fn speculation(&self, proposed: usize, accepted: usize) {
+        let mut s = self.metrics.0.lock().unwrap();
+        s.drafted += proposed as u64;
+        s.accepted += accepted as u64;
+    }
+
+    pub fn admit(&mut self, slot: usize, cached: usize) {
+        self.slot = Some(slot);
+        let mut s = self.metrics.0.lock().unwrap();
+        s.waiting -= 1;
+        s.running += 1;
+        s.kv[slot] = cached;
+    }
+
+    pub fn block(&mut self, computed: usize, elapsed: Duration) {
+        self.prefill += elapsed;
+        let mut s = self.metrics.0.lock().unwrap();
+        s.computed += computed as u64;
+        s.kv[self.slot.unwrap()] += computed;
+    }
+
+    pub fn emit(&mut self, count: usize, prompt: usize, cached: usize) {
+        let now = Instant::now();
+        let mut s = self.metrics.0.lock().unwrap();
+        if let Some(last) = self.previous.replace(now) {
+            // A speculative batch verifies multiple tokens at once. Distribute
+            // the step time over those tokens instead of inserting zero gaps.
+            let interval = (now - last) / count as u32;
+            for _ in 0..count {
+                s.inter_token.observe(interval);
+            }
+            s.kv[self.slot.unwrap()] += count;
+            self.decoded += count as u32;
+        } else {
+            self.first = Some(now);
+            self.retained = prompt;
+            s.prompt += prompt as u64;
+            s.cached += cached as u64;
+            s.prefills += 1;
+            s.prefill_time += self.prefill;
+            s.ttft.observe(now - self.submitted);
+        }
+        s.generated += count as u64;
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut s = self.metrics.0.lock().unwrap();
+        if let Some(slot) = self.slot {
+            s.running -= 1;
+            s.kv[slot] = self.retained;
+        } else {
+            s.waiting -= 1;
+        }
+        if matches!(self.outcome, Outcome::Completed) {
+            s.latency.observe(self.submitted.elapsed());
+            if self.decoded > 0 {
+                let elapsed = self.previous.unwrap() - self.first.unwrap();
+                s.decodes += 1;
+                s.decode_time += elapsed;
+                s.per_token_time += elapsed / self.decoded;
+            }
+        }
+        s.outcomes[self.outcome as usize] += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_amortize_speculative_batch_intervals() {
+        let m = Metrics::new(1);
+        let mut ticket = m.enqueue();
+        ticket.admit(0, 0);
+        ticket.emit(1, 1, 0);
+        ticket.previous = Some(Instant::now() - Duration::from_millis(36));
+        ticket.emit(4, 1, 0);
+        let text = m.render();
+        assert!(text.contains("inter_token_latency_seconds_bucket{le=\"0\"} 0\n"));
+        assert!(text.contains("inter_token_latency_seconds_count 4\n"));
+    }
+}

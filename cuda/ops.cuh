@@ -9,7 +9,16 @@
 
 using BF = __nv_bfloat16;
 constexpr int D = 3072, VOCAB = 262144, WINDOW = 2048;
+#ifdef NANO_LONG_CONTEXT
+constexpr int CONTEXT = 524288;
+#else
 constexpr int CONTEXT = 270336;
+#endif
+// The MTP bank alone starts at BF16 element 2^31 with 512K positions.
+__host__ __device__ constexpr size_t kv_offset(int layer, int capacity, int row = 0) {
+    return (size_t(layer) * capacity + row) * 512;
+}
+
 constexpr int Q = 3072, K = 9216, V = 4608, CONV = Q + K + V;
 constexpr int SLOTS = 8;
 constexpr int GDP_SIZE = 24 * 64 * 128, TAPS = 3 * CONV;
@@ -429,7 +438,7 @@ __global__ void cache_rows(const float *k, const float *v, T *kv, int start, con
         if (lanes) {
             const auto &l = lanes[blockIdx.y];
             int row = l.position - (layer == 8);
-            l.kv[(layer * l.capacity + row) * 512 + i] = BF(fp8(value, scale));
+            l.kv[kv_offset(layer, l.capacity, row) + i] = BF(fp8(value, scale));
             return;
         }
     }
@@ -448,7 +457,7 @@ __global__ void attention(const float *q, const T *kv, float *out, int length,
     if constexpr (std::is_same_v<T, BF>) {
         if (lanes) {
             const auto &l = lanes[blockIdx.y];
-            kv = l.kv + layer * l.capacity * 512;
+            kv = l.kv + kv_offset(layer, l.capacity);
             length = l.position + 1;
         }
     }
@@ -519,7 +528,7 @@ __global__ void score_keys(const float *q, const BF *kv, float *scores, int leng
     length = (position ? *position + 1 : length) + row;
     if (lanes) {
         const auto &l = lanes[row];
-        kv = l.kv + layer * l.capacity * 512;
+        kv = l.kv + kv_offset(layer, l.capacity);
         length = l.position + 1;
     }
     int key = blockIdx.x * 8 + threadIdx.x / 32;
@@ -549,7 +558,7 @@ __global__ void mix_values(const float *scores, const BF *kv, float *out, int le
     length = (position ? *position + 1 : length) + row;
     if (lanes) {
         const auto &l = lanes[row];
-        kv = l.kv + layer * l.capacity * 512;
+        kv = l.kv + kv_offset(layer, l.capacity);
         length = l.position + 1;
     }
     __shared__ float p[WINDOW];

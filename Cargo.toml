@@ -9,6 +9,7 @@ publish = false
 
 [features]
 long-context = []
+paged-context = []
 
 [dependencies]
 anyhow = "1"

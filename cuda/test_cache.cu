@@ -22,6 +22,29 @@ int main() {
     assert(std::count_if(plan, plan + SNAPSHOTS, [](size_t v) { return v > 0; }) == 6);
     auto *e = new Engine;
     Session &src = e->sessions[0], &dst = e->sessions[1];
+#ifdef NANO_PAGED_CONTEXT
+    constexpr int n = 5 * WINDOW + 5;
+    assert(!cudaSetDevice(0));
+    assert(!cudaFree(nullptr));
+    assert(nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false));
+    assert(e->session_limit == 2);
+    static_assert(SELECT_BYTES < (1200ULL << 20));
+    static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
+    size_t full[SNAPSHOTS]{};
+    assert(nc_plan_checkpoints(full, SNAPSHOTS, 0, CONTEXT - 1));
+    assert(full[0] == CONTEXT - 1);
+    assert(*std::max_element(full + 1, full + SNAPSHOTS) == CONTEXT - WINDOW);
+    for (auto *s : {&src, &dst}) {
+        assert(!init_pages(*s));
+        assert(!reserve(*s, n, 0));
+        assert(s->capacity == CONTEXT && s->pages.mapped() == 2 * s->pages.tile());
+        assert(s->pages.mapped() < CONTEXT);
+        for (int i = 0; i < 9; ++i) {
+            assert(!cudaMemset(s->data + kv_offset(i, CONTEXT), 22, (n + 1) * 512 * sizeof(BF)));
+            assert(!cudaMemset(s->keys() + i * CONTEXT * 128, 22, (n + 1) * 128 * sizeof(BF)));
+        }
+    }
+#else
     constexpr int n = 3 * WINDOW + 5;
     src.capacity = 6 * WINDOW;
     dst.capacity = 5 * WINDOW;
@@ -30,11 +53,12 @@ int main() {
         assert(!reserve(*s, n, 0));
         assert(!cudaMemset(s->data, 22, cache_bytes(s->capacity)));
     }
+#endif
     for (int layer = 0; layer < 9; ++layer) {
         assert(!cudaMemset(src.data + kv_offset(layer, src.capacity), 1 + layer,
-                           src.capacity * 512 * sizeof(BF)));
+                           (n + 1) * 512 * sizeof(BF)));
         assert(!cudaMemset(src.keys() + layer * src.capacity * 128, 11 + layer,
-                           src.capacity * 128 * sizeof(BF)));
+                           (n + 1) * 128 * sizeof(BF)));
     }
     // Leave the live state and generated suffix different from the immutable prompt.
     uint32_t ids[n]{};
@@ -84,6 +108,55 @@ int main() {
     assert(dst.bank(n) < 0 && dst.bank(3 * WINDOW) < 0);
     assert(!snapshot(dst, WINDOW, true, false));
     check_byte(dst.ws->last, 1 + src.bank(WINDOW));
+#ifdef NANO_PAGED_CONTEXT
+    assert(nc_clone_prefix(e, 0, 2, n, n));
+    assert(nc_part(e, 2, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    auto *old = src.data;
+    assert(!reserve(src, 2 * src.pages.tile() + 1, n));
+    assert(src.data == old && src.pages.mapped() == 3 * src.pages.tile());
+    assert(!nc_reclaim(e, 0, true));
+    assert(src.pages.mapped() == 2 * src.pages.tile() && src.ready);
+    assert(!nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(out == 0 && src.pos == n);
+    uint32_t invalid = VOCAB;
+    assert(nc_part(e, 0, &invalid, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(!nc_checkpoints(e, 0, saved, SNAPSHOTS));
+    assert(src.ready && src.pages.mapped() == 2 * src.pages.tile());
+#ifdef NANO_PAGE_TEST
+    src.pages.fail_unmap_at = 34;
+    assert(nc_part(e, 0, ids, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(!src.ready && nc_checkpoints(e, 0, saved, SNAPSHOTS));
+    assert(nc_clone_prefix(e, 0, 1, n, n));
+    // Even stale native metadata must not permit reading a partial mapping.
+    src.ready = true;
+    assert(nc_checkpoints(e, 0, saved, SNAPSHOTS));
+    assert(nc_clone_prefix(e, 0, 1, n, n));
+#endif
+    assert(!nc_reclaim(e, 0, false));
+    assert(!src.pages.mapped() && !src.ready && src.data == old);
+    assert(nc_clone_prefix(e, 0, 1, n, n));
+    assert(nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(!reserve(src, 1, 0) && src.data == old);
+    assert(nc_paged_bytes() == cache_bytes(src.pages.tile() + dst.pages.tile()));
+    assert(!reserve(dst, 2 * dst.pages.tile(), 0));
+    assert(!reserve(dst, 1, 0)); // evict previous large prompt before generation
+    assert(nc_paged_bytes() == cache_bytes(src.pages.tile() + dst.pages.tile()));
+#ifdef NANO_PAGE_TEST
+    dst.pages.fail_unmap_at = 18 + 24;
+    dst.pages.fail_create_at = 18 + 25;
+    assert(dst.pages.grow(3 * dst.pages.tile()));
+    assert(nc_paged_bytes() ==
+           cache_bytes(3 * dst.pages.tile()) + size_t(7) * dst.pages.tile() * 512 * sizeof(BF));
+    assert(!nc_reclaim(e, 1, false));
+    assert(nc_paged_bytes() == cache_bytes(src.pages.tile()));
+#endif
+    printf("1M: scratch %zu, workspace %zu, prompt %zu, snapshots %zu, index %zu bytes\n",
+           SCRATCH_BYTES, sizeof(Workspace), sizeof(Prompt), SNAPSHOTS * sizeof(Snapshot),
+           sizeof(IndexBuffers));
+#endif
     nc_close(e);
+#ifdef NANO_PAGED_CONTEXT
+    assert(nc_paged_bytes() == 0);
+#endif
     puts("Prefix copies and exact replay passed");
 }

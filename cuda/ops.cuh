@@ -9,7 +9,11 @@
 
 using BF = __nv_bfloat16;
 constexpr int D = 3072, VOCAB = 262144, WINDOW = 2048;
-#ifdef NANO_LONG_CONTEXT
+#if defined(NANO_PAGED_CONTEXT) && defined(NANO_LONG_CONTEXT)
+#error "select only one context profile"
+#elif defined(NANO_PAGED_CONTEXT)
+constexpr int CONTEXT = 1048576;
+#elif defined(NANO_LONG_CONTEXT)
 constexpr int CONTEXT = 524288;
 #else
 constexpr int CONTEXT = 270336;

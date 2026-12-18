@@ -26,8 +26,15 @@ int main() {
     }
     for (int i = 0; i < 2; ++i) {
         auto &seq = e->sessions[i];
+#ifdef NANO_PAGED_CONTEXT
+        assert(!cudaSetDevice(0));
+        assert(!cudaFree(nullptr));
+        assert(!init_pages(seq));
+        assert(!seq.pages.grow(16));
+#else
         seq.capacity = 16;
         assert(!cudaMalloc(&seq.data, cache_bytes(seq.capacity)));
+#endif
         assert(!cudaMalloc(&seq.ws, sizeof(Workspace)));
         assert(!cudaMemset(seq.ws, 0, sizeof(Workspace)));
         seq.pos = 7 + i;

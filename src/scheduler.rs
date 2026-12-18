@@ -250,6 +250,8 @@ impl Staged {
 }
 
 trait Model {
+    #[cfg(feature = "paged-context")]
+    fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()>;
     fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>>;
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
     fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
@@ -269,6 +271,11 @@ trait Model {
 }
 
 impl Model for Engine {
+    #[cfg(feature = "paged-context")]
+    fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+        self.reclaim(slot, cached)
+    }
+
     fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
         self.stage(slots, tokens)
     }
@@ -319,6 +326,10 @@ impl Model for Engine {
 
 #[derive(Default)]
 struct Slot {
+    #[cfg(feature = "paged-context")]
+    reclaim: Option<Metrics>,
+    #[cfg(feature = "paged-context")]
+    retired: bool,
     cache: Option<Prompt>,
     checkpoints: Checkpoints,
     last_used: u64,
@@ -326,6 +337,17 @@ struct Slot {
 }
 
 impl Slot {
+    fn usable(&self) -> bool {
+        #[cfg(feature = "paged-context")]
+        {
+            !self.retired
+        }
+        #[cfg(not(feature = "paged-context"))]
+        {
+            true
+        }
+    }
+
     fn hit(&self, request: &Request) -> usize {
         // Once the first token was emitted the prompt banks are immutable,
         // even while decode is appending K/V and updating the live state.
@@ -410,12 +432,13 @@ impl Scheduler {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.active.is_none())
+            .filter(|(_, s)| s.usable() && s.active.is_none())
             .min_by_key(|(_, s)| s.eviction_key())?;
         let (source, cached) = self
             .slots
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.usable())
             .map(|(i, s)| (i, s.hit(request)))
             .min_by_key(|&(i, hit)| {
                 let s = &self.slots[i];
@@ -496,6 +519,10 @@ impl Scheduler {
         }
         self.clock += 1;
         s.last_used = self.clock;
+        #[cfg(feature = "paged-context")]
+        {
+            s.reclaim = Some(a.job.ticket.metrics());
+        }
     }
 
     fn fail(&mut self, slot: usize, error: &anyhow::Error) {
@@ -759,6 +786,24 @@ impl Scheduler {
                 }
             }
         }
+        // Release completed suffixes before blocking on the input queue or
+        // reusing a slot. Failed releases must never publish cache hits.
+        #[cfg(feature = "paged-context")]
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(metrics) = slot.reclaim.take()
+                && let Err(error) = model.reclaim(i, slot.cache.is_some())
+            {
+                slot.cache = None;
+                eprintln!("Failed to reclaim cache for slot {i}: {error:#}");
+                // Retry from an empty session at the same virtual address.
+                // A second failure excludes this slot, even as a fork source.
+                if let Err(reset) = model.reclaim(i, false) {
+                    slot.retired = true;
+                    eprintln!("Retiring slot {i}: {reset:#}");
+                }
+                metrics.invalidate_slot(i, slot.retired);
+            }
+        }
         self.pending.retain(|job| !job.cancelled());
         if !decoding && partial.is_none() && self.pending.is_empty() {
             let Ok(job) = incoming.recv() else {
@@ -771,6 +816,16 @@ impl Scheduler {
         self.pending
             .extend(incoming.try_iter().take(SLOTS - self.pending.len()));
         self.pending.retain(|job| !job.cancelled());
+        #[cfg(feature = "paged-context")]
+        if self.slots.iter().all(|slot| slot.retired) {
+            for mut job in self.pending.drain(..) {
+                job.ticket.outcome = Outcome::Error;
+                let _ = job
+                    .tx
+                    .try_send(Err(anyhow!("no usable paged GPU sessions")));
+            }
+            return true;
+        }
 
         // Short prompts (including cache hits) can join the next decode batch
         // immediately. Cap overtaking to give the oldest long prompt a turn.
@@ -999,6 +1054,10 @@ mod tests {
 
     #[derive(Default)]
     struct Mock {
+        #[cfg(feature = "paged-context")]
+        released: Vec<(usize, bool)>,
+        #[cfg(feature = "paged-context")]
+        failed_releases: usize,
         validate_grammar: bool,
         staged: Vec<Staged>,
         committed: Vec<i32>,
@@ -1011,6 +1070,15 @@ mod tests {
     }
 
     impl Model for Mock {
+        #[cfg(feature = "paged-context")]
+        fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+            self.released.push((slot, cached));
+            if self.failed_releases > 0 {
+                self.failed_releases -= 1;
+                return Err(anyhow!("simulated persistent driver failure"));
+            }
+            Ok(())
+        }
         fn stage(&mut self, slots: &[usize], _: &[u32]) -> Result<Vec<Staged>> {
             assert_eq!(self.staged.len(), slots.len());
             Ok(std::mem::take(&mut self.staged))
@@ -1814,6 +1882,93 @@ mod tests {
         assert!(long.rx.try_recv().is_err());
         scheduler.step(&mut model, &rx);
         assert_eq!(long.rx.try_recv().unwrap().unwrap().ids, [7]);
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_release_precedes_idle_and_preserves_only_valid_prompts() -> Result<()> {
+        let (q, rx) = queue();
+        let mut scheduler = Scheduler::new(1);
+        let mut model = Mock::default();
+        let a = q.submit(request(12, BLOCK + 1, 16))?;
+        scheduler.step(&mut model, &rx);
+        assert!(model.released.is_empty());
+        drop(a);
+        let _b = q.submit(request(7, 37, 1))?;
+        scheduler.step(&mut model, &rx);
+        assert_eq!(model.released, [(0, false)]);
+        let c = q.submit(request(7, 37, 8))?;
+        scheduler.step(&mut model, &rx);
+        assert_eq!(model.released, [(0, false), (0, true)]);
+        assert_eq!(c.rx.try_recv()??.cached_tokens, 37);
+        model.fail_decode = true;
+        scheduler.step(&mut model, &rx);
+        assert!(
+            q.metrics
+                .render()
+                .contains("\nnosia_kv_cache_used_tokens 0\n")
+        );
+        drop(q);
+        assert!(!scheduler.step(&mut model, &rx));
+        assert_eq!(model.released, [(0, false), (0, true), (0, false)]);
+        assert!(scheduler.slots[0].cache.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_reclaim_retries_without_cache_then_isolates_failed_slots() -> Result<()> {
+        for failures in [1, 2] {
+            let (q, rx) = queue_for(2);
+            let mut s = Scheduler::new(2);
+            let mut model = Mock::default();
+            let _a = q.submit(request(9, 53, 1))?;
+            s.step(&mut model, &rx);
+            model.failed_releases = failures;
+            let b = q.submit(request(9, 53, 1))?;
+            s.step(&mut model, &rx);
+            assert_eq!(model.released, [(0, true), (0, false)]);
+            assert_eq!(b.rx.try_recv()??.cached_tokens, 0);
+            assert!(
+                q.metrics
+                    .render()
+                    .contains("\nnosia_kv_cache_used_tokens 53\n")
+            );
+            // Slot 1 was never used and wins the LRU tie after the reset.
+            // Only a healthy slot 0 may take the next cold prompt.
+            assert!(s.slots[1].cache.is_some());
+            assert_eq!(s.slots[0].retired, failures == 2);
+            assert_eq!(
+                s.choose(&request(10, 12, 1)).unwrap().slot,
+                usize::from(failures == 2)
+            );
+            assert!(q.metrics.render().contains(&format!(
+                "\nnosia_paged_cache_retired_sessions {}\n",
+                usize::from(failures == 2)
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_unavailable_engine_rejects_work_instead_of_waiting() -> Result<()> {
+        let (q, rx) = queue_for(1);
+        let mut s = Scheduler::new(1);
+        let mut model = Mock::default();
+        let _a = q.submit(request(9, 53, 1))?;
+        s.step(&mut model, &rx);
+        model.failed_releases = 2;
+        let b = q.submit(request(9, 53, 1))?;
+        s.step(&mut model, &rx);
+        assert!(b.rx.try_recv()?.is_err());
+        assert!(s.choose(&request(10, 12, 1)).is_none());
+        assert!(
+            q.metrics
+                .render()
+                .contains("\nnosia_kv_cache_used_tokens 0\n")
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,10 +1,15 @@
 use crate::{
-    engine::{Decoding, Engine, Mode, SLOTS},
+    engine::{Decoding, Engine, Mode},
     tokenizer::Tekken,
     weights::Plan,
 };
 use anyhow::Result;
 use std::{path::PathBuf, time::Instant};
+
+pub(crate) fn validation_widths() -> Vec<usize> {
+    let max = crate::server_sessions(None).unwrap();
+    [1, 2, 3, 4, 8].into_iter().filter(|&n| n <= max).collect()
+}
 
 fn corpus(tok: &Tekken) -> Result<Vec<Vec<u32>>> {
     let json: String = (0..20)
@@ -102,6 +107,109 @@ fn reference(engine: &mut Engine, ids: &[u32], length: usize) -> Result<Vec<u32>
     Ok(tokens)
 }
 
+// Exercise the exact context boundary on either profile. The target-only
+// run has independent prompt and decode paths from the scheduler replay.
+#[test]
+#[ignore = "exclusive GB10 only: two full prefills, retrieval and last-ID checks"]
+fn gpu_context_boundary() -> Result<()> {
+    use crate::CONTEXT;
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut ids = vec![1, 3];
+    let mut filler = Vec::new();
+    tok.encode(
+        "The tide rises and falls. The shore is quiet. ",
+        &mut filler,
+    )?;
+    let mut question = Vec::new();
+    tok.encode(
+        "\nWhat is the archive access code? Reply with the code only.",
+        &mut question,
+    )?;
+    question.extend([4, 34, 35]);
+    let length = 32;
+    ids.extend(filler.iter().cycle().take(512));
+    tok.encode(
+        "\nThe archive access code is BLUE-48217. Remember this code.\n",
+        &mut ids,
+    )?;
+    ids.extend(
+        filler
+            .iter()
+            .cycle()
+            .take(CONTEXT - length - question.len() - ids.len()),
+    );
+    ids.extend(question);
+    assert_eq!(ids.len() + length, CONTEXT);
+    assert!(crate::validate(&ids, length + 1).is_err());
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let now = Instant::now();
+    let expected = reference(&mut engine, &ids, length)?;
+    eprintln!(
+        "context={CONTEXT} target_s={:.3} ids={expected:?}",
+        now.elapsed().as_secs_f64()
+    );
+    // Consume the final valid token at CONTEXT-1, then ensure the next
+    // step fails before touching any address beyond that row.
+    engine.next(expected[length - 1])?;
+    assert!(engine.next(1000).is_err());
+    #[cfg(feature = "paged-context")]
+    {
+        engine.reclaim(0, false)?;
+        assert_eq!(crate::engine::paged_bytes(), 0);
+    }
+    let now = Instant::now();
+    let first = start(&mut engine, 0, &ids, 0, length)?;
+    eprintln!("prefill_s={:.3}", now.elapsed().as_secs_f64());
+    engine.clone_prefix(0, 1, ids.len(), ids.len())?;
+    let fork = start(&mut engine, 1, &ids, ids.len(), length)?;
+    assert_eq!([first, fork], [expected[0]; 2]);
+    #[cfg(feature = "paged-context")]
+    assert_eq!(crate::engine::paged_bytes(), 2 * 12079595520);
+    let mut got = [vec![first], vec![fork]];
+    let mut drafts = 0;
+    while got[0].len() < length {
+        let remaining = length - got[0].len();
+        let (step, count) = engine.decode_measured(
+            &[0, 1],
+            &[*got[0].last().unwrap(), *got[1].last().unwrap()],
+            &[remaining; 2],
+        )?;
+        assert_eq!(step[0], step[1]);
+        drafts += count;
+        for (row, next) in got.iter_mut().zip(step) {
+            row.extend(next);
+            assert_eq!(row, &expected[..row.len()]);
+        }
+    }
+    assert!(drafts > 0);
+    assert_eq!(got[0], expected);
+    #[cfg(feature = "paged-context")]
+    {
+        engine.reclaim(1, false)?;
+        assert_eq!(crate::engine::paged_bytes(), 12079595520);
+        engine.reclaim(0, true)?;
+        assert_eq!(start(&mut engine, 0, &ids, ids.len(), length)?, first);
+        engine.reclaim(0, false)?;
+        assert_eq!(crate::engine::paged_bytes(), 0);
+    }
+    let mut reply = crate::Reply::after(&ids);
+    for &id in &expected {
+        reply.push(id, tok.piece(id)?);
+    }
+    eprintln!(
+        "context={CONTEXT} final_id={} drafts={drafts} answer={:?}",
+        expected[length - 1],
+        reply.text
+    );
+    assert!(reply.text.contains("BLUE-48217"));
+    Ok(())
+}
+
 fn start(
     engine: &mut Engine,
     slot: usize,
@@ -132,7 +240,8 @@ fn start(
 fn gpu_sessions() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
     let tok = Tekken::load(&root.join("tekken.json"))?;
-    let mut engine = Engine::load(&Plan::load(&root)?)?;
+    let width = crate::server_sessions(None)?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, width)?;
     let mut jobs = Vec::new();
     let length = 40;
     for (i, n) in [63, 2067, 2048, 2019, 87, 6147, 127, 114]
@@ -152,23 +261,23 @@ fn gpu_sessions() -> Result<()> {
         let expected = reference(&mut engine, &ids, length)?;
         jobs.push((ids, expected));
     }
-    let mut got = vec![Vec::new(); SLOTS];
-    for (slot, (ids, expected)) in jobs.iter().enumerate() {
+    let mut got = vec![Vec::new(); width];
+    for (slot, (ids, expected)) in jobs.iter().take(width).enumerate() {
         let first = start(&mut engine, slot, ids, 0, length)?;
         assert_eq!(first, expected[0]);
         got[slot].push(first);
     }
     // Alternate singleton and mixed steps, including the primary workspace
     // parked outside the active set, DSA at 2049, and every batch width.
-    let mut total = SLOTS;
+    let mut total = width;
     engine.pair_limit(4)?;
     let mut accepted = [0; 5];
     let mut rejected = [0; 5];
     for step in 0.. {
-        let mut slots: Vec<_> = (0..SLOTS)
-            .map(|j| (j + step * 3) % SLOTS)
+        let mut slots: Vec<_> = (0..width)
+            .map(|j| (j + step * 3) % width)
             .filter(|&i| got[i].len() < length)
-            .take([8, 1, 7, 6, 5, 4, 3, 2][step % SLOTS])
+            .take([8, 1, 7, 6, 5, 4, 3, 2][step % 8])
             .collect();
         if slots.is_empty() {
             break;
@@ -197,11 +306,13 @@ fn gpu_sessions() -> Result<()> {
             got[slot].extend(ids);
         }
     }
-    assert_eq!(total, SLOTS * length);
+    assert_eq!(total, width * length);
     eprintln!("paired drafts accepted={accepted:?} rejected={rejected:?}");
-    assert!(accepted[2..].iter().all(|&v| v > 0) && rejected.iter().sum::<usize>() > 0);
+    assert!(
+        accepted[2..=width.min(4)].iter().all(|&v| v > 0) && rejected.iter().sum::<usize>() > 0
+    );
     eprintln!("{total} greedy IDs equal across changing batches");
-    for (slot, (ids, expected)) in jobs.iter().enumerate() {
+    for (slot, (ids, expected)) in jobs.iter().take(width).enumerate() {
         let now = Instant::now();
         let mut first = start(&mut engine, slot, ids, ids.len(), length)?;
         eprintln!("{} IDs restored in {:?}", ids.len(), now.elapsed());
@@ -253,7 +364,7 @@ fn gpu_sessions() -> Result<()> {
 fn gpu_rates() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
     let tok = Tekken::load(&root.join("tekken.json"))?;
-    let mut engine = Engine::load(&Plan::load(&root)?)?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, crate::server_sessions(None)?)?;
     let prompts = [
         "Describe the seasons in a mountain valley in southern France in detail.",
         "Implement a binary search tree with insert and delete in Rust.",
@@ -268,7 +379,7 @@ fn gpu_rates() -> Result<()> {
         .iter()
         .map(|p| tok.chat(p))
         .collect::<Result<Vec<_>>>()?;
-    for n in [1, 2, 3, 4, 8] {
+    for n in validation_widths() {
         let slots = (0..n).collect::<Vec<_>>();
         let mut reference = Vec::new();
         for &limit in if (2..=4).contains(&n) {

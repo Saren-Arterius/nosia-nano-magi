@@ -68,6 +68,8 @@ impl Histogram {
 #[derive(Clone, Default)]
 struct Snapshot {
     sessions: usize,
+    #[cfg(feature = "paged-context")]
+    retired: usize,
     waiting: usize,
     running: usize,
     kv: [usize; SLOTS],
@@ -92,6 +94,13 @@ struct Snapshot {
 pub struct Metrics(Arc<Mutex<Snapshot>>);
 
 impl Metrics {
+    #[cfg(feature = "paged-context")]
+    pub fn invalidate_slot(&self, slot: usize, retired: bool) {
+        let mut s = self.0.lock().unwrap();
+        s.kv[slot] = 0;
+        s.retired += usize::from(retired);
+    }
+
     pub fn new(sessions: usize) -> Self {
         Self(Arc::new(Mutex::new(Snapshot {
             sessions,
@@ -131,6 +140,8 @@ impl Metrics {
             };
         }
         metric!(gauge, "nosia_sessions", s.sessions);
+        #[cfg(feature = "paged-context")]
+        metric!(gauge, "nosia_paged_cache_retired_sessions", s.retired);
         let settings = crate::tuning();
         metric!(
             gauge,
@@ -172,6 +183,12 @@ impl Metrics {
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);
         metric!(gauge, "nosia_context_tokens", CONTEXT);
+        #[cfg(feature = "paged-context")]
+        metric!(
+            gauge,
+            "nosia_paged_cache_mapped_bytes",
+            crate::engine::paged_bytes()
+        );
         metric!(gauge, "nosia_kv_cache_used_tokens", used);
         metric!(gauge, "vllm:num_requests_waiting", s.waiting);
         metric!(gauge, "vllm:num_requests_running", s.running);
@@ -271,6 +288,11 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    #[cfg(feature = "paged-context")]
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.clone()
+    }
+
     // One ticket records totals for its whole decode batch.
     pub fn speculation(&self, proposed: usize, accepted: usize) {
         let mut s = self.metrics.0.lock().unwrap();
@@ -323,7 +345,11 @@ impl Drop for Ticket {
         let mut s = self.metrics.0.lock().unwrap();
         if let Some(slot) = self.slot {
             s.running -= 1;
-            s.kv[slot] = self.retained;
+            s.kv[slot] = if matches!(self.outcome, Outcome::Error) {
+                0
+            } else {
+                self.retained
+            };
         } else {
             s.waiting -= 1;
         }
@@ -368,6 +394,10 @@ mod tests {
         }
         assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
         assert!(text.contains("nosia_prefix_snapshot_bytes_per_session "));
+        assert_eq!(
+            text.contains("nosia_paged_cache_mapped_bytes "),
+            cfg!(feature = "paged-context")
+        );
     }
 
     #[test]

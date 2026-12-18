@@ -2,7 +2,8 @@
 #include "ops.cuh"
 
 namespace dsa {
-constexpr int batch = 512;
+// Keep score and mask scratch within the 512K profile budget.
+constexpr int batch = CONTEXT > 524288 ? 256 : 512;
 constexpr int bins = 2048, parts = 32;
 constexpr int shortlist = 16384, warps = 16, prune_start = 32768;
 static_assert(CONTEXT % 64 == 0, "Score tiles fill the last 64-key block");

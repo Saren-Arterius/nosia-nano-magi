@@ -8,6 +8,9 @@
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
+#ifdef NANO_PAGED_CONTEXT
+#include "pages.cuh"
+#endif
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -79,7 +82,18 @@ struct Snapshot {
 // four intermediate checkpoints and the last complete window.
 constexpr int SNAPSHOTS = 6;
 static_assert(sizeof(Snapshot) <= (32ULL << 20));
+#ifdef NANO_PAGED_CONTEXT
+static constexpr size_t MAX_SESSIONS = 2;
+extern "C" size_t nc_paged_bytes() { return PagedCache::total_bytes(); }
+static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
+#else
+static constexpr size_t MAX_SESSIONS = SLOTS;
+#endif
 struct Session {
+#ifdef NANO_PAGED_CONTEXT
+    PagedCache pages;
+
+#endif
     Workspace *ws = nullptr;
     BF *data = nullptr;
     Snapshot *saved = nullptr;
@@ -282,6 +296,10 @@ struct Engine {
     BF *keys = nullptr;
     int capacity = CONTEXT;
     Session sessions[SLOTS];
+    size_t session_limit = MAX_SESSIONS;
+#ifdef NANO_PAGED_CONTEXT
+    Session *bound = nullptr;
+#endif
     cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
@@ -308,6 +326,9 @@ struct Engine {
     uint64_t top[9];
     int position = 0;
     void bind(Session &seq, bool short_prefix = false) {
+#ifdef NANO_PAGED_CONTEXT
+        bound = &seq;
+#endif
         s = seq.ws;
         cache = seq.data;
         keys = seq.keys();
@@ -874,10 +895,64 @@ struct Engine {
             return cudaGetErrorString(rc);                                                         \
     } while (0)
 extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
+struct MemoryBudget {
+    uint64_t fixed_bytes, session_bytes, cache_bytes, margin_bytes, required_bytes;
+};
+static_assert(sizeof(MemoryBudget) == 40);
+
+static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t sessions, int banks) {
+    size_t fixed = bytes + sizeof(Prompt) + extra + fp4 + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    size_t session = sessions * (sizeof(Workspace) + banks * sizeof(Snapshot) + CONTEXT * sizeof(uint32_t));
+    size_t cache = sessions * cache_bytes(CONTEXT);
+    constexpr size_t margin = 4ULL << 30;
+    return {fixed, session, cache, margin, fixed + session + cache + margin};
+}
+
+#ifdef NANO_PAGED_CONTEXT
+// Host-only estimate from validated tensor metadata. Neither sizing pass
+// launches a kernel before the corresponding destination has been allocated.
+extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
+                                        MemoryBudget *out) {
+    if (!sessions || sessions > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
+        return "invalid cache configuration";
+    Engine sizes{};
+    std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
+    *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks);
+    return nullptr;
+}
+
+static const char *init_pages(Session &seq) {
+    if (auto *error = seq.pages.open())
+        return error;
+    seq.capacity = CONTEXT; // Fixed virtual stride, independent of mapped rows.
+    seq.data = seq.pages.data();
+    return nullptr;
+}
+
+// Called only by the scheduler, once a slot goes idle. A successful request
+// keeps its immutable prompt. An incomplete prefill or failed request keeps none.
+extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
+    if (slot >= e->session_limit || e->pending)
+        return "invalid cache release";
+    auto &seq = e->sessions[slot];
+    if (cached && (!seq.ready || seq.exact < 1))
+        return "missing prompt for cache release";
+    seq.pos = -1;
+    if (!cached) {
+        seq.ready = false;
+        seq.cloned = seq.exact = seq.prompt_length = 0;
+        std::fill_n(seq.lengths, SNAPSHOTS, 0);
+    }
+    auto *err = seq.pages.trim(seq.exact);
+    if (err)
+        seq.ready = false;
+    return err;
+}
+#endif
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill) {
-    if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
+    if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
@@ -889,6 +964,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     if (!e)
         return "cannot allocate engine";
     e->bytes = bytes;
+#ifdef NANO_PAGED_CONTEXT
+    e->session_limit = reserved;
+#endif
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
     std::memcpy(e->layer, layers, sizeof(e->layer));
@@ -899,10 +977,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     auto fp4 = e->dense_layout();
     for (auto &seq : e->sessions)
         seq.banks = banks;
-    size_t per_session = sizeof(Workspace) + cache_bytes(CONTEXT) + banks * sizeof(Snapshot) +
-                         CONTEXT * sizeof(uint32_t);
-    size_t required = bytes + reserved * per_session + sizeof(Prompt) + extra + fp4 +
-                      (4ULL << 30) + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    size_t required = memory_budget(bytes, extra, fp4, reserved, banks).required_bytes;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -922,7 +997,12 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
         auto &seq = e->sessions[i];
         seq.capacity = CONTEXT;
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
+#ifdef NANO_PAGED_CONTEXT
+        if (auto *error = init_pages(seq))
+            return error;
+#else
         TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT)));
+#endif
         if (reserved > 1)
             TRY(cudaMalloc(&seq.saved, seq.banks * sizeof(Snapshot)));
     }
@@ -1051,6 +1131,10 @@ extern "C" const char *nc_configure(Engine *e, int variant) {
 // rows, including the immutable prefix. Shared batch graphs read addresses
 // from the step descriptor, so only this slot's solo graphs need rebuilding.
 static const char *reserve(Session &seq, int needed, int keep) {
+#ifdef NANO_PAGED_CONTEXT
+    if (!seq.pages.covers(keep) || keep > needed || needed > CONTEXT)
+        return "invalid paged cache range";
+#endif
     if (!seq.ids) {
         seq.ids.reset(new (std::nothrow) uint32_t[CONTEXT]);
         if (!seq.ids)
@@ -1060,6 +1144,13 @@ static const char *reserve(Session &seq, int needed, int keep) {
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
     if (!seq.saved)
         TRY(cudaMalloc(&seq.saved, seq.banks * sizeof(Snapshot)));
+#ifdef NANO_PAGED_CONTEXT
+    // Replacing a long prompt must not hold its evicted suffix throughout
+    // the next generation. Only shrink at a tile boundary.
+    if (seq.pages.mapped() - needed >= seq.pages.tile())
+        return seq.pages.trim(needed);
+    return seq.pages.grow(needed);
+#else
     if (seq.capacity >= needed)
         return nullptr;
     int capacity = std::min(CONTEXT, std::max({16384, 2 * seq.capacity, needed + 8192}));
@@ -1085,6 +1176,7 @@ static const char *reserve(Session &seq, int needed, int keep) {
     seq.data = data;
     seq.capacity = capacity;
     return nullptr;
+#endif
 }
 
 constexpr int DEFERRED = SLOTS + SLOTS / 2;
@@ -1171,8 +1263,12 @@ extern "C" const char *nc_full_score(Engine *e, uint32_t token, int *best, float
     return prediction(e, best);
 }
 extern "C" const char *nc_step(Engine *e, uint32_t token, int *result) {
-    if (token >= VOCAB || e->position >= CONTEXT)
+    if (token >= VOCAB || e->position < 0 || e->position >= CONTEXT)
         return "token or position out of range";
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = e->bound->pages.grow(e->position + 1))
+        return err;
+#endif
     Workspace::Step step{{token}, e->position++, {}};
     TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
     if (e->mode == Reference || e->mode == Eager) {
@@ -1193,6 +1289,10 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     if (token >= VOCAB || pos < 1 || batch < 2 || batch > VERIFY || pos + batch > CONTEXT ||
         e->mode < Mtp1 || (e->mode != Mtp && batch > e->mode - Mtp1 + 2))
         return "invalid speculation request";
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = e->bound->pages.grow(pos + batch))
+        return err;
+#endif
     Workspace::Step step{{token}, pos};
     for (int i = 0; i < batch - 1; ++i)
         step.draft_position[i] = pos - 1 + i;
@@ -1313,27 +1413,52 @@ extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start,
 }
 
 extern "C" const char *nc_checkpoints(Engine *e, size_t slot, size_t *lengths, size_t count) {
-    if (slot >= SLOTS || count != SNAPSHOTS || !e->sessions[slot].ready)
+    if (slot >= e->session_limit || count != SNAPSHOTS || !e->sessions[slot].ready)
         return "unavailable prefix checkpoints";
+#ifdef NANO_PAGED_CONTEXT
+    const auto &seq = e->sessions[slot];
+    if (!seq.pages.covers(seq.exact))
+        return "unmapped prefix checkpoints";
+#endif
     std::copy_n(e->sessions[slot].lengths, SNAPSHOTS, lengths);
     return nullptr;
 }
+
+#ifdef NANO_PAGED_CONTEXT
+// cudaMemcpy2D validates the whole pitched extent including the unmapped
+// space between layers. Copy only live rows, across tile boundaries.
+__global__ void copy_prefix_rows(uint4 *dst, const uint4 *src, size_t length, size_t width) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < (length - (blockIdx.y == 8)) * width) {
+        size_t at = size_t(blockIdx.y) * CONTEXT * width + i;
+        dst[at] = src[at];
+    }
+}
+#endif
 
 // Called only after the scheduler has checked the salt and prompt IDs. Never
 // copy mutable decode state or the MTP pair that depends on the next token.
 extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n,
                                        float *ms = nullptr) {
-    if (from >= SLOTS || to >= SLOTS || from == to || !length || length > n || n >= CONTEXT ||
+    if (from >= e->session_limit || to >= e->session_limit || from == to || !length || length > n || n >= CONTEXT ||
         (length != n && length % WINDOW))
         return "invalid prefix copy";
     auto &src = e->sessions[from];
     auto &dst = e->sessions[to];
     if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact) || src.banks != dst.banks)
         return "unavailable source checkpoint";
+#ifdef NANO_PAGED_CONTEXT
+    if (!src.pages.covers(int(length)))
+        return "unmapped source checkpoint";
+#endif
     dst.ready = false;
     dst.cloned = 0;
     dst.pos = -1;
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = reserve(dst, int(length), 0))
+#else
     if (auto *err = reserve(dst, int(n), 0))
+#endif
         return err;
     struct Timer {
         cudaEvent_t start = nullptr, end = nullptr;
@@ -1350,6 +1475,12 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
         TRY(cudaEventRecord(t.start, cudaStreamPerThread));
     }
     auto copy = [&](BF *out, const BF *in, size_t cols) -> cudaError_t {
+#ifdef NANO_PAGED_CONTEXT
+        size_t width = cols * sizeof(BF) / sizeof(uint4);
+        copy_prefix_rows<<<dim3((length * width + 255) / 256, 9), 256>>>(
+            reinterpret_cast<uint4 *>(out), reinterpret_cast<const uint4 *>(in), length, width);
+        return cudaGetLastError();
+#else
         size_t dp = dst.capacity * cols * sizeof(BF), sp = src.capacity * cols * sizeof(BF);
         auto rc = cudaMemcpy2DAsync(out, dp, in, sp, length * cols * sizeof(BF), 8,
                                     cudaMemcpyDeviceToDevice, cudaStreamPerThread);
@@ -1357,7 +1488,8 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
             return rc;
         return cudaMemcpyAsync(out + 8 * dst.capacity * cols, in + 8 * src.capacity * cols,
                                (length - 1) * cols * sizeof(BF), cudaMemcpyDeviceToDevice,
-                               cudaStreamPerThread);
+                                cudaStreamPerThread);
+#endif
     };
     TRY(copy(dst.data, src.data, 512));
     TRY(copy(dst.keys(), src.keys(), 128));
@@ -1445,6 +1577,11 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
     e->sessions[0].filter = filter_kind(sampling, e->fast_top_k);
+#ifdef NANO_PAGED_CONTEXT
+    auto &primary = e->sessions[0];
+    if (auto *err = primary.pages.trim(0))
+        return err;
+#endif
     e->bind(e->sessions[0]);
     if (!e->graph[0])
         if (auto *err = solo_graphs(e))
@@ -1478,6 +1615,10 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
         logprobs[0] = 0;
     for (int start = 0; start < int(n);) {
         int rows = prefill_span(start, int(n) - start);
+#ifdef NANO_PAGED_CONTEXT
+        if (auto *err = primary.pages.grow(start + rows))
+            return err;
+#endif
         bool final = start + rows == int(n);
         e->position = start;
         if (auto *err =
@@ -1498,7 +1639,7 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
                                float temperature, uint64_t seed, int top_k, double top_p) {
-    if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
+    if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
@@ -1518,11 +1659,21 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         for (size_t i = 0; i < n; ++i)
             if (ids[i] >= VOCAB)
                 return "invalid token";
+#ifndef NANO_PAGED_CONTEXT
         if (auto *err = reserve(seq, int(n), start))
             return err;
+#endif
         seq.ready = false;
         seq.cloned = 0;
         seq.pos = -1;
+    }
+#ifdef NANO_PAGED_CONTEXT
+    // Validate the request and retire old checkpoints before reserve can
+    // shrink their mappings. A failed trim must leave no shareable prefix.
+    if (auto *err = reserve(seq, end, start))
+        return err;
+#endif
+    if (!start || resume) {
         seq.allow = int(n + minimum) - 1;
         if (resume) {
             if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
@@ -1649,7 +1800,7 @@ extern "C" const char *nc_commit_pairs(Engine *e, size_t n, const size_t *slots,
 extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const uint32_t *tokens,
                                  const size_t *remaining, uint32_t *out, int *count, int *proposed,
                                  Staged *staged) {
-    if (!n || n > SLOTS || e->pending)
+    if (!n || n > e->session_limit || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
     bool used[SLOTS]{}, dense = true;
@@ -1661,11 +1812,11 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     *proposed = paired ? int(n) : 0;
     for (size_t i = 0; i < n; ++i) {
         size_t id = slots[i];
-        if (id >= SLOTS || used[id] || tokens[i] >= VOCAB || !remaining[i])
+        if (id >= e->session_limit || used[id] || tokens[i] >= VOCAB || !remaining[i])
             return "invalid decode slot or token";
         used[id] = true;
         auto &seq = e->sessions[id];
-        if (!seq.ready || remaining[i] > size_t(CONTEXT - seq.pos))
+        if (!seq.ready || seq.pos < 1 || remaining[i] > size_t(CONTEXT - seq.pos))
             return "invalid decode position";
         int width = paired ? 2 : n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : 1;
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
@@ -1800,6 +1951,9 @@ extern "C" const char *nc_select(Engine *e, size_t row, advanced::Options option
 extern "C" void nc_close(Engine *e) {
     if (!e)
         return;
+#ifdef NANO_PAGED_CONTEXT
+    cudaStreamSynchronize(cudaStreamPerThread);
+#endif
     for (auto &set : e->multi)
         for (auto g : set)
             if (g)
@@ -1807,7 +1961,9 @@ extern "C" void nc_close(Engine *e) {
     for (auto &seq : e->sessions) {
         release_graphs(seq);
         cudaFree(seq.saved);
+#ifndef NANO_PAGED_CONTEXT
         cudaFree(seq.data);
+#endif
         cudaFree(seq.ws);
     }
     if (e->handle)

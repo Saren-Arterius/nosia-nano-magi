@@ -1,5 +1,8 @@
 use std::{env, path::PathBuf, process::Command};
 
+#[cfg(all(feature = "paged-context", feature = "long-context"))]
+compile_error!("select only one context profile");
+
 fn main() {
     let cuda =
         PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda-13.0".into()));
@@ -7,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=cuda/engine.cu");
     println!("cargo:rerun-if-changed=cuda/ops.cuh");
+    println!("cargo:rerun-if-changed=cuda/pages.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill.cuh");
     println!("cargo:rerun-if-changed=cuda/fp4.cuh");
     println!("cargo:rerun-if-changed=cuda/q8.cuh");
@@ -20,7 +24,13 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/select.cuh");
     println!("cargo:rerun-if-changed=cuda/sparse.cuh");
     let mut nvcc = Command::new(cuda.join("bin/nvcc"));
-    if cfg!(feature = "long-context") {
+    if cfg!(feature = "paged-context") {
+        nvcc.arg("-DNANO_PAGED_CONTEXT");
+        println!(
+            "cargo:rustc-link-search=native={}/lib64/stubs",
+            cuda.display()
+        );
+    } else if cfg!(feature = "long-context") {
         nvcc.arg("-DNANO_LONG_CONTEXT");
     }
     let status = nvcc
@@ -42,6 +52,9 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", build.display());
     println!("cargo:rustc-link-search=native={}/lib64", cuda.display());
     println!("cargo:rustc-link-lib=static=nano");
+    if cfg!(feature = "paged-context") {
+        println!("cargo:rustc-link-lib=dylib=cuda");
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=cublasLt");

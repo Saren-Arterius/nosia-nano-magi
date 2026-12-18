@@ -17,7 +17,8 @@ ARG PROFILE=512k
 RUN --network=none case "$PROFILE" in \
       270k) set -- ;; \
       512k) set -- --features long-context ;; \
-      *) echo 'PROFILE must be 270k or 512k' >&2; exit 1 ;; \
+      1m-experimental) set -- --features paged-context ;; \
+      *) echo 'PROFILE must be 270k, 512k or 1m-experimental' >&2; exit 1 ;; \
     esac && cargo build --frozen --release "$@"
 
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701

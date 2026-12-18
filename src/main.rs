@@ -25,7 +25,9 @@ use std::{
 use tokenizer::Tekken;
 use weights::Plan;
 
-pub const CONTEXT: usize = if cfg!(feature = "long-context") {
+pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
+    1_048_576
+} else if cfg!(feature = "long-context") {
     524_288
 } else {
     270_336
@@ -82,16 +84,18 @@ impl Tuning {
 }
 
 fn server_sessions(value: Option<&str>) -> Result<usize> {
-    let max = if cfg!(feature = "long-context") {
-        4
+    let (min, max) = if cfg!(feature = "paged-context") {
+        (1, 2)
+    } else if cfg!(feature = "long-context") {
+        (2, 4)
     } else {
-        engine::SLOTS
+        (2, engine::SLOTS)
     };
     let Some(value) = value else { return Ok(max) };
     let n: usize = value.parse().context("invalid NANO_SESSIONS")?;
     ensure!(
-        (2..=max).contains(&n),
-        "expected NANO_SESSIONS in 2..={max}"
+        (min..=max).contains(&n),
+        "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
 }
@@ -340,6 +344,14 @@ fn main() -> Result<()> {
             "72 sublayers + MTP, {:.3} GiB checkpoint tensors + Q8 and workspace, {CONTEXT} positions",
             plan.bytes as f64 / 1073741824.
         );
+        #[cfg(feature = "paged-context")]
+        for sessions in 1..=2 {
+            println!(
+                "{}",
+                json!({"experimental":true,"sessions":sessions,"context":CONTEXT,
+                                "budget":engine::memory_budget(&plan,sessions)?})
+            );
+        }
         return Ok(());
     }
     let tok = Tekken::load(&dir.join("tekken.json"))?;
@@ -351,14 +363,14 @@ fn main() -> Result<()> {
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
-        let access = server::Access::from_env()?;
         let sessions = match env::var("NANO_SESSIONS") {
             Ok(value) => server_sessions(Some(&value))?,
             Err(env::VarError::NotPresent) => server_sessions(None)?,
             Err(e) => return Err(e.into()),
         };
-        // Standard sessions grow on demand. In long mode all caches must fit at startup.
-        let reserved = if cfg!(feature = "long-context") {
+        let access = server::Access::from_env()?;
+        // Check the full long-context budget at startup even for lazy VMM mappings.
+        let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
             sessions
         } else {
             1
@@ -493,7 +505,9 @@ mod tests {
         assert!(validate(&[1; 2047], 1).is_ok());
         assert!(validate(&[1; 2047], 2).is_ok());
         assert!(validate(&vec![1; 262144], 8192).is_ok());
-        let expected = if cfg!(feature = "long-context") {
+        let expected = if cfg!(feature = "paged-context") {
+            1_048_576
+        } else if cfg!(feature = "long-context") {
             524_288
         } else {
             270_336
@@ -507,13 +521,53 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "paged-context")]
+    #[ignore = "set NANO_TEST_DIR to the local checkpoint"]
+    fn model_budget_includes_physical_pages_and_margin() -> Result<()> {
+        let Some(dir) = env::var_os("NANO_TEST_DIR") else {
+            return Ok(());
+        };
+        let plan = Plan::load(&PathBuf::from(dir))?;
+        let budget = |sessions| engine::memory_budget(&plan, sessions);
+        assert!(budget(0).is_err() && budget(3).is_err());
+        let one = budget(1)?;
+        let two = budget(2)?;
+        assert_eq!(one.cache_bytes, 12079595520);
+        assert_eq!(two.cache_bytes, 2 * one.cache_bytes);
+        assert_eq!(
+            two.required_bytes - one.required_bytes,
+            one.cache_bytes + one.session_bytes
+        );
+        assert_eq!(two.margin_bytes, 4 << 30);
+        assert_eq!(
+            two.required_bytes,
+            two.cache_bytes + two.session_bytes + two.margin_bytes + two.fixed_bytes
+        );
+        assert!(two.required_bytes < 120 << 30);
+        assert_eq!(engine::paged_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_gpu_validation_respects_the_server_limit() {
+        assert_eq!(gpu_tests::validation_widths(), [1, 2]);
+    }
+
+    #[test]
     fn session_limits_match_the_build() {
-        let max = if cfg!(feature = "long-context") { 4 } else { 8 };
+        let (min, max) = if cfg!(feature = "paged-context") {
+            (1, 2)
+        } else if cfg!(feature = "long-context") {
+            (2, 4)
+        } else {
+            (2, 8)
+        };
         assert_eq!(server_sessions(None).unwrap(), max);
         for n in 0..=9 {
             assert_eq!(
                 server_sessions(Some(&n.to_string())).is_ok(),
-                (2..=max).contains(&n)
+                (min..=max).contains(&n)
             );
         }
         assert!(server_sessions(Some("invalid")).is_err());

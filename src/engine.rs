@@ -99,6 +99,18 @@ unsafe extern "C" {
     #[cfg(test)]
     fn nc_trials(handle: *mut c_void, fast_top_k: bool, fused_prefill: bool) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
+    #[cfg(feature = "paged-context")]
+    fn nc_paged_bytes() -> usize;
+    #[cfg(feature = "paged-context")]
+    fn nc_memory_budget(
+        bytes: u64,
+        layers: *const Layer,
+        sessions: usize,
+        banks: i32,
+        out: *mut MemoryBudget,
+    ) -> *const c_char;
+    #[cfg(feature = "paged-context")]
+    fn nc_reclaim(handle: *mut c_void, slot: usize, cached: bool) -> *const c_char;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
     #[cfg(test)]
@@ -256,6 +268,42 @@ pub fn snapshot_bytes() -> usize {
     unsafe { nc_snapshot_bytes() }
 }
 
+#[cfg(feature = "paged-context")]
+#[repr(C)]
+#[derive(Default, Serialize)]
+pub struct MemoryBudget {
+    pub fixed_bytes: u64,
+    pub session_bytes: u64,
+    pub cache_bytes: u64,
+    pub margin_bytes: u64,
+    pub required_bytes: u64,
+}
+
+#[cfg(feature = "paged-context")]
+pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
+    ensure!(
+        plan.layers.len() == 74 && size_of::<Layer>() == 168,
+        "invalid GPU descriptors"
+    );
+    let mut budget = MemoryBudget::default();
+    unsafe {
+        check(nc_memory_budget(
+            plan.bytes,
+            plan.layers.as_ptr(),
+            sessions,
+            crate::tuning().banks() as i32,
+            &mut budget,
+        ))?;
+    }
+    Ok(budget)
+}
+
+#[cfg(feature = "paged-context")]
+pub fn paged_bytes() -> usize {
+    // This counter belongs to the process; metrics never access the engine.
+    unsafe { nc_paged_bytes() }
+}
+
 #[cfg(test)]
 pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
     // Same host-only policy as nc_part, without creating a GPU context.
@@ -270,6 +318,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    #[cfg(feature = "paged-context")]
+    pub fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+        unsafe { check(nc_reclaim(self.0, slot, cached)) }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_trials(&mut self, fast_top_k: bool, fused_prefill: bool) -> Result<()> {
         unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill)) }

@@ -1,0 +1,75 @@
+# Nosia Nano roadmap to 8.0
+
+The target remains one DGX Spark GB10. Each milestone must keep the standard
+270,336-token and long 524,288-token profiles usable. The dates and thresholds
+for future releases depend on measurements on that hardware.
+
+## 7.3 — Structured generation and prefix reuse
+
+- Constrain JSON objects, supported JSON Schemas and strict tool arguments
+  during CUDA token selection. Support required and named functions.
+- Add `min_p`, repetition, frequency and presence penalties, `logit_bias`
+  and generated token log probabilities.
+- Provide stateless `/v1/responses` with streaming. Reuse earlier portions of
+  edited prompts and share verified prefixes across sessions.
+- Check that truncation and invalid tool calls never signal successful
+  execution. Compare cached results with cold requests under the same seed.
+
+## 7.4 — Faster agents
+
+- Measure grammar compilation time, mask computation, CUDA transfers and
+  time to first token separately. Cache immutable compiled grammars within
+  a memory budget. Keep parser state private to each request.
+- Restore speculative verification for constrained requests by advancing
+  a temporary grammar for each proposal and committing only the accepted
+  prefix. Test equivalence with one-token decoding, including mixed batches.
+- Benchmark partial top-k selection and parallel mask processing. Keep the
+  existing full-vocabulary implementation as a correctness reference.
+- Compare checkpoint policies on edits at 10%, 50% and 90% of a 500K prompt.
+  Measure extra memory, copy cost, reuse and latency before attempting shared
+  K/V pages or a persistent prefix index.
+
+## 7.5 — Shared service
+
+- Add revocable, independently scoped keys for inference and metrics.
+  Partition prefix reuse by authenticated client and `cache_salt`.
+- Introduce per-client queue and token limits, fair admission and configurable
+  priority for interactive clients. Test cancellation and slow readers.
+- Add readiness and graceful shutdown: stop accepting new requests, finish
+  active streams up to a deadline and expose the drain state in metrics.
+- Document TLS termination and key rotation. Retain the single-key setup
+  for existing local clients.
+
+## 7.6 — Compatibility and distribution
+
+- Support multiple choices (`n > 1`) with independent seeds, SSE indices,
+  usage accounting and explicit admission limits.
+- Extend JSON Schema coverage against the upstream conformance suite.
+  Test OpenAI SDK and OpenCode tool round trips, interrupted streams and
+  Responses history. Evaluate opt-in response storage only with explicit
+  retention, isolation and deletion policies.
+- Automate CPU checks in CI and CUDA checks on a trusted GB10 runner.
+  Verify two independent release builds, publish checksummed GitHub assets
+  and evaluate versioned ARM64 images on GHCR.
+
+## 7.7–7.9 — Validation before 8.0
+
+- Rerun the full SparkModelBench protocol for the candidate release. Keep
+  historical receipts separate. Report the exact commit, profile, sampling
+  settings, checkpoint, driver and toolchain with each measurement.
+- Add end-to-end agent tasks measuring successful tool use, strict schema
+  conformance, answer quality and recovery from truncated output.
+- Run a 24-hour test with four concurrent agents. Collect p50/p95/p99 latency,
+  time to first token, throughput, memory growth, MTP acceptance and energy
+  per generated token. Include cold, edited and repeated long prompts.
+
+## 8.0 — Context and memory architecture
+
+Prototype a 1,048,576-token profile with fewer sessions, paged K/V storage
+and bounded recurrent checkpoints. Measure peak unified memory during model
+load, prefill, speculative decoding and concurrent cache growth. Compare
+retrieval, quality and latency with the 512K profile on the same machine.
+
+Ship 1M only after exact-boundary, out-of-memory recovery, isolation and
+long-context quality checks pass on a single GB10. Keep both existing
+profiles available regardless of the outcome.

@@ -2,13 +2,20 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fancy_regex::Regex;
+use llguidance::{
+    ParserFactory,
+    toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie},
+};
 use serde::Deserialize;
+
+pub(crate) const VOCAB: u32 = 262_144;
+pub(crate) const SPECIAL: u32 = 1000;
 
 #[derive(Deserialize)]
 struct Config {
@@ -43,6 +50,7 @@ pub struct Tekken {
     pattern: Regex,
     ids: Ids,
     pieces: Vec<Arc<[u8]>>,
+    parsers: OnceLock<Result<ParserFactory>>,
 }
 
 impl Tekken {
@@ -52,7 +60,10 @@ impl Tekken {
         let offset = file.config.default_num_special_tokens;
         let size = file.config.default_vocab_size;
         ensure!(
-            offset == file.special_tokens.len() && size == offset + file.vocab.len(),
+            offset == SPECIAL as usize
+                && size == VOCAB as usize
+                && offset == file.special_tokens.len()
+                && size == offset + file.vocab.len(),
             "unexpected Tekken vocabulary size"
         );
         let pattern = Regex::new(&file.config.pattern)?;
@@ -73,7 +84,31 @@ impl Tekken {
             pattern,
             ids,
             pieces,
+            parsers: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn parsers(&self) -> Result<&ParserFactory> {
+        self.parsers
+            .get_or_init(|| {
+                // Empty entries are absent from TokTrie. Never match a control ID
+                // against its printable name, even inside a JSON string.
+                let mut words = vec![vec![]; SPECIAL as usize];
+                words.extend(self.pieces[SPECIAL as usize..].iter().map(|p| p.to_vec()));
+                let trie = TokTrie::from(&TokRxInfo::new(VOCAB, crate::chat::EOS), &words);
+                drop(words);
+                // No fast-forwarding: the sampler chooses every token, including
+                // alternative BPE segmentations of bytes forced by the grammar.
+                let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+                let mut factory = ParserFactory::new_simple(&env)?;
+                let limits = factory.quiet().limits_mut();
+                limits.max_grammar_size = 32_768;
+                limits.max_lexer_states = 16_384;
+                limits.verbose_errors = false;
+                Ok(factory)
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("could not initialize grammar tokenizer: {e}"))
     }
 
     pub fn chat(&self, user: &str) -> Result<Vec<u32>> {

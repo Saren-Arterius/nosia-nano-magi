@@ -4,11 +4,13 @@
 #include "low.cuh"
 #include "head.cuh"
 #include "filter.cuh"
+#include "advanced.cuh"
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <new>
 
 // Host descriptors, in the order checked by Builder::layer in weights.rs.
@@ -63,13 +65,25 @@ struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
     float logits[VOCAB];
 };
+// Bank zero is for an unaligned exact prompt. The other banks hold up to
+// four intermediate checkpoints and the last complete window.
+constexpr int SNAPSHOTS = 6;
+static_assert(sizeof(Snapshot) <= (32ULL << 20));
 struct Session {
     Workspace *ws = nullptr;
     BF *data = nullptr;
     Snapshot *saved = nullptr;
+    size_t lengths[SNAPSHOTS]{};
+    std::unique_ptr<uint32_t[]> ids;
     cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS]{};
-    int capacity = 0, pos = 0, allow = 0, exact = 0, aligned = 0;
+    int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
     bool ready = false, filtered = false;
+    int bank(size_t length) const {
+        for (int i = 0; i < SNAPSHOTS; ++i)
+            if (lengths[i] == length && length)
+                return i;
+        return -1;
+    }
     BF *keys() const { return data + kv_offset(9, capacity); }
     Lane lane() const {
         return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow};
@@ -844,7 +858,8 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
     // can otherwise be refused solely because the checkpoint is cached.
     auto fp4 = e->dense_layout();
-    size_t per_session = sizeof(Workspace) + cache_bytes(CONTEXT) + 2 * sizeof(Snapshot);
+    size_t per_session = sizeof(Workspace) + cache_bytes(CONTEXT) + SNAPSHOTS * sizeof(Snapshot) +
+                         CONTEXT * sizeof(uint32_t);
     size_t required = bytes + reserved * per_session + sizeof(Prompt) + extra + fp4 +
                       (4ULL << 30) + sizeof(IndexBuffers) + SCRATCH_BYTES;
     if (free < required) {
@@ -868,7 +883,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
         TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT)));
         if (reserved > 1)
-            TRY(cudaMalloc(&seq.saved, 2 * sizeof(Snapshot)));
+            TRY(cudaMalloc(&seq.saved, SNAPSHOTS * sizeof(Snapshot)));
     }
     TRY(cudaMalloc(&e->prompt, sizeof(Prompt)));
     TRY(cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
@@ -986,10 +1001,15 @@ extern "C" const char *nc_configure(Engine *e, int variant) {
 // rows, including the immutable prefix. Shared batch graphs read addresses
 // from the step descriptor, so only this slot's solo graphs need rebuilding.
 static const char *reserve(Session &seq, int needed, int keep) {
+    if (!seq.ids) {
+        seq.ids.reset(new (std::nothrow) uint32_t[CONTEXT]);
+        if (!seq.ids)
+            return "cannot allocate prefix IDs";
+    }
     if (!seq.ws)
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
     if (!seq.saved)
-        TRY(cudaMalloc(&seq.saved, 2 * sizeof(Snapshot)));
+        TRY(cudaMalloc(&seq.saved, SNAPSHOTS * sizeof(Snapshot)));
     if (seq.capacity >= needed)
         return nullptr;
     int capacity = std::min(CONTEXT, std::max({16384, 2 * seq.capacity, needed + 8192}));
@@ -1173,8 +1193,110 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     e->position += n;
     return nullptr;
 }
+// Extensions can crowd the early banks. When full, evict the bank with the
+// least saved replay work over possible edit positions: the gap back to the
+// previous bank times the number of edits before the following bank.
+static int replacement_bank(const size_t *lengths, size_t end) {
+    int bank = 1;
+    size_t least = SIZE_MAX;
+    for (int i = 1; i < SNAPSHOTS; ++i) {
+        if (!lengths[i])
+            return i;
+        size_t left = 0, right = end;
+        for (int j = 1; j < SNAPSHOTS; ++j) {
+            if (lengths[j] < lengths[i])
+                left = std::max(left, lengths[j]);
+            if (lengths[j] > lengths[i])
+                right = std::min(right, lengths[j]);
+        }
+        size_t cost = (lengths[i] - left) * (right - lengths[i]);
+        if (cost < least) {
+            bank = i;
+            least = cost;
+        }
+    }
+    return bank;
+}
+
+// This host-only planner is also used by the scheduler's model-free tests.
+// Retain actual banks from the verified prefix; never invent snapshots for
+// windows skipped by a previous prefill or a resume.
+extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n) {
+    if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
+        (start != n && start % WINDOW))
+        return false;
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        if (lengths[i] > start)
+            lengths[i] = 0;
+    lengths[0] = n % WINDOW ? n : 0;
+    size_t aligned = n / WINDOW * WINDOW;
+    bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * CHUNK;
+    for (size_t pos = start; pos < aligned;) {
+        size_t end = pos + prefill_span(int(pos), int(n - pos));
+        // For long prompts, keep the first chunk end crossing each fifth.
+        if (keep_all || end * (SNAPSHOTS - 1) / aligned != pos * (SNAPSHOTS - 1) / aligned)
+            lengths[replacement_bank(lengths, end)] = end;
+        pos = end;
+    }
+    return true;
+}
+
+extern "C" const char *nc_checkpoints(Engine *e, size_t slot, size_t *lengths, size_t count) {
+    if (slot >= SLOTS || count != SNAPSHOTS || !e->sessions[slot].ready)
+        return "unavailable prefix checkpoints";
+    std::copy_n(e->sessions[slot].lengths, SNAPSHOTS, lengths);
+    return nullptr;
+}
+
+// Called only after the scheduler has checked the salt and prompt IDs. Never
+// copy mutable decode state or the MTP pair that depends on the next token.
+extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n) {
+    if (from >= SLOTS || to >= SLOTS || from == to || !length || length > n || n >= CONTEXT ||
+        (length != n && length % WINDOW))
+        return "invalid prefix copy";
+    auto &src = e->sessions[from];
+    auto &dst = e->sessions[to];
+    if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact))
+        return "unavailable source checkpoint";
+    dst.ready = false;
+    dst.cloned = 0;
+    dst.pos = -1;
+    if (auto *err = reserve(dst, int(n), 0))
+        return err;
+    auto copy = [&](BF *out, const BF *in, size_t cols) -> cudaError_t {
+        size_t dp = dst.capacity * cols * sizeof(BF), sp = src.capacity * cols * sizeof(BF);
+        auto rc = cudaMemcpy2DAsync(out, dp, in, sp, length * cols * sizeof(BF), 8,
+                                    cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        if (rc || length == 1)
+            return rc;
+        return cudaMemcpyAsync(out + 8 * dst.capacity * cols, in + 8 * src.capacity * cols,
+                               (length - 1) * cols * sizeof(BF), cudaMemcpyDeviceToDevice,
+                               cudaStreamPerThread);
+    };
+    TRY(copy(dst.data, src.data, 512));
+    TRY(copy(dst.keys(), src.keys(), 128));
+    for (int i = 0; i < SNAPSHOTS; ++i) {
+        size_t at = src.lengths[i];
+        dst.lengths[i] = at <= length ? at : 0;
+        if (dst.lengths[i]) {
+            size_t bytes = at == size_t(src.exact) ? sizeof(Snapshot) : offsetof(Snapshot, logits);
+            TRY(cudaMemcpyAsync(dst.saved + i, src.saved + i, bytes, cudaMemcpyDeviceToDevice,
+                                cudaStreamPerThread));
+        }
+    }
+    std::copy_n(src.ids.get(), length, dst.ids.get());
+    dst.exact = length == size_t(src.exact) ? src.exact : 0;
+    // Only nc_part can consume a clone. It validates the IDs, restores the
+    // selected bank and initializes this request's own MTP list and settings.
+    dst.cloned = int(length);
+    return nullptr;
+}
+
 static const char *snapshot(Session &seq, int length, bool restore, bool with_logits) {
-    Snapshot *p = seq.saved + (length % WINDOW != 0);
+    int bank = seq.bank(length);
+    if (bank < 0)
+        return "unavailable prefix checkpoint";
+    Snapshot *p = seq.saved + bank;
     auto transfer = [&](float *live, float *saved, int n) {
         return cudaMemcpyAsync(restore ? live : saved, restore ? saved : live,
                                size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -1221,7 +1343,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
 extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int mode, int *result,
                                   size_t min_tokens, float *logprobs, float temperature,
                                   uint64_t seed, int top_k, double top_p) {
-    e->sessions[0].exact = e->sessions[0].aligned = 0;
+    e->sessions[0].exact = e->sessions[0].cloned = 0;
+    e->sessions[0].pos = 0;
     e->sessions[0].ready = false;
     if (!n || n >= CONTEXT || min_tokens > CONTEXT - n || mode < Reference || mode > Fp4q8)
         return "invalid prompt or mode";
@@ -1292,9 +1415,12 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     bool final = end == int(n);
     *out = -1;
     if (resume) {
-        if (!seq.ready || (start != seq.aligned && (start != seq.exact || !final || n != offset)))
+        if ((!seq.ready && seq.cloned != start) || seq.bank(offset) < 0 ||
+            std::memcmp(seq.ids.get(), ids, offset * sizeof(*ids)))
             return "unavailable prefix checkpoint";
-    } else if (start && (seq.ready || seq.pos != start || start == end)) {
+    } else if (start && (seq.ready || seq.pos != start || start == end ||
+                         seq.prompt_length != int(n) ||
+                         std::memcmp(seq.ids.get(), ids, n * sizeof(*ids)))) {
         return "invalid prefix continuation";
     }
     if (!start || resume) {
@@ -1304,18 +1430,22 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         if (auto *err = reserve(seq, int(n), start))
             return err;
         seq.ready = false;
-        seq.pos = start;
+        seq.cloned = 0;
+        seq.pos = -1;
         seq.allow = int(n + minimum) - 1;
         if (resume) {
             if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
                 return err;
         } else {
-            seq.aligned = 0;
             TRY(cudaMemset(seq.ws->recurrent_state, 0, GDP_BANK * sizeof(float)));
             TRY(cudaMemset(seq.ws->history, 0, TAP_BANK * sizeof(float)));
             if (scores)
                 scores[0] = 0;
         }
+        if (!nc_plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n))
+            return "invalid prefix plan";
+        seq.prompt_length = int(n);
+        std::copy_n(ids, n, seq.ids.get());
         auto *list = &seq.ws->list;
         TRY(cudaMemset(list, 0, offsetof(DraftList, prefix)));
         TRY(cudaMemcpy(list->prefix, ids, n * sizeof(*ids), cudaMemcpyHostToDevice));
@@ -1327,7 +1457,9 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
     seq.filtered = sampling.filtered();
+    seq.pos = start;
     e->bind(seq);
+    seq.pos = -1; // An errored block cannot be continued or shared.
     e->mode = Fp4;
     auto *s = seq.ws;
     TRY(cudaMemset(&s->errors, 0, sizeof(s->errors)));
@@ -1358,26 +1490,26 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
                 return cublasGetStatusString(status);
             e->position = start;
         }
-        bool save = final || int(n) - end < WINDOW;
+        bool save = seq.bank(end) >= 0;
         if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))
                 return err;
-            if (end % WINDOW == 0)
-                seq.aligned = end;
         }
     }
-    seq.pos = end;
     if (!final) {
         int invalid;
         TRY(cudaMemcpy(&invalid, s->errors.target, sizeof(int), cudaMemcpyDeviceToHost));
-        return invalid ? "invalid expert routing scores" : nullptr;
+        if (invalid)
+            return "invalid expert routing scores";
+        seq.pos = end;
+        return nullptr;
     }
     shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, nullptr);
     if (auto *err = prediction(e, out))
         return err;
-    seq.exact = end;
+    seq.pos = seq.exact = end;
     seq.ready = true;
     return nullptr;
 }
@@ -1490,6 +1622,42 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         seq.pos += count[i];
     }
     return nullptr;
+}
+// Offline Rust/CUDA integration test: exercise row selection without loading
+// a second model. Row zero is intentionally different from row one.
+extern "C" const char *nc_sampler_fixture(Engine **handle, uint32_t token) {
+    if (token >= VOCAB)
+        return "invalid fixture token";
+    if (!*handle) {
+        auto *e = *handle = new (std::nothrow) Engine();
+        if (!e)
+            return "cannot allocate fixture";
+        TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
+        TRY(cudaMalloc(&e->sessions[0].ws, sizeof(Workspace)));
+        e->s = e->sessions[0].ws;
+        TRY(cudaMemset(e->s->logits, 0, sizeof(e->s->logits)));
+    }
+    auto *e = *handle;
+    if (e->base || !e->s)
+        return "expected empty sampler fixture";
+    auto *row = e->s->logits + VOCAB;
+    TRY(cudaMemset(row, 0, VOCAB * sizeof(float)));
+    float high = 50;
+    TRY(cudaMemcpy(row + token, &high, sizeof(high), cudaMemcpyHostToDevice));
+    return nullptr;
+}
+
+// A single-step prefill or decode has put its target logits in the bound
+// workspace. Apply the per-request GPU mask before returning a token to the
+// scheduler. In an unpaired batch the rows are contiguous in call order.
+extern "C" const char *nc_select(Engine *e, size_t row, advanced::Options options,
+                                 const uint32_t *mask, const float *bias, const uint32_t *history,
+                                 advanced::Result *out) {
+    static_assert(sizeof(advanced::Options) == 64 && sizeof(advanced::Result) == 172);
+    if (row >= SLOTS || !e->s || !out)
+        return "invalid sampling row";
+    return advanced::select(e->scratch, SCRATCH_BYTES, e->s->logits + row * VOCAB, options,
+                            mask, bias, history, out);
 }
 extern "C" void nc_close(Engine *e) {
     if (!e)

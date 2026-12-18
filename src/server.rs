@@ -4,6 +4,9 @@ use crate::{
     CONTEXT,
     chat::{Chat, EOS, Reply, StreamPosition},
     engine::{Decoding, Engine, SLOTS},
+    generation::{Controls, Selection},
+    grammar::Grammar,
+    responses::Responses,
     scheduler::{self, Queue},
     tokenizer::Tekken,
 };
@@ -231,6 +234,7 @@ fn read_request(
             out,
             error_status: "401 Unauthorized",
             streaming: false,
+            responses: None,
         };
         http.json(
             "401 Unauthorized",
@@ -257,6 +261,7 @@ struct Http<'a> {
     out: &'a mut dyn Write,
     error_status: &'static str,
     streaming: bool,
+    responses: Option<Responses>,
 }
 
 impl Http<'_> {
@@ -272,6 +277,10 @@ impl Http<'_> {
     }
 
     fn json(&mut self, status: &str, data: Value) -> Result<()> {
+        let data = match &mut self.responses {
+            Some(adapter) if status == "200 OK" => adapter.finish(data)?,
+            _ => data,
+        };
         let body = serde_json::to_vec(&data)?;
         let challenge = if status == "401 Unauthorized" {
             "WWW-Authenticate: Bearer\r\n"
@@ -296,12 +305,31 @@ impl Http<'_> {
     }
 
     fn event(&mut self, data: Value) -> Result<()> {
+        if let Some(adapter) = &mut self.responses {
+            let events = adapter.event(data)?;
+            return self.response_events(events);
+        }
         self.out.write_all(format!("data: {data}\n\n").as_bytes())?;
         self.out.flush()?;
         Ok(())
     }
 
+    fn response_events(&mut self, events: Vec<Value>) -> Result<()> {
+        for event in events {
+            let kind = event["type"]
+                .as_str()
+                .context("missing response event type")?;
+            write!(self.out, "event: {kind}\ndata: {event}\n\n")?;
+        }
+        self.out.flush()?;
+        Ok(())
+    }
+
     fn done(&mut self) -> Result<()> {
+        if let Some(adapter) = &mut self.responses {
+            let events = adapter.done()?;
+            return self.response_events(events);
+        }
         self.out.write_all(b"data: [DONE]\n\n")?;
         self.out.flush()?;
         Ok(())
@@ -319,8 +347,9 @@ fn handle(
         out,
         error_status: "400 Bad Request",
         streaming: false,
+        responses: None,
     };
-    let result = request.and_then(|(route, body)| {
+    let result = request.and_then(|(route, mut body)| {
         let chat =
             match route.as_str() {
                 "GET /health" => return http.json("200 OK", json!({"status":"ok"})),
@@ -350,6 +379,13 @@ fn handle(
                     );
                 }
                 "POST /v1/chat/completions" => true,
+                "POST /v1/responses" => {
+                    crate::grammar::check_request_numbers(&body)?;
+                    let (translated, adapter) = crate::responses::translate(&body)?;
+                    body = translated;
+                    http.responses = Some(adapter);
+                    true
+                }
                 "POST /v1/completions" => false,
                 _ => {
                     http.error_status = "404 Not Found";
@@ -357,6 +393,9 @@ fn handle(
                 }
             };
         let req: Request = serde_json::from_slice(&body)?;
+        if http.responses.is_none() && (req.controls.structured() || req.chat.constrained_tools()) {
+            crate::grammar::check_request_numbers(&body)?;
+        }
         drop(body);
         req.complete(tok, queue, chat, &mut http, check_peer)
     });
@@ -396,6 +435,13 @@ enum Stop {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Logprobs {
+    Enabled(bool),
+    Count(usize),
+}
+
+#[derive(Deserialize)]
 struct Request {
     model: Option<String>,
     prompt: Option<Prompt>,
@@ -419,9 +465,14 @@ struct Request {
     stop: Option<Stop>,
     #[serde(default)]
     echo: bool,
-    logprobs: Option<u32>,
+    logprobs: Option<Logprobs>,
+    top_logprobs: Option<usize>,
     prompt_logprobs: Option<u32>,
     cache_salt: Option<String>,
+    #[serde(flatten)]
+    controls: Controls,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, Value>,
 }
 
 impl Request {
@@ -454,11 +505,43 @@ impl Request {
     }
 
     fn score_prompt(&self) -> bool {
-        self.logprobs.is_some() || self.prompt_logprobs.is_some()
+        (self.echo && self.logprobs.is_some()) || self.prompt_logprobs.is_some()
+    }
+
+    fn generated_scores(&self, chat: bool) -> Result<Option<usize>> {
+        let count = match (&self.logprobs, self.top_logprobs, chat) {
+            (None, None, _) | (Some(Logprobs::Enabled(false)), None, true) => None,
+            (Some(Logprobs::Enabled(true)), n, true) => Some(n.unwrap_or_default()),
+            (Some(Logprobs::Count(n)), None, false) => Some(*n),
+            (_, _, true) => bail!("expected logprobs: true with optional top_logprobs for chat"),
+            _ => bail!("expected integer logprobs for text completions"),
+        };
+        ensure!(
+            count.is_none_or(|n| n <= 20),
+            "expected 0 to 20 top logprobs"
+        );
+        Ok(count)
     }
 
     fn validate_options(&self, chat: bool) -> Result<(Vec<String>, Decoding)> {
         ensure!(self.n.unwrap_or(1) == 1, "only n=1 is supported");
+        ensure!(
+            chat || !self.chat.has_tool_options(),
+            "tools require the chat endpoint"
+        );
+        ensure!(
+            !self.echo || !self.controls.structured(),
+            "echo is incompatible with structured output"
+        );
+        for (name, value) in &self.extra {
+            match name.as_str() {
+                "user" | "metadata" => {}
+                "store" if value == false => {}
+                _ => bail!("unsupported parameter: {name}"),
+            }
+        }
+        self.controls.validate()?;
+        let generated_scores = self.generated_scores(chat)?;
         let decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
         let score = self.score_prompt();
         ensure!(
@@ -468,10 +551,6 @@ impl Request {
         ensure!(
             !score || !self.stream,
             "prompt scoring requires stream=false"
-        );
-        ensure!(
-            self.logprobs.is_none() || self.echo,
-            "only echoed prompt logprobs are available"
         );
         ensure!(
             self.prompt_logprobs.is_none_or(|n| n == 0),
@@ -489,6 +568,10 @@ impl Request {
         ensure!(
             !score || stops.is_empty(),
             "cannot interrupt prompt scoring with stop strings"
+        );
+        ensure!(
+            generated_scores.is_none() || stops.is_empty(),
+            "logprobs do not support stop strings"
         );
         Ok((stops, decoding))
     }
@@ -522,6 +605,20 @@ impl Request {
         );
         decoding.min_tokens = if self.ignore_eos { limit } else { min };
         let score = self.score_prompt();
+        let grammar = Grammar::compile(
+            tok,
+            self.controls.response_format.as_ref(),
+            chat.then_some(&self.chat),
+        )?;
+        ensure!(
+            grammar.is_none() || (stops.is_empty() && !self.ignore_eos && min == 0),
+            "structured generation requires EOS, no stop strings and min_tokens=0"
+        );
+        let top = self.generated_scores(chat)?;
+        if !self.stream || http.responses.is_some() {
+            crate::generation::check_buffered_scores(limit, top)?;
+        }
+        let generation = self.controls.prepare(&ids, decoding, grammar, top)?;
         let mut reply = Reply::new(chat, chat && self.chat.tools_enabled(), stops);
         let response = Completion::new(chat);
         let echo = if self.echo {
@@ -537,6 +634,7 @@ impl Request {
                 cache_salt: self.cache_salt.take(),
             },
             decoding,
+            generation,
             limit,
             score,
         })?;
@@ -553,23 +651,32 @@ impl Request {
         let mut generated = 0;
         let mut eos = false;
         let mut sent = StreamPosition::default();
-        let (cached, scores) = receive(output, check_peer, |id| {
+        let mut probabilities = OutputScores::new(chat, echo.chars().count());
+        let (cached, scores) = receive(output, check_peer, |id, selection| {
             generated += 1;
             eos = id == EOS && !self.ignore_eos && generated >= min;
+            if let Some(info) = selection
+                && reply.content_token(id)
+            {
+                probabilities.push(tok, info)?;
+            }
             reply.push(id, tok.piece(id)?, generated >= min);
             if self.stream {
-                response.emit(http, &reply, &mut sent)?;
+                response.emit(http, &reply, &mut sent, &mut probabilities)?;
             }
             Ok(reply.stopped)
         })?;
         let reason = reply.finish(eos)?;
+        if chat && reason != "length" {
+            self.chat.validate_reply(&reply)?;
+        }
         let usage = json!({
             "prompt_tokens":ids.len(), "completion_tokens":generated, "total_tokens":ids.len()+generated,
             "prompt_tokens_details":{"cached_tokens":cached},
             "completion_tokens_details":{"reasoning_tokens":reply.reasoning_tokens}
         });
         if self.stream {
-            response.emit(http, &reply, &mut sent)?;
+            response.emit(http, &reply, &mut sent, &mut probabilities)?;
             let empty = if chat { json!({}) } else { json!("") };
             http.event(response.chunk(empty, Some(reason)))?;
             if self.stream_options["include_usage"] == true {
@@ -585,6 +692,19 @@ impl Request {
         }
         if score {
             self.attach_scores(tok, &ids, &scores, &mut choice)?;
+        }
+        if top.is_some() {
+            let generated = probabilities.take();
+            if self.echo {
+                for key in ["tokens", "token_logprobs", "text_offset", "top_logprobs"] {
+                    choice["logprobs"][key]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(generated[key].as_array().unwrap().iter().cloned());
+                }
+            } else {
+                choice["logprobs"] = generated;
+            }
         }
         http.json(
             "200 OK",
@@ -603,7 +723,7 @@ impl Request {
             scores.len() == ids.len() && scores.iter().skip(1).all(|p| p.is_finite()),
             "invalid prompt scores from engine"
         );
-        if self.logprobs.is_some() {
+        if self.echo && self.logprobs.is_some() {
             choice["logprobs"] = echo_logprobs(tok, ids, scores)?;
         }
         if self.prompt_logprobs.is_some() {
@@ -629,7 +749,7 @@ impl Request {
 fn receive(
     output: scheduler::Output,
     check_peer: impl Fn() -> io::Result<()>,
-    mut emit: impl FnMut(u32) -> Result<bool>,
+    mut emit: impl FnMut(u32, Option<&Selection>) -> Result<bool>,
 ) -> Result<(usize, Vec<f32>)> {
     let mut scores = Vec::new();
     let mut next_check = Instant::now() + PEER_CHECK;
@@ -651,7 +771,7 @@ fn receive(
             scores = chunk.scores;
         }
         for id in chunk.ids {
-            if emit(id)? {
+            if emit(id, chunk.selection.as_ref())? {
                 output.stop();
                 return Ok((chunk.cached_tokens, scores));
             }
@@ -672,8 +792,7 @@ fn decode_prompt(tok: &Tekken, ids: &[u32]) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-// The engine scores the prompt only. Do not invent a probability or a
-// top-k distribution for generated tokens. BOS has no preceding logits.
+// Prompt scoring has no ranked alternatives. BOS has no preceding logits.
 fn echo_logprobs(tok: &Tekken, ids: &[u32], scores: &[f32]) -> Result<Value> {
     let mut pieces = Vec::with_capacity(ids.len());
     let mut offsets = Vec::with_capacity(ids.len());
@@ -689,8 +808,77 @@ fn echo_logprobs(tok: &Tekken, ids: &[u32], scores: &[f32]) -> Result<Value> {
     let mut logprobs = json!(scores);
     logprobs[0] = Value::Null;
     Ok(
-        json!({"tokens":pieces, "token_logprobs":logprobs, "text_offset":offsets, "top_logprobs":null}),
+        json!({"tokens":pieces, "token_logprobs":logprobs, "text_offset":offsets, "top_logprobs":vec![Value::Null;ids.len()]}),
     )
+}
+
+// Buffer split UTF-8 bytes until the matching text delta is available.
+struct OutputScores {
+    chat: bool,
+    offset: usize,
+    pending: Vec<Value>,
+}
+
+impl OutputScores {
+    fn new(chat: bool, offset: usize) -> Self {
+        Self {
+            chat,
+            offset,
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, tok: &Tekken, info: &Selection) -> Result<()> {
+        let mut record = info.record(tok)?;
+        if !self.chat {
+            // Text completions key alternatives by token string. Distinct
+            // partial UTF-8 byte sequences must never share a lossy key.
+            let label = |id| -> Result<Value> {
+                let bytes = tok.piece(id)?;
+                Ok(match str::from_utf8(bytes) {
+                    Ok(s) if !s.starts_with("bytes:") => Value::from(s),
+                    _ => Value::from(format!("bytes:{bytes:02x?}")),
+                })
+            };
+            record["token"] = label(info.token as u32)?;
+            for i in 0..info.count as usize {
+                record["top_logprobs"][i]["token"] = label(info.ids[i] as u32)?;
+            }
+            record["offset"] = self.offset.into();
+            self.offset += tok
+                .piece(info.token as u32)?
+                .iter()
+                .filter(|&&b| b & 0xc0 != 0x80)
+                .count();
+        }
+        self.pending.push(record);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Value {
+        let records = std::mem::take(&mut self.pending);
+        if self.chat {
+            return json!({"content":records, "refusal":null});
+        }
+        let mut tokens = Vec::new();
+        let mut logprobs = Vec::new();
+        let mut offsets = Vec::new();
+        let mut tops = Vec::new();
+        for mut item in records {
+            tokens.push(item["token"].take());
+            logprobs.push(item["logprob"].take());
+            offsets.push(item["offset"].take());
+            let mut ranked = serde_json::Map::new();
+            for other in item["top_logprobs"].as_array().unwrap() {
+                let name = other["token"].as_str().unwrap();
+                ranked
+                    .entry(name)
+                    .or_insert_with(|| other["logprob"].clone());
+            }
+            tops.push(ranked);
+        }
+        json!({"tokens":tokens, "token_logprobs":logprobs, "text_offset":offsets, "top_logprobs":tops})
+    }
 }
 
 struct Completion {
@@ -734,9 +922,20 @@ impl Completion {
         )
     }
 
-    fn emit(&self, http: &mut Http, reply: &Reply, sent: &mut StreamPosition) -> Result<()> {
+    fn emit(
+        &self,
+        http: &mut Http,
+        reply: &Reply,
+        sent: &mut StreamPosition,
+        scores: &mut OutputScores,
+    ) -> Result<()> {
         if let Some(delta) = reply.delta(sent) {
-            http.event(self.chunk(delta, None))?;
+            let content = !self.chat || delta.get("content").is_some();
+            let mut chunk = self.chunk(delta, None);
+            if content && !scores.pending.is_empty() {
+                chunk["choices"][0]["logprobs"] = scores.take();
+            }
+            http.event(chunk)?;
         }
         Ok(())
     }
@@ -805,6 +1004,7 @@ mod tests {
             "/v1/tokenize",
             "/v1/completions",
             "/v1/chat/completions",
+            "/v1/responses",
         ] {
             let req = format!("GET {path}?api_key={secret} HTTP/1.1\r\n\r\n");
             assert!(read_request(req.as_bytes(), &mut vec![], &access)?.is_none());
@@ -822,6 +1022,61 @@ mod tests {
             read_request(&b"POST /health HTTP/1.1\r\n\r\n"[..], &mut vec![], &access)?.is_none()
         );
         Ok(())
+    }
+
+    #[test]
+    fn never_ignore_tool_constraints_on_the_text_endpoint() -> Result<()> {
+        for body in [
+            json!({"prompt":"test","tool_choice":"required"}),
+            json!({"prompt":"test","tools":[{"type":"function","function":{
+                "name":"lookup","parameters":{"type":"object"},"strict":true}}]}),
+            json!({"prompt":"test","echo":true,"response_format":{"type":"json_object"}}),
+        ] {
+            let req: Request = serde_json::from_value(body.clone())?;
+            assert!(req.validate_options(false).is_err(), "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_generation_controls_and_generated_scores() {
+        for (chat, value) in [
+            (
+                true,
+                json!({"stream":true,"logprobs":true,"top_logprobs":20}),
+            ),
+            (false, json!({"logprobs":3,"stream":true})),
+            (
+                true,
+                json!({"min_p":0.1,"presence_penalty":-1.0,
+                           "frequency_penalty":2,"repetition_penalty":1.1,
+                           "logit_bias":{"262143":100,"2":-100}}),
+            ),
+        ] {
+            let req: Request = serde_json::from_value(value).unwrap();
+            req.validate_options(chat).unwrap();
+        }
+    }
+
+    #[test]
+    fn advanced_invalid_controls_are_rejected() {
+        for value in [
+            json!({"min_p":1.1}),
+            json!({"min_p":-0.1}),
+            json!({"presence_penalty":-2.1}),
+            json!({"frequency_penalty":2.1}),
+            json!({"repetition_penalty":0}),
+            json!({"logit_bias":{"262144":1}}),
+            json!({"logit_bias":{"-1":20}}),
+            json!({"logit_bias":{"123":-101}}),
+            json!({"logprobs":true,"top_logprobs":21}),
+            json!({"top_logprobs":3}),
+            json!({"min_q":0.1}),
+        ] {
+            if let Ok(req) = serde_json::from_value::<Request>(value.clone()) {
+                assert!(req.validate_options(true).is_err(), "{value}");
+            }
+        }
     }
 
     #[test]
@@ -899,9 +1154,11 @@ mod tests {
             out: &mut bytes,
             error_status: "400 Bad Request",
             streaming: true,
+            responses: None,
         };
         let mut reply = Reply::new(true, true, vec!["stop".into()]);
         let response = Completion::new(true);
+        let mut scores = OutputScores::new(true, 0);
         let mut sent = Default::default();
         for (id, piece) in [
             (34, b"".as_slice()),
@@ -921,10 +1178,10 @@ mod tests {
             (EOS, b""),
         ] {
             reply.push(id, piece, true);
-            response.emit(&mut http, &reply, &mut sent)?;
+            response.emit(&mut http, &reply, &mut sent, &mut scores)?;
         }
         assert_eq!(reply.finish(true)?, "tool_calls");
-        response.emit(&mut http, &reply, &mut sent)?;
+        response.emit(&mut http, &reply, &mut sent, &mut scores)?;
         assert!(!reply.stopped);
         let deltas: Vec<Value> = std::str::from_utf8(&bytes)?
             .lines()
@@ -1013,6 +1270,131 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn lossy_schema_literals_are_rejected_before_enqueue() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+        ))?;
+        let (queue, rx) = scheduler::queue_for(1);
+        drop(rx);
+        for (path, body) in [
+            (
+                "completions",
+                r#"{"prompt":"number","response_format":{"type":"json_schema","json_schema":{"schema":{"type":"integer","minimum":1.00000000000000001,"maximum":1}}}}"#,
+            ),
+            (
+                "responses",
+                r#"{"input":"number","text":{"format":{"type":"json_schema","name":"n","schema":{"type":"integer","minimum":1.00000000000000001,"maximum":1}}}}"#,
+            ),
+            (
+                "chat/completions",
+                r#"{"messages":[{"role":"user","content":"number"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"n":{"const":1.00000000000000001}}}}}]}"#,
+            ),
+        ] {
+            let mut out = vec![];
+            handle(
+                &tok,
+                &queue,
+                Ok((format!("POST /v1/{path}"), body.as_bytes().to_vec())),
+                &mut out,
+                || Ok(()),
+            )?;
+            let response = String::from_utf8(out)?;
+            assert!(
+                response.starts_with("HTTP/1.1 400") && response.contains("precision"),
+                "{response}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10 and TEKKEN_JSON; exercises HTTP through the CUDA selector without weights"]
+    fn structured_http_and_responses_stream_use_the_same_sampler() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+        ))?;
+        let mut engine = Engine::sampler_fixture()?;
+        let mut scores = OutputScores::new(false, 0);
+        let mut selection = Selection {
+            token: 1128,
+            count: 2,
+            ..Selection::default()
+        };
+        selection.ids[..2].copy_from_slice(&[1128, 1129]);
+        assert!(str::from_utf8(tok.piece(1128)?).is_err());
+        scores.push(&tok, &selection)?;
+        assert_eq!(
+            scores.take()["top_logprobs"][0].as_object().unwrap().len(),
+            2
+        );
+        let mut run = |route: &str, body: Value, ids: &[u32]| -> Result<String> {
+            let (queue, rx) = scheduler::queue_for(1);
+            let request = (format!("POST /v1/{route}"), serde_json::to_vec(&body)?);
+            let tok = &tok;
+            thread::scope(|scope| {
+                let worker = scope.spawn(move || -> Result<String> {
+                    let mut out = vec![];
+                    handle(tok, &queue, Ok(request), &mut out, || Ok(()))?;
+                    Ok(String::from_utf8(out)?)
+                });
+                if let Ok(job) = rx.recv() {
+                    job.replay(&mut engine, ids)?;
+                }
+                worker.join().unwrap()
+            })
+        };
+        let text = r#"{"city":"Paris","count":3}"#;
+        let mut ids = Vec::new();
+        tok.encode(text, &mut ids)?;
+        ids.push(EOS);
+        let schema = json!({"type":"object","properties":{
+            "city":{"type":"string","enum":["Paris"]},"count":{"type":"integer","enum":[3]}},
+            "required":["city","count"],"additionalProperties":false});
+        let body = json!({"messages":[{"role":"user","content":"JSON"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"place","schema":schema}},
+            "logprobs":true,"top_logprobs":2,"logit_bias":{"2":100}});
+        let answer = run("chat/completions", body, &ids)?;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        let data: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1)?;
+        let choice = &data["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["message"]["content"], text);
+        assert_eq!(
+            choice["logprobs"]["content"].as_array().unwrap().len(),
+            ids.len() - 1
+        );
+        let mut call = vec![crate::chat::TOOL_CALL];
+        tok.encode("record", &mut call)?;
+        call.push(crate::chat::ARGS);
+        call.extend(ids);
+        let tool = json!({"input":"Save", "tools":[{"type":"function","name":"record",
+            "parameters":schema,"strict":true}],"tool_choice":{"type":"function","name":"record"},
+            "stream":true,"max_output_tokens":128,"parallel_tool_calls":false});
+        let stream = run("responses", tool.clone(), &call)?;
+        assert!(
+            stream.contains("event: response.function_call_arguments.done\n"),
+            "{stream}"
+        );
+        assert!(!stream.contains("[DONE]"));
+        let last = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .next_back()
+            .unwrap();
+        let event: Value = serde_json::from_str(last)?;
+        assert_eq!(event["type"], "response.completed");
+        assert_eq!(event["response"]["output"][0]["arguments"], text);
+        assert_eq!(event["response"]["usage"]["output_tokens"], call.len());
+        let mut cut = tool;
+        cut["max_output_tokens"] = json!(1);
+        let stream = run("responses", cut, &call)?;
+        assert!(stream.contains("event: response.incomplete\n"));
+        assert!(!stream.contains("response.function_call_arguments.done"));
+        Ok(())
+    }
+
+    #[test]
     fn disconnect_is_detected_before_any_output_arrives() {
         let (queue, _pending) = scheduler::queue();
         let output = queue
@@ -1022,6 +1404,7 @@ mod tests {
                     cache_salt: None,
                 },
                 decoding: Decoding::default(),
+                generation: None,
                 limit: 1,
                 score: false,
             })
@@ -1029,7 +1412,7 @@ mod tests {
         let error = receive(
             output,
             || Err(io::ErrorKind::ConnectionAborted.into()),
-            |_| panic!("no tokens expected"),
+            |_, _| panic!("no tokens expected"),
         )
         .unwrap_err();
         assert_eq!(

@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/head.cuh");
     println!("cargo:rerun-if-changed=cuda/sampling.cuh");
     println!("cargo:rerun-if-changed=cuda/filter.cuh");
+    println!("cargo:rerun-if-changed=cuda/advanced.cuh");
     println!("cargo:rerun-if-changed=cuda/mtp.cuh");
     println!("cargo:rerun-if-changed=cuda/long.cuh");
     println!("cargo:rerun-if-changed=cuda/select.cuh");

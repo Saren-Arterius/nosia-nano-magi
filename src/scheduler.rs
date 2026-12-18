@@ -1,7 +1,8 @@
 //! All slot transitions and engine calls happen on the thread that loaded the GPU.
 use crate::{
     chat::EOS,
-    engine::{Decoding, Engine, SLOTS, VERIFY},
+    engine::{Checkpoints, Decoding, Engine, SLOTS, VERIFY},
+    generation::{Generation, Selection},
     metrics::{Metrics, Outcome, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -36,33 +37,36 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    fn hit(&self, next: &Request) -> usize {
+    fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
         if next.score || self.cache_salt != next.prompt.cache_salt {
             return 0;
         }
-        if self.ids == next.prompt.ids {
-            return self.ids.len();
+        // Check each token at most once. A partial final window is usable
+        // only for an exact replay, never for a continuation.
+        let mut matched = 0;
+        for &end in checkpoints {
+            if (end % BLOCK != 0 && end != next.prompt.ids.len())
+                || next.prompt.ids.get(matched..end) != Some(&self.ids[matched..end])
+            {
+                break;
+            }
+            matched = end;
         }
-        // Only the *last* complete block has a snapshot, even if an earlier
-        // block would have matched. A partial final block cannot be extended.
-        let boundary = self.ids.len() / BLOCK * BLOCK;
-        if next.prompt.ids.starts_with(&self.ids[..boundary]) {
-            boundary
-        } else {
-            0
-        }
+        matched
     }
 }
 
 pub struct Request {
     pub prompt: Prompt,
     pub decoding: Decoding,
+    pub generation: Option<Box<Generation>>,
     pub limit: usize,
     pub score: bool,
 }
 
 pub struct Chunk {
     pub ids: Vec<u32>,
+    pub selection: Option<Selection>,
     pub cached_tokens: usize,
     pub scores: Vec<f32>,
     pub finished: bool,
@@ -99,6 +103,22 @@ pub struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub fn replay(self, engine: &mut Engine, ids: &[u32]) -> Result<()> {
+        let mut scheduler = Scheduler::new(1);
+        let choice = scheduler.choose(&self.request).unwrap();
+        scheduler.pending.push(self);
+        scheduler.admit(0, choice);
+        for &id in ids {
+            engine.prefer_token(id)?;
+            scheduler.deliver(engine, 0, 1, vec![EOS]);
+            if scheduler.slots[0].active.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn cancelled(&self) -> bool {
         self.state.load(Ordering::Relaxed) != OPEN
     }
@@ -147,6 +167,7 @@ impl Queue {
 
 struct Active {
     job: Job,
+    source: usize,
     cached: usize,
     start: usize,
     scores: Vec<f32>,
@@ -163,8 +184,22 @@ impl Active {
         self.job.request.limit - self.generated
     }
 
+    // A constrained row has exactly one target. Its mask is advanced only
+    // after CUDA selects a legal token from that row.
+    fn select(&mut self, model: &mut impl Model, row: usize, mut ids: Vec<u32>) -> Result<bool> {
+        let selection = if let Some(state) = &mut self.job.request.generation {
+            ensure!(ids.len() == 1, "unexpected speculative selection");
+            let (id, info) = model.select(state, row, ids[0])?;
+            ids[0] = id;
+            info
+        } else {
+            None
+        };
+        Ok(self.emit(ids, selection))
+    }
+
     // Never block the GPU behind a slow or disconnected HTTP writer.
-    fn emit(&mut self, mut ids: Vec<u32>) -> bool {
+    fn emit(&mut self, mut ids: Vec<u32>, selection: Option<Selection>) -> bool {
         let mut finished = false;
         for (i, &id) in ids.iter().enumerate() {
             self.generated += 1;
@@ -182,6 +217,7 @@ impl Active {
             .emit(ids.len(), self.job.request.prompt.ids.len(), self.cached);
         let chunk = Chunk {
             ids,
+            selection,
             cached_tokens: self.cached,
             scores: std::mem::take(&mut self.scores),
             finished,
@@ -198,6 +234,13 @@ impl Active {
 
 trait Model {
     fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
+    fn select(
+        &mut self,
+        state: &mut Generation,
+        row: usize,
+        original: u32,
+    ) -> Result<(u32, Option<Selection>)>;
+    fn checkpoints(&self, slot: usize) -> Result<Checkpoints>;
     fn decode(
         &mut self,
         slots: &[usize],
@@ -207,16 +250,34 @@ trait Model {
 }
 
 impl Model for Engine {
+    fn select(
+        &mut self,
+        state: &mut Generation,
+        row: usize,
+        original: u32,
+    ) -> Result<(u32, Option<Selection>)> {
+        state.select(self, row, original)
+    }
+
     fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>> {
         let req = &active.job.request;
+        if active.resume() && active.source != slot {
+            self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
+        }
         self.prefill_part(
             slot,
             &req.prompt.ids,
-            req.decoding,
+            req.generation
+                .as_deref()
+                .map_or(req.decoding, |g| g.target(req.decoding)),
             active.start,
             active.resume(),
             &mut active.scores,
         )
+    }
+
+    fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
+        self.checkpoints(slot)
     }
 
     fn decode(
@@ -232,8 +293,43 @@ impl Model for Engine {
 #[derive(Default)]
 struct Slot {
     cache: Option<Prompt>,
+    checkpoints: Checkpoints,
     last_used: u64,
     active: Option<Active>,
+}
+
+impl Slot {
+    fn hit(&self, request: &Request) -> usize {
+        // Once the first token was emitted the prompt banks are immutable,
+        // even while decode is appending K/V and updating the live state.
+        self.cache
+            .as_ref()
+            .or_else(|| {
+                let active = self.active.as_ref()?;
+                active.last.map(|_| &active.job.request.prompt)
+            })
+            .map_or(0, |prompt| prompt.hit(request, &self.checkpoints))
+    }
+
+    fn eviction_key(&self) -> (bool, u64, u64) {
+        // Give expensive prompts one extra admission of protection per
+        // window. Old entries still age out, with LRU breaking ties.
+        let cost = self
+            .cache
+            .as_ref()
+            .map_or(0, |p| p.ids.len().div_ceil(BLOCK));
+        (
+            self.cache.is_some(),
+            self.last_used + cost as u64,
+            self.last_used,
+        )
+    }
+}
+
+struct Choice {
+    slot: usize,
+    source: usize,
+    cached: usize,
 }
 
 struct Scheduler {
@@ -268,35 +364,58 @@ impl Scheduler {
         }
     }
 
-    fn choose(&self, request: &Request) -> Option<(usize, usize)> {
-        self.slots
+    fn choose(&self, request: &Request) -> Option<Choice> {
+        let (idle, _) = self
+            .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| s.active.is_none())
-            .map(|(i, s)| (i, s.cache.as_ref().map_or(0, |p| p.hit(request))))
-            .min_by_key(|&(i, hit)| (Reverse(hit), self.slots[i].last_used))
+            .min_by_key(|(_, s)| s.eviction_key())?;
+        let (source, cached) = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.hit(request)))
+            .min_by_key(|&(i, hit)| {
+                let s = &self.slots[i];
+                (Reverse(hit), s.active.is_some(), s.eviction_key())
+            })?;
+        let slot = if self.slots[source].active.is_some() {
+            idle
+        } else {
+            source
+        };
+        Some(Choice {
+            slot,
+            source,
+            cached,
+        })
     }
 
     fn admit_shortest(&mut self) -> Option<usize> {
         let mut shortest = None;
         let mut best = BLOCK + 1;
         for (index, job) in self.pending.iter().enumerate() {
-            let (slot, hit) = self.choose(&job.request)?;
-            let cost = job.request.prompt.ids.len() - hit;
+            let choice = self.choose(&job.request)?;
+            let cost = job.request.prompt.ids.len() - choice.cached;
             if cost < best {
                 best = cost;
-                shortest = Some((index, slot, hit));
+                shortest = Some((index, choice));
                 if cost == 0 {
                     break;
                 }
             }
         }
-        let (index, slot, hit) = shortest?;
-        self.admit(index, slot, hit);
-        Some(slot)
+        let (index, choice) = shortest?;
+        Some(self.admit(index, choice))
     }
 
-    fn admit(&mut self, index: usize, slot: usize, cached: usize) {
+    fn admit(&mut self, index: usize, choice: Choice) -> usize {
+        let Choice {
+            slot,
+            source,
+            cached,
+        } = choice;
         let mut job = self.pending.remove(index);
         job.ticket.admit(slot, cached);
         let scores = if job.request.score {
@@ -307,12 +426,14 @@ impl Scheduler {
         self.slots[slot].cache = None;
         self.slots[slot].active = Some(Active {
             job,
+            source,
             cached,
             start: cached,
             scores,
             generated: 0,
             last: None,
         });
+        slot
     }
 
     fn release(&mut self, slot: usize) {
@@ -325,7 +446,9 @@ impl Scheduler {
         }
         // The first generated token proves prefill has completed. Do not
         // publish a partial snapshot, even when resuming an existing prompt.
-        s.cache = a.last.map(|_| a.job.request.prompt);
+        if a.last.is_some() && !matches!(a.job.ticket.outcome, Outcome::Error) {
+            s.cache = Some(a.job.request.prompt);
+        }
         self.clock += 1;
         s.last_used = self.clock;
     }
@@ -338,7 +461,8 @@ impl Scheduler {
     }
 
     fn prefill(&mut self, model: &mut impl Model, slot: usize) {
-        let a = self.slots[slot].active.as_mut().unwrap();
+        let s = &mut self.slots[slot];
+        let a = s.active.as_mut().unwrap();
         let end = prefill_end(a.start, a.job.request.prompt.ids.len());
         let started = Instant::now();
         let result = model.prefill(slot, a).and_then(|first| {
@@ -352,16 +476,34 @@ impl Scheduler {
                     a.scores.iter().all(|s| s.is_finite() && *s <= 0.00001),
                     "invalid prompt log probability"
                 );
+                // Use the actual banks: a resume may have skipped earlier
+                // boundaries that a fresh prefill would have checkpointed.
+                let mut saved = model.checkpoints(slot)?;
+                saved.sort_unstable();
+                ensure!(
+                    saved.last() == Some(&end) && saved.iter().all(|&n| n == end || n % BLOCK == 0),
+                    "invalid prefix checkpoints"
+                );
+                s.checkpoints = saved;
             }
             Ok(first)
         });
         match result {
             Ok(None) => a.start = end,
-            Ok(Some(id)) => {
-                if a.job.cancelled() || a.emit(vec![id]) {
-                    self.release(slot);
-                }
-            }
+            Ok(Some(id)) => self.deliver(model, slot, 0, vec![id]),
+            Err(error) => self.fail(slot, &error),
+        }
+    }
+
+    fn deliver(&mut self, model: &mut impl Model, slot: usize, row: usize, ids: Vec<u32>) {
+        let a = self.slots[slot].active.as_mut().unwrap();
+        if a.job.cancelled() {
+            self.release(slot);
+            return;
+        }
+        match a.select(model, row, ids) {
+            Ok(true) => self.release(slot),
+            Ok(false) => {}
             Err(error) => self.fail(slot, &error),
         }
     }
@@ -376,8 +518,17 @@ impl Scheduler {
             {
                 slots.push(i);
                 tokens.push(id);
-                remaining.push(a.remaining());
+                // nc_decode only verifies pairs when every row can advance
+                // twice. A dynamic row needs a fresh mask after each token.
+                remaining.push(if a.job.request.generation.is_some() {
+                    1
+                } else {
+                    a.remaining()
+                });
             }
+        }
+        if remaining.contains(&1) {
+            remaining.fill(1);
         }
         let result = model
             .decode(&slots, &tokens, &remaining)
@@ -395,12 +546,12 @@ impl Scheduler {
                 }
             }
             Ok(batch) => {
-                for (slot, ids) in slots.into_iter().zip(batch) {
+                for (row, (slot, ids)) in slots.into_iter().zip(batch).enumerate() {
                     let a = self.slots[slot].active.as_mut().unwrap();
                     if ids.is_empty() || ids.len() > a.remaining().min(VERIFY) {
                         self.fail(slot, &anyhow!("wrong decode token count"));
-                    } else if a.job.cancelled() || a.emit(ids) {
-                        self.release(slot);
+                    } else {
+                        self.deliver(model, slot, row, ids);
                     }
                 }
             }
@@ -449,10 +600,9 @@ impl Scheduler {
         if !decoding || self.decode_due == 0 {
             if partial.is_none()
                 && let Some(job) = self.pending.first()
-                && let Some((slot, hit)) = self.choose(&job.request)
+                && let Some(choice) = self.choose(&job.request)
             {
-                self.admit(0, slot, hit);
-                partial = Some(slot);
+                partial = Some(self.admit(0, choice));
             }
             if let Some(slot) = partial {
                 self.short_burst = 0;
@@ -484,6 +634,7 @@ mod tests {
         Request {
             prompt: prompt(vec![id; len], None),
             decoding: Decoding::default(),
+            generation: None,
             limit,
             score: false,
         }
@@ -492,18 +643,43 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         prefills: Vec<(usize, usize, bool, usize)>,
+        saved: [Checkpoints; SLOTS],
+        copies: Vec<(usize, usize, usize)>,
         batches: Vec<Vec<usize>>,
         fail_prefill: bool,
         fail_decode: bool,
     }
 
     impl Model for Mock {
+        fn select(
+            &mut self,
+            _: &mut Generation,
+            row: usize,
+            original: u32,
+        ) -> Result<(u32, Option<Selection>)> {
+            Ok((original + 1 + row as u32, None))
+        }
+
         fn prefill(&mut self, slot: usize, a: &mut Active) -> Result<Option<u32>> {
             self.prefills
                 .push((slot, a.start, a.resume(), a.scores.len()));
-            ensure!(!self.fail_prefill, "prefill failed");
             let ids = &a.job.request.prompt.ids;
+            if a.start == 0 || a.resume() {
+                if a.resume() {
+                    assert!(self.saved[a.source].contains(&a.start));
+                    if a.source != slot {
+                        self.copies.push((a.source, slot, a.start));
+                        self.saved[slot] = self.saved[a.source];
+                    }
+                }
+                crate::engine::plan_checkpoints(&mut self.saved[slot], a.start, ids.len());
+            }
+            ensure!(!self.fail_prefill, "prefill failed");
             Ok((prefill_end(a.start, ids.len()) == ids.len()).then_some(ids[0]))
+        }
+
+        fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
+            Ok(self.saved[slot])
         }
 
         fn decode(
@@ -524,6 +700,34 @@ mod tests {
                 proposed,
             ))
         }
+    }
+
+    #[test]
+    fn constrained_requests_select_their_own_row_and_skip_speculation() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
+        let mut req = request(17, 7, 3);
+        let controls = crate::generation::Controls::default();
+        req.generation = controls
+            .prepare(&req.prompt.ids, req.decoding, None, Some(1))
+            .unwrap();
+        let a = queue.submit(request(77, 3, 3)).unwrap();
+        let b = queue.submit(req).unwrap();
+        for _ in 0..4 {
+            scheduler.step(&mut model, &rx);
+        }
+        assert_eq!(
+            a.rx.try_iter()
+                .flat_map(|x| x.unwrap().ids)
+                .collect::<Vec<_>>(),
+            [77, 77, 77]
+        );
+        assert_eq!(
+            b.rx.try_iter()
+                .flat_map(|x| x.unwrap().ids)
+                .collect::<Vec<_>>(),
+            [18, 20, 22]
+        );
     }
 
     #[test]
@@ -680,18 +884,19 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_or_last_complete_block_with_identical_salt() {
+    fn only_saved_boundaries_with_identical_salt() {
         let old = prompt(vec![7; BLOCK * 2 + 5], Some(""));
+        let saved = [0, 0, 0, 0, BLOCK * 2, old.ids.len()];
         let mut next = request(7, BLOCK * 2 + 5, 1);
-        assert_eq!(old.hit(&next), 0);
+        assert_eq!(old.hit(&next, &saved), 0);
         next.prompt.cache_salt = Some(" ".into());
-        assert_eq!(old.hit(&next), 0);
+        assert_eq!(old.hit(&next, &saved), 0);
         next.prompt.cache_salt = Some("".into());
         next.decoding = Decoding::new(Some(0.7), Some(42), Some(40), Some(0.9)).unwrap();
         next.decoding.min_tokens = 1;
-        assert_eq!(old.hit(&next), next.prompt.ids.len());
+        assert_eq!(old.hit(&next, &saved), next.prompt.ids.len());
         next.score = true;
-        assert_eq!(old.hit(&next), 0);
+        assert_eq!(old.hit(&next, &saved), 0);
         next.score = false;
         for (len, expected) in [
             (BLOCK * 3, BLOCK * 2),
@@ -700,51 +905,218 @@ mod tests {
             (BLOCK, 0),
         ] {
             next.prompt = prompt(vec![7; len], Some(""));
-            assert_eq!(old.hit(&next), expected);
+            assert_eq!(old.hit(&next, &saved), expected);
         }
         let mut ids = old.ids.to_vec();
         ids[BLOCK * 2] = 8;
         next.prompt = prompt(ids.clone(), Some(""));
-        assert_eq!(old.hit(&next), BLOCK * 2);
+        assert_eq!(old.hit(&next, &saved), BLOCK * 2);
         ids[BLOCK * 2 - 1] = 8;
         next.prompt = prompt(ids, Some(""));
-        assert_eq!(old.hit(&next), 0);
-        assert_eq!(prompt(vec![7; 15], None).hit(&request(7, 16, 1)), 0);
+        assert_eq!(old.hit(&next, &saved), 0);
+        assert_eq!(
+            prompt(vec![7; 15], None).hit(&request(7, 16, 1), &[0, 0, 0, 0, 0, 15]),
+            0
+        );
     }
 
     #[test]
-    fn longest_idle_hit_then_lru_and_no_sharing_with_active_slots() {
+    fn edited_long_prompt_reuses_the_longest_saved_window() {
         let (queue, rx) = queue();
-        let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
-        for i in 0..SLOTS {
-            let len = if i < 2 { BLOCK * (i + 1) } else { 1 };
-            let id = if i < 2 { 7 } else { 20 + i as u32 };
-            let output = queue.submit(request(id, len, 1)).unwrap();
-            scheduler.step(&mut model, &rx);
-            assert!(output.rx.try_recv().unwrap().unwrap().finished);
+        let (mut scheduler, mut model) = (Scheduler::new(1), Mock::default());
+        let run = |scheduler: &mut Scheduler, model: &mut Mock, req: Request| {
+            let output = queue.submit(req).unwrap();
+            for _ in 0..250 {
+                scheduler.step(model, &rx);
+                if let Ok(chunk) = output.rx.try_recv() {
+                    return chunk.unwrap().cached_tokens;
+                }
+            }
+            panic!("prefill did not finish")
+        };
+        let original = || request(7, 500_000, 1);
+        assert_eq!(run(&mut scheduler, &mut model, original()), 0);
+        let mut edited = original();
+        Arc::make_mut(&mut edited.prompt.ids)[350_000] = 8;
+        // The third quintile falls in the pair ending at window 147.
+        let hit = 147 * BLOCK;
+        assert_eq!(run(&mut scheduler, &mut model, edited), hit);
+        assert_eq!(run(&mut scheduler, &mut model, original()), hit);
+        assert_eq!(run(&mut scheduler, &mut model, original()), 500_000);
+        assert_eq!(
+            run(&mut scheduler, &mut model, request(7, 499_712, 1)),
+            499_712
+        );
+        assert_eq!(run(&mut scheduler, &mut model, request(7, hit, 1)), hit);
+        assert_eq!(
+            run(&mut scheduler, &mut model, request(7, hit - 1, 1)),
+            99 * BLOCK
+        );
+    }
+
+    #[test]
+    fn short_prompts_keep_every_window_that_fits() {
+        for blocks in 1..=9 {
+            let len = blocks * BLOCK + 7;
+            let mut saved = Checkpoints::default();
+            crate::engine::plan_checkpoints(&mut saved, 0, len);
+            let mut end = 0;
+            while end < len {
+                end = prefill_end(end, len);
+                assert!(saved.contains(&end), "{len} missed window {end}");
+            }
         }
-        // The second prompt extended the first in place. Fill the remaining
-        // slot with a shorter matching prefix.
-        let short = queue.submit(request(7, BLOCK, 1)).unwrap();
+    }
+
+    #[test]
+    fn a_resume_only_keeps_banks_that_were_saved_or_visited() {
+        let mut saved = Checkpoints::default();
+        let mut start = 0;
+        // Extending an even aligned prompt visits different pairs from a
+        // fresh run. Several extensions also force the bank limit.
+        for n in [
+            2 * BLOCK,
+            6 * BLOCK + 17,
+            9 * BLOCK,
+            10 * BLOCK + 1,
+            270_335,
+            524_287,
+        ] {
+            let mut available: Vec<_> = saved.into_iter().filter(|&p| p <= start).collect();
+            let mut pos = start;
+            while pos < n {
+                pos = prefill_end(pos, n);
+                available.push(pos);
+            }
+            crate::engine::plan_checkpoints(&mut saved, start, n);
+            for (i, &length) in saved.iter().enumerate() {
+                if length != 0 {
+                    assert!(
+                        available.contains(&length),
+                        "{length} missing at {start}..{n}"
+                    );
+                    assert!(!saved[..i].contains(&length));
+                }
+            }
+            start = n / BLOCK * BLOCK;
+            assert!(saved.contains(&start) && saved.contains(&n));
+        }
+    }
+
+    #[test]
+    fn cancelling_a_resumed_fork_preserves_only_the_completed_source() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let len = 5 * BLOCK + 3;
+        let live = queue.submit(request(7, len, 64)).unwrap();
+        for _ in 0..4 {
+            scheduler.step(&mut model, &rx);
+        }
+        let mut changed = request(7, len, 1);
+        Arc::make_mut(&mut changed.prompt.ids)[3 * BLOCK] = 9;
+        let fork = queue.submit(changed).unwrap();
+        for _ in 0..=DECODE_STEPS {
+            scheduler.step(&mut model, &rx);
+        }
+        assert_eq!(model.copies, [(0, 1, BLOCK * 3)]);
+        assert!(fork.rx.try_recv().is_err());
+        drop(fork);
+        let again = queue.submit(request(7, len, 1)).unwrap();
         scheduler.step(&mut model, &rx);
-        assert_eq!(short.rx.try_recv().unwrap().unwrap().cached_tokens, 0);
-        let longer = queue.submit(request(7, BLOCK * 2 + 1, 32)).unwrap();
+        assert_eq!(again.rx.try_recv().unwrap().unwrap().cached_tokens, len);
+        assert_eq!(model.copies, [(0, 1, BLOCK * 3), (0, 1, len)]);
+        assert_eq!(live.rx.try_iter().count(), 1 + DECODE_STEPS);
+    }
+
+    #[test]
+    fn partial_cancel_and_failed_resume_never_publish_stale_boundaries() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let req = || request(7, 5 * BLOCK + 2, 1);
+        let partial = queue.submit(req()).unwrap();
+        scheduler.step(&mut model, &rx);
+        assert_eq!(scheduler.choose(&request(7, BLOCK, 1)).unwrap().cached, 0);
+        drop(partial);
+        let ready = queue.submit(req()).unwrap();
+        for _ in 0..4 {
+            scheduler.step(&mut model, &rx);
+        }
+        assert_eq!(ready.rx.try_recv().unwrap().unwrap().cached_tokens, 0);
+        let mut edited = req();
+        Arc::make_mut(&mut edited.prompt.ids)[3 * BLOCK] = 9;
+        let failed = queue.submit(edited).unwrap();
+        model.fail_prefill = true;
+        scheduler.step(&mut model, &rx);
+        assert!(failed.rx.try_recv().unwrap().is_err());
+        assert_eq!(model.prefills.last().unwrap().1, 3 * BLOCK);
+        assert_eq!(scheduler.choose(&req()).unwrap().cached, 0);
+    }
+
+    #[test]
+    fn active_prompts_share_only_complete_verified_prefixes() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::new(3), Mock::default());
+        let req = |len, limit| {
+            let mut r = request(7, len, limit);
+            r.prompt.cache_salt = Some("group".into());
+            r
+        };
+        let len = BLOCK * 5 + 13;
+        let live = queue.submit(req(len, 40)).unwrap();
+        for _ in 0..4 {
+            scheduler.step(&mut model, &rx);
+        }
+        assert_eq!(live.rx.try_recv().unwrap().unwrap().cached_tokens, 0);
+        assert_eq!(scheduler.choose(&request(7, len, 1)).unwrap().cached, 0);
+        let mut score = req(len, 1);
+        score.score = true;
+        assert_eq!(scheduler.choose(&score).unwrap().cached, 0);
+        let exact = queue.submit(req(len, 5)).unwrap();
+        scheduler.step(&mut model, &rx);
+        assert_eq!(exact.rx.try_recv().unwrap().unwrap().cached_tokens, len);
+        assert_eq!(model.prefills.last().unwrap().0, 1);
+        let mut fork = req(3 * BLOCK + 1, 1);
+        Arc::make_mut(&mut fork.prompt.ids)[3 * BLOCK] = 10;
+        let shorter = queue.submit(fork).unwrap();
         scheduler.step(&mut model, &rx);
         assert_eq!(
-            longer.rx.try_recv().unwrap().unwrap().cached_tokens,
-            BLOCK * 2
+            shorter.rx.try_recv().unwrap().unwrap().cached_tokens,
+            3 * BLOCK
         );
-        assert_eq!(
-            scheduler.choose(&request(7, BLOCK * 2 + 1, 1)),
-            Some((SLOTS - 1, BLOCK))
-        );
-        assert_eq!(scheduler.choose(&request(90, 2, 1)), Some((1, 0)));
-        drop(longer);
+        assert_eq!(model.prefills.last().unwrap().0, 2);
+        // A shorter idle hit must not win over a longer active one.
+        assert_eq!(scheduler.choose(&req(len, 1)).unwrap().cached, len);
+        assert_eq!(model.copies, [(0, 1, len), (0, 2, BLOCK * 3)]);
+        drop(live);
+        drop(exact);
+        let again = queue.submit(req(len, 1)).unwrap();
+        scheduler.step(&mut model, &rx);
+        assert_eq!(again.rx.try_recv().unwrap().unwrap().cached_tokens, len);
+    }
+
+    #[test]
+    fn eviction_considers_recomputation_cost_then_age() {
+        let (queue, rx) = queue();
+        let (mut scheduler, mut model) = (Scheduler::new(3), Mock::default());
+        let long = queue.submit(request(7, BLOCK * 9, 1)).unwrap();
+        for _ in 0..5 {
+            scheduler.step(&mut model, &rx);
+        }
+        assert!(long.rx.try_recv().unwrap().unwrap().finished);
+        for id in [21, 22] {
+            let short = queue.submit(request(id, 1, 1)).unwrap();
+            scheduler.step(&mut model, &rx);
+            assert!(short.rx.try_recv().unwrap().unwrap().finished);
+        }
         let miss = queue.submit(request(90, 2, 1)).unwrap();
         scheduler.step(&mut model, &rx);
         assert!(miss.rx.try_recv().unwrap().is_ok());
         assert_eq!(model.prefills.last().unwrap().0, 1);
-        assert_eq!(scheduler.choose(&request(22, 1, 1)).unwrap().1, 0);
+        assert_eq!(scheduler.choose(&request(21, 1, 1)).unwrap().cached, 0);
+        assert_eq!(
+            scheduler.choose(&request(7, BLOCK * 9, 1)).unwrap().cached,
+            BLOCK * 9
+        );
     }
 
     #[test]
@@ -863,7 +1235,10 @@ mod tests {
         let after = queue.submit(request(9, 2, 1)).unwrap();
         scheduler.step(&mut model, &rx);
         assert_eq!(after.rx.try_recv().unwrap().unwrap().cached_tokens, 2);
-        assert_eq!(scheduler.choose(&request(7, BLOCK + 1, 1)).unwrap().1, 0);
+        assert_eq!(
+            scheduler.choose(&request(7, BLOCK + 1, 1)).unwrap().cached,
+            0
+        );
         assert_eq!(model.prefills.len(), 3);
         assert!(model.batches.is_empty());
     }
@@ -876,7 +1251,7 @@ mod tests {
         model.fail_prefill = true;
         scheduler.step(&mut model, &rx);
         assert!(bad.rx.try_recv().unwrap().is_err());
-        assert_eq!(scheduler.choose(&request(7, 1, 1)).unwrap().1, 0);
+        assert_eq!(scheduler.choose(&request(7, 1, 1)).unwrap().cached, 0);
         model.fail_prefill = false;
         let a = queue.submit(request(8, 2, 32)).unwrap();
         let b = queue.submit(request(9, 2, 32)).unwrap();
@@ -888,6 +1263,8 @@ mod tests {
             assert!(output.rx.try_recv().unwrap().is_ok());
             assert!(output.rx.try_recv().unwrap().is_err());
         }
+        assert_eq!(scheduler.choose(&request(8, 2, 1)).unwrap().cached, 0);
+        assert_eq!(scheduler.choose(&request(9, 2, 1)).unwrap().cached, 0);
         assert!(scheduler.slots.iter().all(|slot| slot.active.is_none()));
     }
 

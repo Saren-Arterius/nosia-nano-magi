@@ -1,6 +1,6 @@
 // Text-only Mistral Instruct v15. Control tokens are always inserted by ID:
 // user text, tool results and JSON strings go through ordinary BPE.
-use crate::tokenizer::Tekken;
+use crate::tokenizer::{SPECIAL, Tekken};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{
     Deserialize, Deserializer,
@@ -8,16 +8,16 @@ use serde::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 pub const EOS: u32 = 2;
-const TOOL_CALL: u32 = 9;
-const ARGS: u32 = 32;
-const THINK: u32 = 34;
-const END_THINK: u32 = 35;
+pub(crate) const TOOL_CALL: u32 = 9;
+pub(crate) const ARGS: u32 = 32;
+pub(crate) const THINK: u32 = 34;
+pub(crate) const END_THINK: u32 = 35;
 
 // mistral-common uses json.dumps(ensure_ascii=False), including the spaces
 // after separators and the original order of schema/argument/result keys.
@@ -95,28 +95,36 @@ struct Tool {
 }
 
 #[derive(Deserialize)]
-struct Function {
-    name: String,
+pub(crate) struct Function {
+    pub name: String,
     #[serde(default)]
     description: String,
     parameters: JsonText,
+    #[serde(default)]
+    pub strict: bool,
 }
 
-impl Tool {
-    fn definition(&self) -> Result<String> {
-        let f = &self.function;
-        ensure!(
-            self.r#type == "function" && !f.name.is_empty() && f.parameters.0.starts_with('{'),
-            "invalid function tool"
-        );
-        // The v15 template excludes function.strict, even if supplied.
-        Ok(format!(
-            r#"{{"type": "function", "function": {{"name": {}, "description": {}, "parameters": {}}}}}"#,
-            json!(f.name),
-            json!(f.description),
-            f.parameters.0
-        ))
+impl Function {
+    pub fn parameters(&self) -> &str {
+        &self.parameters.0
     }
+
+    fn definition(&self) -> String {
+        // The v15 template excludes function.strict, even if supplied.
+        format!(
+            r#"{{"type": "function", "function": {{"name": {}, "description": {}, "parameters": {}}}}}"#,
+            json!(self.name),
+            json!(self.description),
+            self.parameters()
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ToolSelection<'a> {
+    pub functions: Vec<&'a Function>,
+    pub required: bool,
+    pub named: bool,
 }
 
 #[derive(Deserialize)]
@@ -189,7 +197,8 @@ impl Message {
 pub struct Chat {
     messages: Option<Vec<Message>>,
     tools: Option<Vec<Tool>>,
-    tool_choice: Option<String>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     reasoning_effort: Option<String>,
     #[serde(default)]
     chat_template_kwargs: Value,
@@ -200,23 +209,108 @@ impl Chat {
         self.messages.is_some()
     }
 
+    pub fn has_tool_options(&self) -> bool {
+        self.tools.is_some() || self.tool_choice.is_some() || self.parallel_tool_calls.is_some()
+    }
+
+    pub fn constrained_tools(&self) -> bool {
+        self.tools_enabled()
+            && (self
+                .tool_choice
+                .as_ref()
+                .is_some_and(|choice| choice != "auto")
+                || self.tools.iter().flatten().any(|tool| tool.function.strict))
+    }
+
+    pub fn single_call(&self) -> bool {
+        self.parallel_tool_calls == Some(false)
+    }
+
     pub fn tools_enabled(&self) -> bool {
-        self.tool_choice.as_deref() != Some("none")
+        self.tool_choice.as_ref().is_none_or(|v| v != "none")
             && self.tools.as_ref().is_some_and(|v| !v.is_empty())
     }
 
-    fn settings(&self, tok: &Tekken, ids: &mut Vec<u32>) -> Result<()> {
+    // The prompt, decoder and final reply check must agree on the available names.
+    pub(crate) fn selected_tools(&self) -> Result<ToolSelection<'_>> {
+        let mut selection = ToolSelection::default();
+        let name = match &self.tool_choice {
+            None => None,
+            Some(v) if v == "auto" => None,
+            Some(v) if v == "none" => return Ok(selection),
+            Some(v) if v == "required" => {
+                selection.required = true;
+                None
+            }
+            Some(v) if v["type"] == "function" => {
+                selection.required = true;
+                selection.named = true;
+                Some(
+                    v["function"]["name"]
+                        .as_str()
+                        .context("missing tool_choice function name")?,
+                )
+            }
+            _ => bail!("invalid tool_choice"),
+        };
+        let mut names = HashSet::new();
+        for tool in self.tools.iter().flatten() {
+            let f = &tool.function;
+            ensure!(
+                tool.r#type == "function"
+                    && !f.name.trim().is_empty()
+                    && f.parameters().starts_with('{'),
+                "invalid function tool"
+            );
+            ensure!(names.insert(&f.name), "duplicate function name");
+            if name.is_none_or(|n| n == f.name) {
+                selection.functions.push(f);
+            }
+        }
         ensure!(
-            matches!(self.tool_choice.as_deref(), None | Some("auto" | "none")),
-            "only auto and none tool_choice are supported"
+            !selection.required || !selection.functions.is_empty(),
+            "tool_choice requires a matching function"
         );
-        if self.tools_enabled() {
-            let tools = self
-                .tools
-                .iter()
-                .flatten()
-                .map(Tool::definition)
-                .collect::<Result<Vec<_>>>()?;
+        Ok(selection)
+    }
+
+    pub fn validate_reply(&self, reply: &Reply) -> Result<()> {
+        let tools = self.selected_tools()?;
+        ensure!(
+            !tools.required || reply.has_calls(),
+            "missing required tool call"
+        );
+        ensure!(
+            !tools.named || reply.calls.len() == 1,
+            "expected one named tool call"
+        );
+        ensure!(
+            !self.single_call() || reply.calls.len() <= 1,
+            "multiple tool calls are disabled"
+        );
+        for call in &reply.calls {
+            ensure!(
+                tools.functions.iter().any(|f| f.name == call.name),
+                "unknown generated tool"
+            );
+            let args = call
+                .arguments
+                .as_deref()
+                .context("missing tool arguments")?;
+            let value: Value = serde_json::from_str(args).context("invalid JSON tool arguments")?;
+            ensure!(value.is_object(), "tool arguments must be a JSON object");
+        }
+        Ok(())
+    }
+
+    fn settings(&self, tok: &Tekken, ids: &mut Vec<u32>) -> Result<()> {
+        let selection = self.selected_tools()?;
+        if !selection.functions.is_empty() {
+            let tools: Vec<_> = selection
+                .functions
+                .into_iter()
+                .map(Function::definition)
+                .collect();
             ids.push(5);
             tok.encode(&format!("[{}]", tools.join(", ")), ids)?;
             ids.push(6);
@@ -419,6 +513,10 @@ impl Reply {
         !self.calls.is_empty()
     }
 
+    pub fn content_token(&self, id: u32) -> bool {
+        id >= SPECIAL && !self.thinking && !self.has_calls()
+    }
+
     pub fn finish(&mut self, eos: bool) -> Result<&'static str> {
         self.flush();
         if !eos && !self.stopped {
@@ -494,7 +592,7 @@ impl Reply {
     }
 
     pub fn push(&mut self, id: u32, piece: &[u8], allow_stop: bool) {
-        if id < 1000 {
+        if id < SPECIAL {
             self.flush();
             match id {
                 THINK if self.chat => self.thinking = true,

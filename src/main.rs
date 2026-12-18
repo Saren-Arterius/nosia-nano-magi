@@ -1,8 +1,11 @@
 mod chat;
 mod engine;
+mod generation;
 #[cfg(test)]
 mod gpu_tests;
+mod grammar;
 mod metrics;
+mod responses;
 mod scheduler;
 mod server;
 mod tokenizer;
@@ -10,6 +13,7 @@ mod weights;
 
 use anyhow::{Context, Result, bail, ensure};
 use engine::{Decoding, Engine, Mode, VERIFY};
+use generation::{Controls, Generation};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -120,11 +124,26 @@ struct Request {
     seed: Option<i64>,
     top_k: Option<i64>,
     top_p: Option<f64>,
+    logprobs: Option<usize>,
+    #[serde(flatten)]
+    controls: Controls,
     // Test mode only: compare predictions along a fixed reference continuation.
     teacher: Option<Vec<u32>>,
 }
 
 impl Request {
+    fn validate_output(&self) -> Result<()> {
+        generation::check_buffered_scores(self.max_tokens, self.logprobs)
+    }
+
+    fn reply(&self, ids: &[u32]) -> Reply {
+        if self.controls.structured() {
+            Reply::default()
+        } else {
+            Reply::after(ids)
+        }
+    }
+
     fn tokens(&self, tok: &Tekken) -> Result<Vec<u32>> {
         let ids = match (&self.prompt, &self.ids) {
             (Some(p), None) => tok.chat(p)?,
@@ -148,27 +167,38 @@ fn run(
     req: &Request,
     ids: &[u32],
     stream: bool,
-    decoding: Decoding,
+    (decoding, mut generation): (Decoding, Option<Box<Generation>>),
     load_s: f64,
 ) -> Result<()> {
     let start = Instant::now();
     // A teacher already supplies the continuation: follow the target directly.
     let mode = req.mode.unwrap_or_default();
-    let mode = if req.teacher.is_some() {
+    let mode = if req.teacher.is_some() || generation.is_some() {
         mode.target()
     } else {
         mode
     };
     let mut chunk = [0; VERIFY];
-    chunk[0] = engine.prefill(ids, mode, decoding, &mut [])?;
+    let target = generation
+        .as_deref()
+        .map_or(decoding, |g| g.target(decoding));
+    chunk[0] = engine.prefill(ids, mode, target, &mut [])?;
     let first = start.elapsed();
     let mut generated = Vec::with_capacity(req.max_tokens);
-    let mut reply = Reply::after(ids);
+    let mut reply = req.reply(ids);
+    let mut logprobs = Vec::new();
     let mut count = 1;
     let (mut proposed, mut accepted, mut rounds) = (0, 0, 0);
     let mut rejections = [0; VERIFY - 1];
     let mut depths = [0; VERIFY];
     'generate: loop {
+        if let Some(state) = &mut generation {
+            let (id, info) = state.select(engine, 0, chunk[0])?;
+            chunk[0] = id;
+            if let Some(score) = info {
+                logprobs.push(score.record(tok)?);
+            }
+        }
         for &next in &chunk[..count] {
             generated.push(next);
             let old = reply.text.len();
@@ -224,13 +254,24 @@ fn run(
             eprintln!("output limit reached during reasoning; increase MAX_TOKENS");
         }
     } else {
-        let report = json!({
+        let mut report = json!({
             "mode":mode, "load_s":load_s, "prompt_tokens":ids.len(), "token_ids":generated, "text":reply.text,
             "prompt_tok_s":prompt_rate, "teacher_forced":req.teacher.is_some(),
             "first_token_s":first.as_secs_f64(), "total_s":elapsed,
             "proposed":proposed, "accepted":accepted, "rounds":rounds, "rejections":rejections, "depths":depths,
             "decode_tok_s":speed, "stopped":generated.last()==Some(&2)
         });
+        if req.logprobs.is_some() {
+            report["logprobs"] = logprobs.into();
+        }
+        if req.controls.structured() {
+            report["finish_reason"] = if generated.last() == Some(&2) {
+                "stop"
+            } else {
+                "length"
+            }
+            .into();
+        }
         println!("{report}");
     }
     Ok(())
@@ -285,8 +326,17 @@ fn main() -> Result<()> {
     let mut loaded = None;
     let mut submit = |mut req: Request| -> Result<()> {
         req.mode.get_or_insert(default_mode);
+        req.validate_output()?;
         let decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
         let ids = req.tokens(&tok)?;
+        let grammar = grammar::Grammar::compile(&tok, req.controls.response_format.as_ref(), None)?;
+        ensure!(
+            grammar.is_none() || req.teacher.is_none(),
+            "teacher is incompatible with a grammar"
+        );
+        let generation = req
+            .controls
+            .prepare(&ids, decoding, grammar, req.logprobs)?;
         if loaded.is_none() {
             let started = Instant::now();
             let plan = Plan::load(&dir)?;
@@ -306,7 +356,7 @@ fn main() -> Result<()> {
             &req,
             &ids,
             cmd == "generate",
-            decoding,
+            (decoding, generation),
             *load_s,
         )
     };
@@ -323,13 +373,20 @@ fn main() -> Result<()> {
                 seed: None,
                 top_k: None,
                 top_p: None,
+                controls: Controls::default(),
+                logprobs: None,
                 ids: None,
                 teacher: None,
             })?;
         }
         "batch" => {
             for line in io::stdin().lock().lines() {
-                submit(serde_json::from_str(&line?)?)?;
+                let line = line?;
+                let request: Request = serde_json::from_str(&line)?;
+                if request.controls.structured() {
+                    grammar::check_request_numbers(line.as_bytes())?;
+                }
+                submit(request)?;
             }
         }
         _ => bail!(HELP),
@@ -340,6 +397,27 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advanced_batch_sampling_options() {
+        let body = json!({"ids":[1],"max_tokens":5,"min_p":0.1,"repetition_penalty":1.2,
+            "frequency_penalty":1,"presence_penalty":0.5,"logit_bias":{"1000":4},
+            "logprobs":4, "response_format":{"type":"json_object"}});
+        assert!(serde_json::from_value::<Request>(body.clone()).is_ok());
+        let mut bad = body;
+        bad["silent_typo"] = json!(1);
+        assert!(serde_json::from_value::<Request>(bad).is_err());
+    }
+
+    #[test]
+    fn batch_limits_buffered_alternatives_and_preserves_explicit_text_mode() -> Result<()> {
+        let path = json!({"ids":[1,34,1111],"max_tokens":15000,"logprobs":20,
+            "response_format":{"type":"text"}});
+        let req: Request = serde_json::from_value(path)?;
+        assert!(req.validate_output().is_err());
+        assert!(req.reply(&[1, 34, 1111]).thinking);
+        Ok(())
+    }
 
     #[test]
     fn batch_accepts_filtering() {

@@ -1,5 +1,33 @@
 # Nosia Nano releases
 
+## 7.3.0 — Structured generation and prefix reuse
+
+- Constrain JSON objects, supported JSON Schemas and strict tool arguments
+  with a per-token CUDA mask. Force a function by name or require a tool.
+  Automatic tool calls check the declared name and JSON object before success.
+- Add `min_p`, repetition, frequency and presence penalties, `logit_bias`
+  and generated log probabilities with up to 20 alternatives.
+- Serve stateless `POST /v1/responses`, including named SSE events,
+  reasoning, function calls, structured output and token usage.
+- Reuse verified intermediate checkpoints after prompt edits. Preserve
+  `cache_salt` separation, fresh prompt scoring and per-request sampling.
+- See the [API examples](README.md#structured-output) and
+  [roadmap through 8.0](ROADMAP.md).
+
+### Upgrading from 7.2.2
+
+Keep the same model, credentials, addresses and context profile. The new
+grammar and validation crates are pinned in `Cargo.lock`. For offline
+source builds, refresh the Cargo cache with `cargo fetch --locked` first.
+Reinstall native builds with the same options. For Docker, build with
+`docker compose build nano`, wait for active requests to finish and run
+`docker compose up -d --no-build --wait --wait-timeout 240 nano`.
+
+Review clients that send extra generation controls: unsupported options
+can now return HTTP 400. Check the terminal status before using streamed
+JSON or executing a tool. Dynamic controls can reduce speculative throughput.
+Existing clients can omit the new options to keep the default decoding path.
+
 ## 7.2.2 — 2026-12-18
 
 - Both completion endpoints and `batch` support CUDA `top_k` and `top_p`

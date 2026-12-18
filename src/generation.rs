@@ -1,0 +1,338 @@
+//! Per-request controls for the single-step CUDA sampler. Prompt snapshots
+//! never contain the grammar, counts, token biases, or the random cursor.
+use crate::{
+    engine::{Decoding, Engine},
+    grammar::Grammar,
+    tokenizer::Tekken,
+};
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const VOCAB: usize = 262_144;
+const IN_PROMPT: u32 = 1 << 31;
+const MAX_TOP: usize = 20;
+
+pub fn check_buffered_scores(limit: usize, top: Option<usize>) -> Result<()> {
+    if let Some(n) = top {
+        ensure!(n <= MAX_TOP, "expected 0 to 20 top logprobs");
+        ensure!(
+            limit <= 262144 / (n + 1),
+            "too many logprobs to buffer; reduce the output limit or the number of alternatives"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+pub struct Controls {
+    pub response_format: Option<Value>,
+    min_p: Option<f64>,
+    repetition_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    logit_bias: Option<BTreeMap<String, f64>>,
+}
+
+impl Controls {
+    pub fn structured(&self) -> bool {
+        self.response_format
+            .as_ref()
+            .is_some_and(|f| f["type"] != "text")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.min_p.is_none_or(|p| (0.0..=1.0).contains(&p)),
+            "min_p must be between 0 and 1"
+        );
+        ensure!(
+            self.repetition_penalty
+                .is_none_or(|p| (1e-6..=1e6).contains(&p)),
+            "repetition_penalty must be between 1e-6 and 1e6"
+        );
+        for (name, value) in [
+            ("frequency_penalty", self.frequency_penalty),
+            ("presence_penalty", self.presence_penalty),
+        ] {
+            ensure!(
+                value.is_none_or(|p| (-2.0..=2.0).contains(&p)),
+                "{name} must be between -2 and 2"
+            );
+        }
+        if let Some(bias) = &self.logit_bias {
+            for (key, value) in bias {
+                ensure!(
+                    key.parse::<usize>()
+                        .is_ok_and(|id| id < VOCAB && id.to_string() == *key),
+                    "logit_bias keys must be decimal token IDs from 0 to 262143"
+                );
+                ensure!(
+                    (-100.0..=100.0).contains(value),
+                    "logit_bias values must be between -100 and 100"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &self,
+        ids: &[u32],
+        decoding: Decoding,
+        grammar: Option<Grammar>,
+        top: Option<usize>,
+    ) -> Result<Option<Box<Generation>>> {
+        self.validate()?;
+        ensure!(
+            top.is_none_or(|n| n <= MAX_TOP),
+            "expected 0 to 20 top logprobs"
+        );
+        let repetition = self.repetition_penalty.unwrap_or(1.0) as f32;
+        let frequency = self.frequency_penalty.unwrap_or_default() as f32;
+        let presence = self.presence_penalty.unwrap_or_default() as f32;
+        let min_p = self.min_p.unwrap_or_default() as f32;
+        let need_counts = repetition != 1.0 || frequency != 0.0 || presence != 0.0;
+        let mut bias = None;
+        if let Some(values) = &self.logit_bias {
+            for (id, value) in values {
+                if *value != 0.0 {
+                    bias.get_or_insert_with(|| vec![0.0; VOCAB])[id.parse::<usize>()?] =
+                        *value as f32;
+                }
+            }
+        }
+        let resample = grammar.is_some()
+            || need_counts
+            || bias.is_some()
+            || (min_p > 0.0 && decoding.temperature > 0.0);
+        if !resample && top.is_none() {
+            return Ok(None);
+        }
+        let history = if need_counts {
+            let mut counts = vec![0; VOCAB];
+            if repetition != 1.0 {
+                for &id in ids {
+                    ensure!((id as usize) < VOCAB, "invalid prompt ID");
+                    counts[id as usize] = IN_PROMPT;
+                }
+            }
+            Some(counts)
+        } else {
+            None
+        };
+        Ok(Some(Box::new(Generation {
+            options: Options {
+                seed: decoding.seed,
+                position: 0,
+                temperature: decoding.temperature,
+                top_k: if decoding.top_k > 0 {
+                    decoding.top_k
+                } else {
+                    VOCAB as i32
+                },
+                top_p: if decoding.temperature > 0.0 {
+                    decoding.top_p
+                } else {
+                    1.0
+                },
+                min_p,
+                repetition,
+                frequency,
+                presence,
+                mask_eos: 0,
+                top_n: top.map_or(-1, |n| n as i32),
+                original: -1,
+            },
+            min_tokens: decoding.min_tokens,
+            grammar,
+            history,
+            bias,
+            resample,
+        })))
+    }
+}
+
+// Keep these in sync with advanced::{Options,Result} in cuda/advanced.cuh.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Options {
+    seed: u64,
+    position: i32,
+    temperature: f32,
+    top_k: i32,
+    top_p: f64,
+    min_p: f32,
+    repetition: f32,
+    frequency: f32,
+    presence: f32,
+    mask_eos: i32,
+    top_n: i32,
+    original: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug)]
+pub struct Selection {
+    pub token: i32,
+    pub logprob: f32,
+    pub count: i32,
+    pub ids: [i32; MAX_TOP],
+    pub logprobs: [f32; MAX_TOP],
+}
+const _: () = assert!(size_of::<Options>() == 64 && size_of::<Selection>() == 172);
+
+impl Selection {
+    pub fn record(&self, tok: &Tekken) -> Result<Value> {
+        let entry = |id, score| -> Result<Value> {
+            let bytes = tok.piece(id)?;
+            Ok(json!({"token":String::from_utf8_lossy(bytes), "bytes":bytes, "logprob":score}))
+        };
+        let mut data = entry(self.token as u32, self.logprob)?;
+        let mut top = Vec::new();
+        for i in 0..self.count as usize {
+            top.push(entry(self.ids[i] as u32, self.logprobs[i])?);
+        }
+        data["top_logprobs"] = Value::Array(top);
+        Ok(data)
+    }
+}
+
+pub struct Generation {
+    options: Options,
+    min_tokens: usize,
+    grammar: Option<Grammar>,
+    history: Option<Vec<u32>>,
+    bias: Option<Vec<f32>>,
+    resample: bool,
+}
+
+impl Generation {
+    // Keep the 7.2.2 prediction when only inspecting logprobs. Otherwise the
+    // normal head still checks routing and logits, but skip its random draw.
+    pub fn target(&self, decoding: Decoding) -> Decoding {
+        if self.resample {
+            Decoding {
+                min_tokens: decoding.min_tokens,
+                ..Decoding::default()
+            }
+        } else {
+            decoding
+        }
+    }
+
+    pub fn select(
+        &mut self,
+        engine: &mut Engine,
+        row: usize,
+        original: u32,
+    ) -> Result<(u32, Option<Selection>)> {
+        let mask = self.grammar.as_mut().map(Grammar::mask).transpose()?;
+        let opt = &mut self.options;
+        opt.mask_eos = ((opt.position as usize) < self.min_tokens).into();
+        opt.original = if self.resample { -1 } else { original as i32 };
+        let result = engine.select(
+            row,
+            *opt,
+            mask.as_deref(),
+            self.bias.as_deref(),
+            self.history.as_deref(),
+        )?;
+        ensure!(
+            (0..VOCAB as i32).contains(&result.token),
+            "invalid CUDA token"
+        );
+        let id = result.token as u32;
+        if let Some(grammar) = &mut self.grammar {
+            ensure!(
+                mask.as_ref()
+                    .is_some_and(|m| m[id as usize / 32] & (1 << (id % 32)) != 0),
+                "grammar mask mismatch"
+            );
+            grammar.advance(id)?;
+        }
+        if let Some(counts) = &mut self.history {
+            counts[id as usize] += 1;
+        }
+        opt.position += 1;
+        ensure!(
+            (0..=opt.top_n.max(0)).contains(&result.count)
+                && result.logprob.is_finite()
+                && result.logprobs[..result.count as usize]
+                    .iter()
+                    .all(|p| p.is_finite()),
+            "invalid CUDA logprobs"
+        );
+        Ok((id, (opt.top_n >= 0).then_some(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "GB10 and TEKKEN_JSON; uses synthetic logits, no model weights"]
+    fn tekken_grammar_masks_cuda_even_when_eos_dominates() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").expect("set TEKKEN_JSON"),
+        ))?;
+        let format = json!({"type":"json_schema","json_schema":{
+            "name":"capital","strict":true,"schema":{"type":"object","properties":{
+                "city":{"type":"string","enum":["Paris"]}},
+                "required":["city"],"additionalProperties":false}}});
+        let controls: Controls = serde_json::from_value(json!({"min_p":0.1,
+            "logit_bias":{"2":100.0},"repetition_penalty":1.1}))?;
+        let mut engine = Engine::sampler_fixture()?;
+        for temp in [0.0, 0.7] {
+            let grammar = Grammar::compile(&tok, Some(&format), None)?;
+            let decoding = Decoding::new(Some(temp), Some(42), Some(40), Some(0.9))?;
+            let mut state = controls.prepare(&[1], decoding, grammar, Some(3))?.unwrap();
+            let mut ids = Vec::new();
+            tok.encode(r#"{"city": "Paris"}"#, &mut ids)?;
+            ids.push(2);
+            for id in ids {
+                engine.prefer_token(id)?;
+                let (selected, scores) = state.select(&mut engine, 1, 2)?;
+                assert_eq!(selected, id);
+                let scores = scores.unwrap();
+                assert_eq!(scores.ids[0], id as i32);
+                assert!(scores.logprob > -0.001 && scores.logprob <= 0.0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neutral_options_keep_speculation() {
+        let controls: Controls = serde_json::from_value(json!({"repetition_penalty":1,
+            "min_p":0, "presence_penalty":0, "logit_bias":{"12":0}}))
+        .unwrap();
+        assert!(
+            controls
+                .prepare(&[1], Decoding::default(), None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn counts_are_per_request_and_distinguish_prompt_from_generated_tokens() {
+        let controls: Controls = serde_json::from_value(json!({"repetition_penalty":1.1,
+            "frequency_penalty":0.5,"logit_bias":{"123":-90}}))
+        .unwrap();
+        let mut first = controls
+            .prepare(&[1, 123, 123], Decoding::default(), None, Some(4))
+            .unwrap()
+            .unwrap();
+        first.history.as_mut().unwrap()[123] += 2;
+        let second = controls
+            .prepare(&[1, 123], Decoding::default(), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.history.unwrap()[123], IN_PROMPT);
+        assert_eq!(second.bias.unwrap()[123], -90.0);
+        assert_eq!(first.options.top_n, 4);
+    }
+}

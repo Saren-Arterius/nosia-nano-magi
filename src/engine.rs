@@ -10,14 +10,15 @@ use std::{
 
 pub const SLOTS: usize = 8;
 pub const VERIFY: usize = 6;
+pub(crate) type Checkpoints = [usize; 6];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoding {
     pub min_tokens: usize,
-    temperature: f32,
-    seed: u64,
-    top_k: i32,
-    top_p: f64,
+    pub(crate) temperature: f32,
+    pub(crate) seed: u64,
+    pub(crate) top_k: i32,
+    pub(crate) top_p: f64,
 }
 
 impl Decoding {
@@ -135,6 +136,21 @@ unsafe extern "C" {
         top_k: i32,
         top_p: f64,
     ) -> *const c_char;
+    fn nc_clone_prefix(
+        handle: *mut c_void,
+        from: usize,
+        to: usize,
+        length: usize,
+        n: usize,
+    ) -> *const c_char;
+    fn nc_checkpoints(
+        handle: *mut c_void,
+        slot: usize,
+        lengths: *mut usize,
+        count: usize,
+    ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_plan_checkpoints(lengths: *mut usize, count: usize, start: usize, n: usize) -> bool;
     fn nc_decode(
         handle: *mut c_void,
         size: usize,
@@ -146,6 +162,17 @@ unsafe extern "C" {
         proposed: *mut i32,
     ) -> *const c_char;
     fn nc_close(handle: *mut c_void);
+    #[cfg(test)]
+    fn nc_sampler_fixture(handle: *mut *mut c_void, token: u32) -> *const c_char;
+    fn nc_select(
+        handle: *mut c_void,
+        row: usize,
+        options: crate::generation::Options,
+        mask: *const u32,
+        bias: *const f32,
+        history: *const u32,
+        result: *mut crate::generation::Selection,
+    ) -> *const c_char;
 }
 
 // Numeric values match Mode in cuda/engine.cu.
@@ -199,6 +226,12 @@ fn check(error: *const c_char) -> Result<()> {
 
 pub struct Engine(*mut c_void);
 
+#[cfg(test)]
+pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
+    // Same host-only policy as nc_part, without creating a GPU context.
+    assert!(unsafe { nc_plan_checkpoints(lengths.as_mut_ptr(), lengths.len(), start, n) });
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // Also valid for a null or partially initialized handle.
@@ -207,6 +240,51 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub fn sampler_fixture() -> Result<Self> {
+        let mut engine = Self(ptr::null_mut());
+        engine.prefer_token(2)?;
+        Ok(engine)
+    }
+
+    #[cfg(test)]
+    pub fn prefer_token(&mut self, token: u32) -> Result<()> {
+        // The fixture uses the same ownership and cleanup as nc_open.
+        unsafe { check(nc_sampler_fixture(&mut self.0, token)) }
+    }
+
+    pub fn select(
+        &mut self,
+        row: usize,
+        options: crate::generation::Options,
+        mask: Option<&[u32]>,
+        bias: Option<&[f32]>,
+        history: Option<&[u32]>,
+    ) -> Result<crate::generation::Selection> {
+        ensure!(
+            row < SLOTS
+                && mask.is_none_or(|m| m.len() == 8192)
+                && bias.is_none_or(|b| b.len() == 262144)
+                && history.is_none_or(|h| h.len() == 262144),
+            "invalid sampler buffers"
+        );
+        let mut result = crate::generation::Selection::default();
+        // The target row belongs to the immediately preceding engine call.
+        // nc_select consumes all input buffers and returns the selected ID synchronously.
+        unsafe {
+            check(nc_select(
+                self.0,
+                row,
+                options,
+                mask.map_or(ptr::null(), <[u32]>::as_ptr),
+                bias.map_or(ptr::null(), <[f32]>::as_ptr),
+                history.map_or(ptr::null(), <[u32]>::as_ptr),
+                &mut result,
+            ))?;
+        }
+        Ok(result)
+    }
+
     #[cfg(test)]
     pub fn pair_limit(&mut self, limit: i32) -> Result<()> {
         unsafe { check(nc_pair_limit(self.0, limit)) }
@@ -260,6 +338,30 @@ impl Engine {
         }
         Ok(engine)
     }
+
+    pub(crate) fn clone_prefix(
+        &mut self,
+        from: usize,
+        to: usize,
+        length: usize,
+        n: usize,
+    ) -> Result<()> {
+        unsafe { check(nc_clone_prefix(self.0, from, to, length, n)) }
+    }
+
+    pub(crate) fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
+        let mut lengths = Checkpoints::default();
+        unsafe {
+            check(nc_checkpoints(
+                self.0,
+                slot,
+                lengths.as_mut_ptr(),
+                lengths.len(),
+            ))?;
+        }
+        Ok(lengths)
+    }
+
     pub fn prefill_part(
         &mut self,
         slot: usize,

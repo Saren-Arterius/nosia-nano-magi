@@ -1,24 +1,25 @@
-# Nosia Nano 7.2.2
+# Nosia Nano 7.3.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
 OpenAI-compatible API and a CLI. It supports streamed function calls,
-[temperature, top-k and top-p sampling](#temperature-and-seeds) and two
+[structured output](#structured-output), [CUDA sampling](#temperature-and-seeds) and two
 context profiles: 270,336 tokens with up to eight sessions for the standard
 native build, or [524,288 tokens with up to four sessions](#512k-context)
 by default in Docker.
 Choose a native executable or [Docker Compose](#docker-compose). Neither
 runtime requires Python, PyTorch or vLLM.
 
-Upgrading from 7.2.1? Keep your checkpoint, API key and context profile.
-See the [7.2.2 release notes and upgrade instructions](CHANGELOG.md#upgrading-from-721).
+Upgrading from 7.2.2? Keep your checkpoint, API key and context profile.
+See the [upgrade instructions](CHANGELOG.md#upgrading-from-722)
+and [roadmap to 8.0](ROADMAP.md).
 
 ## Quick start
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.2.2-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.2.2-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.3.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.3.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -196,28 +197,106 @@ launcher defaults to `NANO_MODE=fp4`. The output limit includes reasoning
 tokens. Increase it if generation ends during reasoning.
 
 The HTTP server exposes `GET /v1/models`, `POST /tokenize`,
-`POST /v1/completions` and `POST /v1/chat/completions`. It implements a
+`POST /v1/completions`, `POST /v1/chat/completions` and `POST /v1/responses`. It implements a
 subset of the OpenAI API, with one completion per request (`n: 1`).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
 
+### Structured output
+
+Use `response_format: {"type":"json_object"}` to require a JSON object,
+or supply a schema for a more specific contract. This example uses a
+loopback server with the default native settings:
+
+```bash
+curl -fsS http://127.0.0.1:18765/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages":[{"role":"user","content":"Where is the Louvre? Return a city and country."}],
+    "response_format":{"type":"json_schema","json_schema":{
+      "name":"location","strict":true,
+      "schema":{"type":"object","properties":{
+        "city":{"type":"string"},"country":{"type":"string"}
+      },"required":["city","country"],"additionalProperties":false}
+    }},
+    "max_tokens":128
+  }'
+```
+
+For each generation step, Rust computes the legal continuations from the
+Tekken token bytes. CUDA applies this mask before selecting the next token.
+Even a `logit_bias` of +100 cannot override an exclusion. The engine validates
+the completed JSON independently. The same mechanism applies to both
+completion endpoints and `batch`. Unsupported constraints fail explicitly.
+Do not combine a grammar with `stop`, `ignore_eos: true`, `echo: true` or
+`min_tokens > 0`. Choose either a JSON response or enabled tools for a turn.
+
+The supported JSON Schema subset includes types, properties, required
+fields, `additionalProperties`, arrays, `enum`, `const`, numeric bounds
+and local `$defs` references. Use draft 2020-12. Unknown keywords,
+external or recursive references, `oneOf` and `uniqueItems` are rejected.
+Schema limits include 64 KiB, 16 levels, a 512-node complexity budget and
+128 properties per object. Numeric constraints must survive conversion to
+double precision and have absolute value below 2⁵³. Each generated JSON
+value is limited to 65,536 tokens and 1 MiB. A parser limit or failed
+final check returns an error.
+
+Only consume the output after `finish_reason: "stop"` or a completed
+Responses event. Stream fragments are provisional. A token limit can still
+interrupt a JSON value (`length` or `incomplete`); increase the budget
+and retry. Schema validation checks structure and values. Verify facts separately.
+
+### Stateless Responses
+
+```bash
+curl -N http://127.0.0.1:18765/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Give me a JSON object with the name of a planet.",
+       "text":{"format":{"type":"json_object"}},
+       "stream":true,"max_output_tokens":128,"store":false}'
+```
+
+Use an `input` string or send the conversation as an array, including
+`function_call` and `function_call_output` items linked by `call_id`.
+Pass `instructions` separately. Define function names, parameters and
+`strict` directly on each function tool. For a schema put `type`,
+`name`, `schema` and `strict` under `text.format`. The service rejects
+`store: true` and `previous_response_id`; keep conversation history on
+the client. SSE uses named events such as `response.output_text.delta`
+and ends with `response.completed`, `response.incomplete` or `response.failed`.
+
+### Prefix reuse
+
+The scheduler compares prompt token IDs and `cache_salt` before reusing
+any state. It keeps up to four intermediate recurrent checkpoints in addition
+to the final window and exact prompt. Long prefills distribute these over
+the prompt at prefill boundaries. Reusing an active session copies the
+verified prefix to another slot so the continuations can diverge.
+The additional snapshot storage is about 125 MiB per allocated slot.
+Inspect `usage.prompt_tokens_details.cached_tokens` to see
+the matched length. A new salt forces a cold request. Prompt scoring also
+requires a fresh prefill. The cache holds model state; generation controls,
+parser state and random draws are specific to each request.
+
 ### Temperature and seeds
 
 Both completion routes and the `batch` CLI accept `temperature` from 0 to 2.
 Omit it or use `0` for greedy decoding. Set a positive temperature to sample
-on the GPU. You can apply either filter independently or combine them:
+on the GPU. You can apply the filters independently or combine them:
 
 1. `top_k` keeps the K highest-scoring eligible tokens. Use an integer from
    1 to 262,144. Omit it or use `0` or `-1` to disable the limit.
-2. `top_p` keeps the shortest prefix of those tokens whose cumulative
+2. `min_p` (0–1, default 0) removes tokens with probability below
+   `min_p` times the leading probability after temperature scaling.
+3. `top_p` keeps the shortest prefix of those tokens whose cumulative
    probability reaches P, after temperature scaling and normalization.
    The token crossing the threshold stays eligible. Use a value from 0 to 1:
    `0` keeps one token, and `1` or omission disables this filter.
 
 For example, `temperature: 0.7`, `top_k: 40` and `top_p: 0.9` sample from
 the smallest group accounting for at least 90% of the probability among
-the 40 leading tokens. Lower token IDs break score ties. With both filters
+the 40 leading tokens. Lower token IDs break score ties. With all filters
 disabled, the sampler uses the full vocabulary. Valid filters have no effect
 at temperature zero. Out-of-range values return HTTP 400.
 
@@ -231,6 +310,37 @@ the leading candidates. Gumbel-max sampling leaves those scores intact.
 MTP still proposes tokens greedily and accepts each one only if it matches
 the sampled target token. Higher temperatures can reduce MTP acceptance
 and throughput.
+
+### Penalties and token scores
+
+The following adjustments apply before temperature and filtering, including
+in greedy mode:
+
+| Parameter | Effect |
+|---|---|
+| `repetition_penalty` | For tokens present in the prompt or output, divide positive logits by the factor and multiply negative logits by it. Range `1e-6`–`1e6`, default `1`. |
+| `frequency_penalty` | Subtract the penalty times the generated count. Range `-2`–`2`, default `0`. |
+| `presence_penalty` | Subtract the penalty once for any token already generated. Range `-2`–`2`, default `0`. |
+| `logit_bias` | Add a bias from `-100` to `100` to a token score, e.g. `{"1234":-5}`. Keys are decimal Tekken IDs `0`–`262143`. |
+
+For chat use `logprobs: true` with optional `top_logprobs: 0`–`20`.
+For text completions and `batch`, set `logprobs` to an integer from 0 to
+20. Scores are natural log probabilities after penalties, biases, grammar
+and EOS masking, before temperature and probability filters. Chat reports
+visible content tokens and their bytes. Text completions report tokens,
+character offsets, scores and alternatives. Partial UTF-8 tokens use a
+hexadecimal label such as `bytes:[80]` to keep distinct alternatives.
+When scores are buffered (`batch`, Responses or non-streaming requests),
+the output limit times one plus the alternative count must fit within
+262,144 records. `echo: true` also scores the
+prompt, with a null score at position zero and no prompt alternatives.
+Prompt scoring requires non-streaming text completions. Omit stop strings
+when requesting token scores.
+
+Grammars, active penalties, bias, active `min_p` and generated logprobs use
+one target step per token. Mixed batches also advance one token at a time
+while such a request is decoding. Ordinary FP4 requests, including standard
+automatic tools, keep speculative decoding when the batch allows it.
 
 For [sparkDash DecodeBench](BENCHMARK.md#722--filtered-sampling), select
 **Prose**, **Temperature 0.7** and **Thinking on**. Choose ×1 or ×2 for one or
@@ -309,8 +419,16 @@ It does not contact the dashboard API or write its settings.
 
 ### Tool calls and OpenCode
 
-`/v1/chat/completions` accepts function tools with `tool_choice: "auto"`
-(default) or `"none"`, with or without streaming. In a stream, each
+`/v1/chat/completions` accepts function tools with or without streaming.
+Choose `tool_choice: "auto"` (default), `"none"`, `"required"` or
+`{"type":"function","function":{"name":"read"}}` to force a particular
+function. Required and named choices enforce the argument schema. Set
+`function.strict: true` to enforce it in automatic mode too. Ordinary
+automatic calls require a declared name and a valid JSON argument object.
+Constrained requests support up to 32 functions with 64 KiB of combined
+schemas and 32 calls per turn. A named choice permits one call. Set
+`parallel_tool_calls: false` to limit the turn to one call in other modes.
+In a stream, each
 `delta.tool_calls` entry starts with an index, ID, type and function name.
 Concatenate `function.arguments` fragments by index. Only execute a call
 after `finish_reason: "tool_calls"` and validation of the complete JSON.
@@ -336,7 +454,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.2.2",
+          "name": "Nosia Nano 7.3.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -382,6 +500,7 @@ bash tests/install.sh                       # isolated fixtures; no model requir
 python3 test_sessions.py                    # against a fresh server on port 18765
 python3 tests/stream_tools.py               # tool calls, results and SSE parity
 python3 tests/temperature.py                # sampling, mixed requests and cache replay
+python3 tests/advanced.py                   # schemas, tools, logprobs, Responses and edits
 ```
 
 For Docker, build both images with `NANO_PROFILE=270k docker compose build`
@@ -418,7 +537,7 @@ archives and a checksum list in `dist/`.
 
 ## Performance and licensing
 
-With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the Docker 512K
+With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the 7.2.2 Docker 512K
 server decoded **67.18 tokens/s** for one stream and **96.98 tokens/s**
 in total for two concurrent streams. See the [7.2.2 test conditions and
 results](BENCHMARK.md#722--filtered-sampling), [7.2.1 unfiltered sampling

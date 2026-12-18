@@ -49,11 +49,30 @@ struct GdpStream {
 
 // Each lane owns the same coordinates as norm<D>. Feed the next projection
 // from registers after rounding all three updated residuals to BF16.
+template <bool Pack = false>
 __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, const BF *update,
                               const BF *extra, const BF *read, const BF *weight, BF *input, bool mx,
-                              const BF *route_read, const BF *route_weight, BF *shortcut) {
+                              const BF *route_read, const BF *route_weight, BF *shortcut,
+                              Nvfp4 low = {}) {
     int row = blockIdx.x;
     streams += row * 3 * D;
+    // These logits are layer weights, independent of the coordinate. Read
+    // them before writing streams so aliasing cannot force repeated sigmoids
+    // in the unrolled loop. Only the two reader coefficients round to BF16.
+    struct Gates {
+        float write, keep, read, route;
+    };
+    auto coefficients = [&](int s) {
+        return Gates{2 * sigmoid(float(write[s])), 1 - 0.1f * sigmoid(-float(keep[s])),
+                     read ? bf(sigmoid(float(read[s]))) : 0.f,
+                     route_read ? bf(sigmoid(float(route_read[s]))) : 0.f};
+    };
+    Gates gates[3];
+    if constexpr (Pack) {
+#pragma unroll
+        for (int s = 0; s < 3; s++)
+            gates[s] = coefficients(s);
+    }
     float x[D / 256], y[D / 256], sum = 0, route_sum = 0;
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {
@@ -62,13 +81,13 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         float value = 0, route = 0;
 #pragma unroll
         for (int s = 0; s < 3; s++) {
-            float a = 2 * sigmoid(float(write[s])), b = 1 - 0.1f * sigmoid(-float(keep[s]));
-            float v = bf(fmaf(u, a, b * float(streams[s * D + i])));
+            auto c = Pack ? gates[s] : coefficients(s);
+            float v = bf(fmaf(u, c.write, c.keep * float(streams[s * D + i])));
             streams[s * D + i] = BF(v);
             if (read)
-                value = fmaf(bf(sigmoid(float(read[s]))), v, value);
+                value = fmaf(c.read, v, value);
             if (route_read)
-                route = fmaf(bf(sigmoid(float(route_read[s]))), v, route);
+                route = fmaf(c.route, v, route);
         }
         x[j] = bf(value);
         sum = fmaf(x[j], x[j], sum);
@@ -81,14 +100,46 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         return;
     float inv = rsqrtf(reduce(sum) / D + 1.e-5f);
     float route_inv = route_read ? rsqrtf(reduce(route_sum) / D + 1.e-5f) : 0.f;
+    __shared__ __align__(16) BF normalized[D];
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {
         int i = j * 256 + threadIdx.x;
         float result = bf(x[j] * inv * float(weight[i]));
-        input[row * D + i] = BF(mx ? warp_mx(result) : result);
+        BF v = BF(mx ? warp_mx(result) : result);
+        if constexpr (Pack)
+            normalized[i] = v;
+        if (!Pack || input)
+            input[row * D + i] = v;
         if (route_read)
             shortcut[row * D + i] = BF(y[j] * route_inv * float(route_weight[i]));
     }
+    if constexpr (Pack) {
+        // Keep the BF16 boundary, then give one lane each consecutive group
+        // of 16. Use the same scale swizzle and FP4 conversion as pack_fp4.
+        static_assert(D % 256 == 0 && D / 16 <= 256);
+        __syncthreads();
+        int t = threadIdx.x;
+        if (t < D / 16)
+            pack_fp4_block<4, false, false>(normalized + 16 * t, low, D, row * (D / 16) + t);
+    }
+}
+
+// Supplying low prepares the next D-wide FP4 projection. Mixer gates and
+// attention K/V also consume the BF16 row; the two FFN kinds need only FP4.
+inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF *keep,
+                                   const BF *update, const BF *extra, const BF *read,
+                                   const BF *weight, BF *input, char next, const BF *route_read,
+                                   const BF *route_weight, BF *shortcut, uint8_t *low = nullptr) {
+    if (low && read) {
+        auto out = fp4_layout(low, n, D);
+        BF *side = next == 'E' || next == '-' ? nullptr : input;
+        prompt_stream<true><<<n, 256>>>(streams, write, keep, update, extra, read, weight, side,
+                                        next != 'M', route_read, route_weight, shortcut, out);
+        return out;
+    }
+    prompt_stream<<<n, 256>>>(streams, write, keep, update, extra, read, weight, input, next != 'M',
+                              route_read, route_weight, shortcut);
+    return {};
 }
 
 // Dense and shared FFNs go directly from one GEMM buffer to the next.

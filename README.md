@@ -359,6 +359,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` to select tile prefixes before the stable GPU sort for the advanced sampler when `top_k` is at most 64. |
+| `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 

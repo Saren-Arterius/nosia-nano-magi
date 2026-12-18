@@ -157,6 +157,11 @@ impl Metrics {
             "nosia_partial_top_k_enabled",
             u8::from(settings.partial)
         );
+        metric!(
+            gauge,
+            "nosia_fast_top_k_enabled",
+            u8::from(settings.fast_top_k)
+        );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);

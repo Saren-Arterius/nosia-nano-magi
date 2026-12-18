@@ -1,9 +1,29 @@
 // Verify deferred commit and rollback with synthetic rows, without a model.
 #include "engine.cu"
+#include <array>
 #include <cassert>
 
 int main() {
     auto *e = new Engine;
+    sampling::Options ordinary{};
+    sampling::Options small{7, 0.7f, 0, 40, 0.9};
+    sampling::Options large{7, 0.7f, 0, 65, 0.9};
+    assert(filter_kind(ordinary, true) == Filter::Off);
+    assert(filter_kind(small, false) == Filter::Full);
+    assert(filter_kind(small, true) == Filter::Partial);
+    assert(filter_kind(large, true) == Filter::Full);
+    assert(std::max(filter_kind(ordinary, true), filter_kind(small, true)) == Filter::Partial);
+    assert(std::max(filter_kind(small, true), filter_kind(large, true)) == Filter::Full);
+    std::array<bool, GRAPH_SETS> visited{};
+    for (auto kind : {Filter::Off, Filter::Partial, Filter::Full}) {
+        e->filter = kind;
+        for (auto dense : {false, true}) {
+            e->dense_only = dense;
+            int key = e->graph_set();
+            assert(key >= 0 && key < GRAPH_SETS && !visited[key]);
+            visited[key] = true;
+        }
+    }
     for (int i = 0; i < 2; ++i) {
         auto &seq = e->sessions[i];
         seq.capacity = 16;

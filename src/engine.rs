@@ -93,6 +93,7 @@ unsafe extern "C" {
         context: usize,
         reserved: usize,
         banks: i32,
+        fast_top_k: bool,
     ) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
@@ -368,6 +369,7 @@ impl Engine {
                 crate::CONTEXT,
                 reserved,
                 crate::tuning().banks() as i32,
+                crate::tuning().fast_top_k,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

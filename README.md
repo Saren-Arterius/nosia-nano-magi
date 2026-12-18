@@ -198,7 +198,7 @@ tokens. Increase it if generation ends during reasoning.
 
 The HTTP server exposes `GET /v1/models`, `POST /tokenize`,
 `POST /v1/completions`, `POST /v1/chat/completions` and `POST /v1/responses`. It implements a
-subset of the OpenAI API, with one completion per request (`n: 1`).
+subset of the OpenAI API, with [up to four choices](#multiple-choices).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
@@ -356,7 +356,8 @@ subsequent choice adds `0x9e3779b97f4a7c15` modulo 2⁶⁴. Greedy choices can
 be identical. Each choice has independent grammar, sampling and stop state.
 Responses remains stateless with a single output.
 
-The server admits all choices together. Each consumes one request and its
+The server reserves quota and queues all choices together. The scheduler
+assigns GPU sessions as they become available. Each choice consumes one request and its
 full prompt plus output limit in a scoped client's budget. The sum of the
 output limits must fit one context. Echo and prompt scoring count the input
 length for every choice toward this bound. Buffered logprob limits apply

@@ -84,8 +84,21 @@ const OPEN: u8 = 0;
 const CANCELLED: u8 = 1;
 const STOP_STRING: u8 = 2;
 
+#[derive(Debug)]
+pub struct ChoiceFailure {
+    pub index: usize,
+    message: String,
+}
+
+impl std::fmt::Display for ChoiceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ChoiceFailure {}
+
 pub struct Output {
-    pub rx: Receiver<Result<Chunk>>,
+    pub rx: Receiver<Result<Chunk, ChoiceFailure>>,
     states: Vec<Arc<AtomicU8>>,
 }
 
@@ -109,11 +122,18 @@ pub struct Job {
     _permit: Option<Permit>,
     interactive: bool,
     ticket: Ticket,
-    tx: SyncSender<Result<Chunk>>,
+    tx: SyncSender<Result<Chunk, ChoiceFailure>>,
     state: Arc<AtomicU8>,
 }
 
 impl Job {
+    fn report_failure(&self, error: &anyhow::Error) {
+        let _ = self.tx.try_send(Err(ChoiceFailure {
+            index: self.index,
+            message: format!("{error:#}"),
+        }));
+    }
+
     #[cfg(test)]
     pub fn seed(&self) -> u64 {
         self.request.decoding.seed
@@ -121,6 +141,10 @@ impl Job {
     #[cfg(test)]
     pub fn prompt_length(&self) -> usize {
         self.request.prompt.ids.len()
+    }
+    #[cfg(test)]
+    pub fn fixture_error(&self) {
+        self.report_failure(&anyhow!("failed decode"));
     }
     #[cfg(test)]
     pub fn fixture(&self, ids: &[u32], cached_tokens: usize) -> Result<()> {
@@ -654,7 +678,7 @@ impl Scheduler {
     fn fail(&mut self, slot: usize, error: &anyhow::Error) {
         let a = self.slots[slot].active.as_mut().unwrap();
         a.job.ticket.outcome = Outcome::Error;
-        let _ = a.job.tx.try_send(Err(anyhow!("{error:#}")));
+        a.job.report_failure(error);
         self.release(slot);
     }
 

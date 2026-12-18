@@ -812,6 +812,9 @@ fn receive(
             continue;
         }
         let chunk = match output.rx.recv_timeout(wait) {
+            // Generation can run ahead of stop-string recognition on the
+            // HTTP worker. Ignore only errors for a choice already finished.
+            Ok(Err(failure)) if done.get(failure.index) == Some(&true) => continue,
             Ok(result) => result?,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -1554,6 +1557,51 @@ mod tests {
     }
 
     #[test]
+    fn late_error_only_ignored_after_that_choice_stops() -> Result<()> {
+        for failing in [0, 1] {
+            let (q, rx) = scheduler::queue_for(2);
+            let out = q.submit_all(
+                (0..2)
+                    .map(|_| scheduler::Request {
+                        prompt: scheduler::Prompt {
+                            ids: vec![1, 1000].into(),
+                            cache_salt: None,
+                            client: None,
+                        },
+                        decoding: Decoding::default(),
+                        generation: None,
+                        limit: 10,
+                        score: false,
+                    })
+                    .collect(),
+            )?;
+            let jobs = rx.recv()?;
+            jobs[0].fixture(&[1001], 0)?;
+            jobs[failing].fixture_error();
+            jobs[1].fixture(&[EOS], 0)?;
+            drop(jobs);
+            let mut seen = vec![];
+            let result = receive(
+                out,
+                2,
+                || Ok(()),
+                |c| {
+                    seen.push(c.index);
+                    Ok(c.index == 0)
+                },
+            );
+            if failing == 0 {
+                result?;
+                assert_eq!(seen, [0, 1]);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("failed decode"));
+                assert_eq!(seen, [0]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "set TEKKEN_JSON"]
     fn multiple_choices_preserve_indices_usage_and_seed_streams() -> Result<()> {
         let tok = Tekken::load(std::path::Path::new(
@@ -1562,100 +1610,107 @@ mod tests {
         let mut words = vec![];
         tok.encode("abc", &mut words)?;
         assert_eq!(words.len(), 1);
-        for chat in [true, false] {
-            for stream in [true, false] {
-                let mut body =
-                    json!({"temperature":0.7,"seed":-1,"n":2,"stream":stream,"max_tokens":3});
-                let path = if chat {
-                    body["messages"] = json!([{"role":"user","content":"Hello"}]);
-                    "chat/completions"
-                } else {
-                    body["prompt"] = json!([1, 1000, 1001]);
-                    "completions"
-                };
-                if stream {
-                    body["stream_options"] = json!({"include_usage":true});
-                }
-                let req = (
-                    format!("POST /v1/{path}"),
-                    serde_json::to_vec(&body)?,
-                    Client::default(),
-                );
-                let (q, rx) = scheduler::queue_for(2);
-                let tok = &tok;
-                let (text, prompt) = thread::scope(|s| -> Result<_> {
-                    let worker = s.spawn(move || -> Result<_> {
-                        let mut out = vec![];
-                        handle(tok, &q, Ok(req), &mut out, || Ok(()))?;
-                        Ok(String::from_utf8(out)?)
-                    });
-                    let jobs = rx.recv_timeout(Duration::from_secs(3))?;
-                    assert_eq!(jobs.len(), 2);
-                    let prompt = jobs[0].prompt_length();
-                    assert_eq!(jobs[0].seed(), u64::MAX);
-                    assert_ne!(jobs[1].seed(), jobs[0].seed());
-                    // Finish choice 1 first to exercise ordering independently of arrival.
-                    jobs[1].fixture(&[words[0], words[0], EOS], prompt)?;
-                    jobs[0].fixture(&[words[0], EOS], 0)?;
-                    Ok((worker.join().unwrap()?, prompt))
-                })?;
-                let body = text.split_once("\r\n\r\n").unwrap().1;
-                let usage = if stream {
-                    assert_eq!(body.matches("data: [DONE]").count(), 1);
-                    let frames = body
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("data: "))
-                        .filter(|s| *s != "[DONE]")
-                        .map(serde_json::from_str::<Value>)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    assert!(frames.iter().all(|v| v["id"] == frames[0]["id"]));
-                    assert_eq!(frames.iter().filter(|v| !v["usage"].is_null()).count(), 1);
-                    for index in 0..2 {
-                        let frames = frames
-                            .iter()
-                            .map(|f| &f["choices"][0])
-                            .filter(|c| c["index"] == index)
-                            .collect::<Vec<_>>();
-                        assert_eq!(
-                            frames
+        for n in [2, 4] {
+            for chat in [true, false] {
+                for stream in [true, false] {
+                    let mut body =
+                        json!({"temperature":0.7,"seed":-1,"n":n,"stream":stream,"max_tokens":n+1});
+                    let path = if chat {
+                        body["messages"] = json!([{"role":"user","content":"Hello"}]);
+                        "chat/completions"
+                    } else {
+                        body["prompt"] = json!([1, 1000, 1001]);
+                        "completions"
+                    };
+                    if stream {
+                        body["stream_options"] = json!({"include_usage":true});
+                    }
+                    let req = (
+                        format!("POST /v1/{path}"),
+                        serde_json::to_vec(&body)?,
+                        Client::default(),
+                    );
+                    let (q, rx) = scheduler::queue_for(n);
+                    let tok = &tok;
+                    let (text, prompt) = thread::scope(|s| -> Result<_> {
+                        let worker = s.spawn(move || -> Result<_> {
+                            let mut out = vec![];
+                            handle(tok, &q, Ok(req), &mut out, || Ok(()))?;
+                            Ok(String::from_utf8(out)?)
+                        });
+                        let jobs = rx.recv_timeout(Duration::from_secs(3))?;
+                        assert_eq!(jobs.len(), n);
+                        let prompt = jobs[0].prompt_length();
+                        assert_eq!(jobs[0].seed(), u64::MAX);
+                        let mut seeds = std::collections::HashSet::new();
+                        // Finish in reverse order to exercise indexing independently of arrival.
+                        for (i, job) in jobs.iter().enumerate().rev() {
+                            assert!(seeds.insert(job.seed()));
+                            let mut ids = vec![words[0]; i + 1];
+                            ids.push(EOS);
+                            job.fixture(&ids, if i == 0 { 0 } else { prompt })?;
+                        }
+                        Ok((worker.join().unwrap()?, prompt))
+                    })?;
+                    let body = text.split_once("\r\n\r\n").unwrap().1;
+                    let usage = if stream {
+                        assert_eq!(body.matches("data: [DONE]").count(), 1);
+                        let frames = body
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .filter(|s| *s != "[DONE]")
+                            .map(serde_json::from_str::<Value>)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        assert!(frames.iter().all(|v| v["id"] == frames[0]["id"]));
+                        assert_eq!(frames.iter().filter(|v| !v["usage"].is_null()).count(), 1);
+                        for index in 0..n {
+                            let frames = frames
                                 .iter()
-                                .filter(|f| f["finish_reason"] == "stop")
-                                .count(),
-                            1
-                        );
-                        let text = frames
-                            .iter()
-                            .filter_map(|f| {
+                                .map(|f| &f["choices"][0])
+                                .filter(|c| c["index"] == index)
+                                .collect::<Vec<_>>();
+                            assert_eq!(
+                                frames
+                                    .iter()
+                                    .filter(|f| f["finish_reason"] == "stop")
+                                    .count(),
+                                1
+                            );
+                            let text = frames
+                                .iter()
+                                .filter_map(|f| {
+                                    if chat {
+                                        f["delta"]["content"].as_str()
+                                    } else {
+                                        f["text"].as_str()
+                                    }
+                                })
+                                .collect::<String>();
+                            assert_eq!(text, "abc".repeat(index + 1));
+                        }
+                        frames.last().unwrap()["usage"].clone()
+                    } else {
+                        let data: Value = serde_json::from_str(body)?;
+                        for index in 0..n {
+                            let c = &data["choices"][index];
+                            assert_eq!(c["index"], index);
+                            assert_eq!(
                                 if chat {
-                                    f["delta"]["content"].as_str()
+                                    &c["message"]["content"]
                                 } else {
-                                    f["text"].as_str()
-                                }
-                            })
-                            .collect::<String>();
-                        assert_eq!(text, "abc".repeat(index + 1));
-                    }
-                    frames.last().unwrap()["usage"].clone()
-                } else {
-                    let data: Value = serde_json::from_str(body)?;
-                    for index in 0..2 {
-                        let c = &data["choices"][index];
-                        assert_eq!(c["index"], index);
-                        assert_eq!(
-                            if chat {
-                                &c["message"]["content"]
-                            } else {
-                                &c["text"]
-                            },
-                            &json!("abc".repeat(index + 1))
-                        );
-                    }
-                    data["usage"].clone()
-                };
-                assert_eq!(usage["prompt_tokens"], prompt);
-                assert_eq!(usage["completion_tokens"], 5);
-                assert_eq!(usage["total_tokens"], prompt + 5);
-                assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+                                    &c["text"]
+                                },
+                                &json!("abc".repeat(index + 1))
+                            );
+                        }
+                        data["usage"].clone()
+                    };
+                    assert_eq!(usage["prompt_tokens"], prompt);
+                    let tokens = n * (n + 3) / 2;
+                    assert_eq!(usage["completion_tokens"], tokens);
+                    assert_eq!(usage["total_tokens"], prompt + tokens);
+                    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+                }
             }
         }
         for (n, max) in [(3, 1), (2, CONTEXT / 2 + 1)] {

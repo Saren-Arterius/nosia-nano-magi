@@ -835,7 +835,9 @@ mod tests {
                 let schema = &group["schema"];
                 let cases = group["tests"].as_array().context("missing cases")?;
                 let fmt = format(schema.clone());
-                let compiled = Grammar::compile(&CACHED_TOK, Some(&fmt), None);
+                // This suite visits more than 32 schemas. Keep its traffic out
+                // of the LRU used by the concurrent cache identity tests.
+                let compiled = Grammar::compile(&TOK, Some(&fmt), None);
                 let g = match compiled {
                     Ok(Some(g)) => g,
                     Err(error)
@@ -866,7 +868,7 @@ mod tests {
                             Some(v) if v.fract() == 0.0 => format!("{v:.0}"),
                             _ => serde_json::to_string(value)?,
                         };
-                        let mut parser = Grammar::compile(&CACHED_TOK, Some(&fmt), None)?.unwrap();
+                        let mut parser = g.clone();
                         let accepted = feed(&mut parser, &text)
                             .and_then(|_| parser.advance(EOS))
                             .is_ok();

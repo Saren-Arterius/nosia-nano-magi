@@ -1,0 +1,13 @@
+/target/
+/dist/
+/bin/
+/binary.sha256
+/COPYRIGHT-library.html
+/docs/
+/receipts/
+*.safetensors
+*.part
+.env
+.env.*
+__pycache__/
+*.pyc

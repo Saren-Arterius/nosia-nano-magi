@@ -1,0 +1,340 @@
+use crate::weights::{Layer, Plan};
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ptr,
+};
+
+pub const SLOTS: usize = 8;
+pub const VERIFY: usize = 6;
+
+unsafe extern "C" {
+    fn nc_open(
+        handle: *mut *mut c_void,
+        bytes: u64,
+        layers: *const Layer,
+        top: *const u64,
+    ) -> *const c_char;
+    fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
+    fn nc_prepare(handle: *mut c_void) -> *const c_char;
+    #[cfg(test)]
+    fn nc_variant(handle: *mut c_void) -> i32;
+    #[cfg(test)]
+    fn nc_pair_limit(handle: *mut c_void, limit: i32) -> *const c_char;
+    #[cfg(test)]
+    fn nc_configure(handle: *mut c_void, variant: i32) -> *const c_char;
+    #[cfg(test)]
+    fn nc_full_score(
+        handle: *mut c_void,
+        token: u32,
+        best: *mut i32,
+        logprob: *mut f32,
+    ) -> *const c_char;
+    fn nc_prefill(
+        handle: *mut c_void,
+        ids: *const u32,
+        len: usize,
+        mode: i32,
+        result: *mut i32,
+        min_tokens: usize,
+        logprobs: *mut f32,
+    ) -> *const c_char;
+    fn nc_step(handle: *mut c_void, token: u32, result: *mut i32) -> *const c_char;
+    fn nc_verify(
+        handle: *mut c_void,
+        token: u32,
+        batch: i32,
+        out: *mut u32,
+        count: *mut i32,
+        proposed: *mut i32,
+    ) -> *const c_char;
+    fn nc_part(
+        handle: *mut c_void,
+        slot: usize,
+        ids: *const u32,
+        len: usize,
+        minimum: usize,
+        start: usize,
+        resume: i32,
+        scores: *mut f32,
+        result: *mut i32,
+    ) -> *const c_char;
+    fn nc_decode(
+        handle: *mut c_void,
+        size: usize,
+        slots: *const usize,
+        tokens: *const u32,
+        remaining: *const usize,
+        output: *mut u32,
+        count: *mut i32,
+    ) -> *const c_char;
+    fn nc_close(handle: *mut c_void);
+}
+
+// Numeric values match Mode in cuda/engine.cu.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(i32)]
+pub enum Mode {
+    Reference = 0,
+    Bf16 = 1,
+    Q8 = 2,
+    Eager = 3,
+    Mtp1 = 4,
+    Mtp2 = 5,
+    Mtp3 = 6,
+    #[default]
+    Mtp = 7,
+    Fp4 = 8,
+    Fp4q8 = 9,
+}
+
+impl Mode {
+    pub fn depth(self) -> usize {
+        match self {
+            Self::Mtp1 => 1,
+            Self::Mtp2 => 2,
+            Self::Mtp3 | Self::Mtp => 3,
+            Self::Fp4 => VERIFY - 1,
+            _ => 0,
+        }
+    }
+
+    pub fn target(self) -> Self {
+        match self {
+            Self::Fp4 => Self::Fp4q8,
+            mode if mode.depth() > 0 => Self::Q8,
+            mode => mode,
+        }
+    }
+}
+
+fn check(error: *const c_char) -> Result<()> {
+    if !error.is_null() {
+        // All errors are static C strings from CUDA or the native backend.
+        bail!(
+            "CUDA: {}",
+            unsafe { CStr::from_ptr(error) }.to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+pub struct Engine(*mut c_void);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Also valid for a null or partially initialized handle.
+        unsafe { nc_close(self.0) }
+    }
+}
+
+impl Engine {
+    #[cfg(test)]
+    pub fn pair_limit(&mut self, limit: i32) -> Result<()> {
+        unsafe { check(nc_pair_limit(self.0, limit)) }
+    }
+
+    #[cfg(test)]
+    pub fn variant(&self) -> i32 {
+        unsafe { nc_variant(self.0) }
+    }
+
+    #[cfg(test)]
+    pub fn configure(&mut self, variant: i32) -> Result<()> {
+        unsafe { check(nc_configure(self.0, variant)) }
+    }
+
+    #[cfg(test)]
+    pub fn full_score(&mut self, token: u32) -> Result<(u32, f32)> {
+        let mut best = -1;
+        let mut prob = 0.;
+        unsafe {
+            check(nc_full_score(self.0, token, &mut best, &mut prob))?;
+        }
+        Ok((best as u32, prob))
+    }
+
+    pub fn load(plan: &Plan) -> Result<Self> {
+        ensure!(
+            plan.layers.len() == 74 && size_of::<Layer>() == 168,
+            "invalid GPU descriptors"
+        );
+        let mut engine = Self(ptr::null_mut());
+        // nc_open copies the host descriptors. nc_copy consumes the borrowed
+        // staging buffer synchronously, including on the last chunk.
+        unsafe {
+            check(nc_open(
+                &mut engine.0,
+                plan.bytes,
+                plan.layers.as_ptr(),
+                plan.model.as_ptr(),
+            ))?;
+            plan.upload(|offset, bytes| {
+                check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
+            })?;
+            check(nc_prepare(engine.0))?;
+        }
+        Ok(engine)
+    }
+    pub fn prefill(&mut self, tokens: &[u32], mode: Mode) -> Result<u32> {
+        self.prefill_with_options(tokens, mode, 0, &mut [])
+    }
+    pub fn prefill_part(
+        &mut self,
+        slot: usize,
+        ids: &[u32],
+        min_tokens: usize,
+        start: usize,
+        resume: bool,
+        scores: &mut [f32],
+    ) -> Result<Option<u32>> {
+        ensure!(slot < SLOTS, "invalid GPU slot");
+        ensure!(
+            scores.is_empty() || scores.len() == ids.len(),
+            "invalid score buffer"
+        );
+        let mut result = -1;
+        // The driver copies the prompt into per-session storage and returns
+        // all scores for this block before relinquishing the host buffers.
+        unsafe {
+            check(nc_part(
+                self.0,
+                slot,
+                ids.as_ptr(),
+                ids.len(),
+                min_tokens,
+                start,
+                resume.into(),
+                if scores.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    scores.as_mut_ptr()
+                },
+                &mut result,
+            ))?;
+        }
+        Ok((result >= 0).then_some(result as u32))
+    }
+
+    pub fn decode_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        remaining: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        let n = slots.len();
+        ensure!(
+            (1..=SLOTS).contains(&n) && tokens.len() == n && remaining.len() == n,
+            "invalid GPU batch"
+        );
+        let mut out = [0; SLOTS];
+        let mut counts = [0; SLOTS];
+        // The FFI packs accepted tokens in slot order, up to SLOTS total.
+        unsafe {
+            check(nc_decode(
+                self.0,
+                n,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                remaining.as_ptr(),
+                out.as_mut_ptr(),
+                counts.as_mut_ptr(),
+            ))?;
+        }
+        let mut groups = Vec::with_capacity(n);
+        let mut cursor = 0;
+        for i in 0..n {
+            let length = counts[i] as usize;
+            let max = if n == 1 { VERIFY } else { 2 };
+            ensure!(
+                (1..=max).contains(&length) && length <= remaining[i] && cursor + length <= SLOTS,
+                "invalid accepted prefix"
+            );
+            groups.push(out[cursor..cursor + length].to_vec());
+            cursor += length;
+        }
+        Ok(groups)
+    }
+    pub fn prefill_with_options(
+        &mut self,
+        tokens: &[u32],
+        mode: Mode,
+        min_tokens: usize,
+        scores: &mut [f32],
+    ) -> Result<u32> {
+        ensure!(
+            scores.is_empty() || scores.len() == tokens.len(),
+            "invalid logprob buffer"
+        );
+        let mut result = -1;
+        // nc_prefill consumes all IDs before returning and resets both caches.
+        unsafe {
+            check(nc_prefill(
+                self.0,
+                tokens.as_ptr(),
+                tokens.len(),
+                mode as i32,
+                &mut result,
+                min_tokens,
+                if scores.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    scores.as_mut_ptr()
+                },
+            ))?;
+        }
+        Ok(result as u32)
+    }
+    pub fn next(&mut self, token: u32) -> Result<u32> {
+        let mut result = -1;
+        unsafe {
+            check(nc_step(self.0, token, &mut result))?;
+        }
+        Ok(result as u32)
+    }
+    pub fn verify(
+        &mut self,
+        token: u32,
+        batch: usize,
+        out: &mut [u32; VERIFY],
+    ) -> Result<(usize, usize)> {
+        ensure!((2..=VERIFY).contains(&batch), "invalid verifier batch");
+        let mut count = 0;
+        let mut proposed = 0;
+        // The verifier emits at most batch tokens including the correction.
+        unsafe {
+            check(nc_verify(
+                self.0,
+                token,
+                batch as i32,
+                out.as_mut_ptr(),
+                &mut count,
+                &mut proposed,
+            ))?;
+        }
+        ensure!(
+            (0..batch as i32).contains(&proposed) && (1..=proposed + 1).contains(&count),
+            "invalid accepted prefix"
+        );
+        Ok((count as usize, proposed as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp4_teacher_keeps_the_same_prompt_precision() {
+        let mode: Mode = serde_json::from_str("\"fp4\"").unwrap();
+        assert_eq!(mode.depth(), VERIFY - 1);
+        assert_eq!(mode.target().depth(), 0);
+        assert_eq!(serde_json::to_string(&mode.target()).unwrap(), "\"fp4q8\"");
+        assert_eq!(
+            serde_json::to_string(&Mode::Mtp.target()).unwrap(),
+            "\"q8\""
+        );
+    }
+}

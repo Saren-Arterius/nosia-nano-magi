@@ -1,0 +1,85 @@
+#include "prefill.cuh"
+#define CHECK_SPARSE_REFERENCE
+#include "long.cuh"
+#include "sparse.cuh"
+#include <cassert>
+#include <cstdio>
+
+template <typename T> T *allocate(size_t count) {
+    T *p;
+    assert(cudaMallocManaged(&p, sizeof(T) * count) == cudaSuccess);
+    assert(cudaMemset(p, 0, sizeof(T) * count) == cudaSuccess);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    return p;
+}
+
+int main() {
+    // The first window has values of 1, the selected window only values of 3.
+    constexpr int n = 65;
+    auto kv = allocate<float>(2 * WINDOW * 512);
+    auto indices = allocate<int>(n * WINDOW);
+    auto p = allocate<Prompt>(1);
+    for (int i = 0; i < n * WINDOW; i++)
+        indices[i] = WINDOW + i % WINDOW;
+    for (int i = 0; i < 2 * WINDOW; i++)
+        std::fill_n(kv + i * 512 + 256, 256, i < WINDOW ? 1.f : 3.f);
+    cublasHandle_t handle;
+    assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
+    Gemm g{handle, p, n};
+    auto tmp = allocate<BF>(ATTN_TILE * WINDOW * 512);
+    auto compact = allocate<BF>(2 * WINDOW * 512);
+    cast_rows<<<4 * WINDOW, 256>>>(kv, compact, 2 * WINDOW * 512);
+    fast_attend(g, compact, indices);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(g.status == CUBLAS_STATUS_SUCCESS);
+    for (int i = 0; i < 4096 * n; i++)
+        assert(float(p->input[i]) == 3.f);
+    attention<<<dim3(16, n), 256>>>(p->rows.q, compact, p->rows.mixed, 2 * WINDOW - n + 1, nullptr,
+                                    indices);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < 4096 * n; i++)
+        assert(p->rows.mixed[i] == 3.f);
+    // Cross a tile boundary with irregular keys and nonzero heads. Compare
+    // to gathered cuBLAS and the same stable BF16 softmax.
+    for (int i = 0; i < 2 * WINDOW * 512; ++i)
+        kv[i] = float(BF(((i * 13 + i / 31) % 97 - 48) * 0.03125f));
+    for (int i = 0; i < n * 4096; ++i)
+        p->result[i] = BF(((i * 23 + i / 71) % 73 - 36) * 0.03125f);
+    for (int i = 0; i < n * WINDOW; ++i)
+        indices[i] = (i * 73 + i / WINDOW * 59) % (2 * WINDOW);
+    cast_rows<<<4 * WINDOW, 256>>>(kv, compact, 2 * WINDOW * 512);
+    sparse_attend(g, kv, indices, tmp);
+    assert(g.status == CUBLAS_STATUS_SUCCESS);
+    auto ref = allocate<BF>(4096 * n);
+    assert(cudaMemcpy(ref, p->input, sizeof(BF) * 4096 * n, cudaMemcpyDeviceToDevice) ==
+           cudaSuccess);
+    fast_attend(g, compact, indices);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    float worst = 0;
+    for (int i = 0; i < n * 4096; i++) {
+        assert(isfinite(float(p->input[i])));
+        worst = fmaxf(worst, fabsf(float(p->input[i]) - float(ref[i])));
+    }
+    printf("Sparse attention vs cuBLAS: max error %g\n", worst);
+    assert(worst <= .001f);
+    cudaFree(ref);
+    cudaFree(compact);
+    auto logit = allocate<float>(n * VOCAB);
+    auto lp = allocate<float>(n);
+    for (int i = 0; i < n; ++i) {
+        p->ids[i] = VOCAB - 1 - i;
+        logit[i * VOCAB + p->ids[i]] = 10.f * i;
+    }
+    prompt_logprob<<<n, 512>>>(logit, p->ids, lp);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < n; ++i)
+        assert(fabs(lp[i] + log1p((VOCAB - 1) * exp(-10. * i))) < 0.00001);
+    cudaFree(lp);
+    cudaFree(logit);
+    cudaFree(tmp);
+    cublasDestroy(handle);
+    cudaFree(p);
+    cudaFree(indices);
+    cudaFree(kv);
+    puts("Long OK: sparse MQA and next-token log probabilities");
+}

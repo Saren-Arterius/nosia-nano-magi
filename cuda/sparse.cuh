@@ -1,0 +1,66 @@
+#pragma once
+#include <mma.h>
+#include "prefill.cuh"
+
+// Each warp multiplies 16 query heads by 8 selected keys. The key index is
+// common to all heads. The score matrix is stored as [row, head, key].
+__global__ void sparse_qk(const BF *q, const BF *kv, const int *selected, float *scores) {
+    int row = blockIdx.y, tid = threadIdx.x, lane = tid % 32;
+    int h = lane / 4, d = (lane % 4) * 2;
+    int j = blockIdx.x * 32 + tid / 32 * 8;
+    int s = selected[row * WINDOW + j + h];
+    auto *a = reinterpret_cast<const unsigned *>(q + row * 4096 + h * 256 + d);
+    auto *b = reinterpret_cast<const unsigned *>(kv + s * 512 + d);
+    float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+#pragma unroll
+    for (int i = 0; i < 128; i += 8)
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                     : "r"(a[i]), "r"(a[i + 1024]), "r"(a[i + 4]), "r"(a[i + 1028]), "r"(b[i]),
+                       "r"(b[i + 4]));
+    scores += (row * 16 + h) * WINDOW + j + d;
+    *reinterpret_cast<float2 *>(scores) = make_float2(c0 * .0625f, c1 * .0625f);
+    *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(c2 * .0625f, c3 * .0625f);
+}
+
+__global__ void sparse_pv(const BF *p, const BF *kv, const int *selected, float *out) {
+    using namespace nvcuda;
+    constexpr int width = 64;
+    __shared__ __align__(32) BF v[16][width + 16];
+    int row = blockIdx.y, t = threadIdx.x;
+    int d = blockIdx.x * width, warp = t / 32;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, BF, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, BF, wmma::row_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.f);
+    p += row * WINDOW * 16;
+    selected += row * WINDOW;
+#pragma unroll 4
+    for (int k = 0; k < WINDOW; k += 16) {
+        int src = selected[k + t / 8];
+        auto val = *reinterpret_cast<const int4 *>(kv + src * 512 + 256 + d + t % 8 * 8);
+        wmma::load_matrix_sync(a, p + k, WINDOW);
+        __syncthreads();
+        *reinterpret_cast<int4 *>(&v[t / 8][t % 8 * 8]) = val;
+        __syncthreads();
+        wmma::load_matrix_sync(b, &v[0][warp * 16], width + 16);
+        wmma::mma_sync(c, a, b, c);
+    }
+    wmma::store_matrix_sync(out + row * 4096 + d + warp * 16, c, 256, wmma::mem_row_major);
+}
+
+inline void fast_attend(Gemm &g, const BF *kv, const int *selected) {
+    if (g.status != CUBLAS_STATUS_SUCCESS)
+        return;
+    auto *p = g.p;
+    for (int i = 0; i < g.n; i += ATTN_TILE) {
+        int count = std::min(g.n - i, ATTN_TILE);
+        sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(p->result + i * 4096, kv,
+                                                     selected + i * WINDOW, p->scores);
+        causal_softmax<<<count * 16, 256>>>(p->scores, p->probabilities, WINDOW, WINDOW);
+        sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW,
+                                           p->rows.mixed + i * 4096);
+    }
+    cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input, g.n * 4096);
+}

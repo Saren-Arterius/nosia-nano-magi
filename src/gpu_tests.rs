@@ -1,0 +1,313 @@
+use crate::{
+    engine::{Engine, Mode, SLOTS},
+    tokenizer::Tekken,
+    weights::Plan,
+};
+use anyhow::Result;
+use std::{path::PathBuf, time::Instant};
+
+fn corpus(tok: &Tekken) -> Result<Vec<Vec<u32>>> {
+    let json: String = (0..20)
+        .map(|i| {
+            format!(
+                r#"{{"station":"J{i}","pressure":{},"valid":{}}},"#,
+                980 + i * 2,
+                i % 3 != 0
+            )
+        })
+        .collect();
+    let mut cases = Vec::new();
+    for text in [
+        "Le petit train qui reliait la vallée aux villages du plateau s'arrêtait au pied du vieux moulin. Au début du mois de mars, des hirondelles commencèrent à tourner autour de la cheminée. La première fois que Louis les vit, il posa son livre et ouvrit la fenêtre. Un vent de terre soulevait la poussière de la place et faisait claquer le drapeau de la mairie. Il pensa aux semaines de pluie qui avaient précédé leur retour. Les enfants de l'école étaient encore en classe et personne ne remarqua le premier oiseau perché sur le toit de la gare. En remontant la rue principale, il croisa le facteur qui tenait deux lettres à la main. La plus petite portait une écriture qui lui était familière, mais il n'eut pas le courage de la lire sur place.",
+        include_str!("../test_sessions.py"),
+        include_str!("tokenizer.rs"),
+        &json,
+    ] {
+        let mut ids = vec![1];
+        tok.encode(text, &mut ids)?;
+        assert!(ids.len() >= 161, "short test document: {}", ids.len());
+        ids.truncate(161);
+        cases.push(ids);
+    }
+    Ok(cases)
+}
+
+#[test]
+#[ignore = "GB10 only: compare full BF16 distributions on fixed continuations"]
+fn gpu_precision() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let cases = corpus(&tok)?;
+    let mut engine = Engine::load(&Plan::load(&root)?)?;
+    let mut baseline = Vec::new();
+    let mut ref_nll = 0.;
+    let mut selected = false;
+    let production = engine.variant() as usize;
+    let mut variants = vec![0, production];
+    if std::env::var_os("NANO_SWEEP").is_some() {
+        variants.extend([1, 3, 5, 7, 9, 13, 15]);
+    }
+    variants.sort_unstable();
+    variants.dedup();
+    for variant in variants {
+        engine.configure(variant as i32)?;
+        let mut outputs = Vec::new();
+        let mut scores = Vec::new();
+        let mut missed = 0;
+        let mut elapsed = 0.;
+        for ids in &cases {
+            engine.prefill(&ids[..32], Mode::Fp4q8)?;
+            let mut nll = 0.;
+            for pair in ids[32..].windows(2) {
+                let begin = Instant::now();
+                let id = engine.next(pair[0])?;
+                elapsed += begin.elapsed().as_secs_f64();
+                let (exact, prob) = engine.full_score(pair[1])?;
+                assert!(prob.is_finite() && prob <= 1e-5);
+                missed += usize::from(id != exact);
+                nll -= f64::from(prob);
+                outputs.push(id);
+            }
+            scores.push(nll / 128.);
+        }
+        let mean = scores.iter().sum::<f64>() / 4.;
+        if variant == 0 {
+            ref_nll = mean;
+            baseline = outputs.clone();
+        }
+        let same = outputs
+            .iter()
+            .zip(&baseline)
+            .filter(|(x, y)| x == y)
+            .count();
+        eprintln!(
+            "variant={variant} NLL={mean:.6} delta={:.6} per_group={scores:?} equal_v6={same}/512 different_bf16={missed} target_tok_s={:.2}",
+            mean - ref_nll,
+            512. / elapsed
+        );
+        if variant == production {
+            selected = mean - ref_nll <= 0.015 && (variant & 1 == 0 || missed == 0);
+        }
+    }
+    assert!(selected, "selected decoder exceeds fidelity limit");
+    Ok(())
+}
+
+fn reference(engine: &mut Engine, ids: &[u32], length: usize) -> Result<Vec<u32>> {
+    let first = engine.prefill_with_options(ids, Mode::Fp4q8, length, &mut [])?;
+    let mut tokens = vec![first];
+    for i in 1..length {
+        tokens.push(engine.next(tokens[i - 1])?);
+    }
+    Ok(tokens)
+}
+
+fn start(
+    engine: &mut Engine,
+    slot: usize,
+    ids: &[u32],
+    from: usize,
+    minimum: usize,
+) -> Result<u32> {
+    let mut offset = from;
+    loop {
+        if let Some(first) = engine.prefill_part(
+            slot,
+            ids,
+            minimum,
+            offset,
+            from > 0 && offset == from,
+            &mut [],
+        )? {
+            assert_eq!(crate::scheduler::prefill_end(offset, ids.len()), ids.len());
+            return Ok(first);
+        }
+        offset = crate::scheduler::prefill_end(offset, ids.len());
+        assert!(offset < ids.len());
+    }
+}
+
+#[test]
+#[ignore = "loads the full checkpoint on a GB10; run separately"]
+fn gpu_sessions() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut engine = Engine::load(&Plan::load(&root)?)?;
+    let mut jobs = Vec::new();
+    let length = 40;
+    for (i, n) in [63, 2067, 2048, 2019, 87, 6147, 127, 114]
+        .into_iter()
+        .enumerate()
+    {
+        let mut ids = tok.chat(&format!(
+            "Write Python code to compute the sum of all multiples of {} below 10000.",
+            i + 2
+        ))?;
+        ids.extend([34, 35]);
+        ids.splice(
+            14..14,
+            (0..n - ids.len()).map(|j| 1120 + ((i + j) % 17) as u32),
+        );
+        assert_eq!(ids.len(), n);
+        let expected = reference(&mut engine, &ids, length)?;
+        jobs.push((ids, expected));
+    }
+    let mut got = vec![Vec::new(); SLOTS];
+    for (slot, (ids, expected)) in jobs.iter().enumerate() {
+        let first = start(&mut engine, slot, ids, 0, length)?;
+        assert_eq!(first, expected[0]);
+        got[slot].push(first);
+    }
+    // Alternate singleton and mixed steps, including the primary workspace
+    // parked outside the active set, DSA at 2049, and every batch width.
+    let mut total = SLOTS;
+    engine.pair_limit(4)?;
+    let mut accepted = [0; 5];
+    let mut rejected = [0; 5];
+    for step in 0.. {
+        let mut slots: Vec<_> = (0..SLOTS)
+            .map(|j| (j + step * 3) % SLOTS)
+            .filter(|&i| got[i].len() < length)
+            .take([8, 1, 7, 6, 5, 4, 3, 2][step % SLOTS])
+            .collect();
+        if slots.is_empty() {
+            break;
+        }
+        if step % 2 == 0 {
+            slots.reverse();
+        }
+        let tokens: Vec<_> = slots.iter().map(|&i| *got[i].last().unwrap()).collect();
+        let budgets: Vec<_> = slots.iter().map(|&i| length - got[i].len()).collect();
+        let groups = engine.decode_batch(&slots, &tokens, &budgets)?;
+        for (&slot, ids) in slots.iter().zip(groups) {
+            if (2..=4).contains(&slots.len()) && budgets.iter().all(|n| *n > 1) {
+                if ids.len() == 2 {
+                    accepted[slots.len()] += 1;
+                } else {
+                    rejected[slots.len()] += 1;
+                }
+            }
+            let first = got[slot].len();
+            assert_eq!(
+                ids,
+                jobs[slot].1[first..first + ids.len()],
+                "step {step} slot {slot} offset {first}"
+            );
+            total += ids.len();
+            got[slot].extend(ids);
+        }
+    }
+    assert_eq!(total, SLOTS * length);
+    eprintln!("paired drafts accepted={accepted:?} rejected={rejected:?}");
+    assert!(accepted[2..].iter().all(|&v| v > 0) && rejected.iter().sum::<usize>() > 0);
+    eprintln!("{total} greedy IDs equal across changing batches");
+    for (slot, (ids, expected)) in jobs.iter().enumerate() {
+        let now = Instant::now();
+        let mut first = start(&mut engine, slot, ids, ids.len(), length)?;
+        eprintln!("{} IDs restored in {:?}", ids.len(), now.elapsed());
+        assert_eq!(first, expected[0]);
+        let mut offset = 1;
+        while offset < length {
+            let next = engine
+                .decode_batch(&[slot], &[first], &[length - offset])?
+                .pop()
+                .unwrap();
+            assert_eq!(
+                next,
+                expected[offset..offset + next.len()],
+                "cache slot {slot} offset {offset}"
+            );
+            first = *next.last().unwrap();
+            offset += next.len();
+        }
+    }
+    // Scores straddling a chunk boundary must survive other prefills.
+    let ids = &jobs[5].0;
+    let mut full = vec![0.; ids.len()];
+    let target = engine.prefill_with_options(ids, Mode::Fp4q8, 0, &mut full)?;
+    let mut split = vec![f32::NAN; ids.len()];
+    for offset in [0, 2048, 6144] {
+        let part = engine.prefill_part(1, ids, 0, offset, false, &mut split)?;
+        assert_eq!(part, (offset == 6144).then_some(target));
+        start(&mut engine, 0, &jobs[3].0, 0, 1)?;
+    }
+    assert_eq!(split, full);
+    // Discard the tail, extend past the original allocation and rebuild
+    // the MTP pair that crosses the saved boundary.
+    let mut extended = ids[..6144].to_vec();
+    extended.resize(16401, 1234);
+    extended.extend_from_slice(&jobs[0].0);
+    let expected = reference(&mut engine, &extended, 10)?;
+    let mut actual = vec![start(&mut engine, 1, &extended, 6144, 10)?];
+    while actual.len() < 10 {
+        let next = engine.decode_batch(&[1], &[*actual.last().unwrap()], &[10 - actual.len()])?;
+        actual.extend_from_slice(&next[0]);
+    }
+    assert_eq!(actual, expected);
+    eprintln!("Exact replay, interleaved scores and partial replay after growth passed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10 only: compare speculative sizes and unpaired batches"]
+fn gpu_rates() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut engine = Engine::load(&Plan::load(&root)?)?;
+    let prompts = [
+        "Describe the seasons in a mountain valley in southern France in detail.",
+        "Implement a binary search tree with insert and delete in Rust.",
+        "Give me a JSON array with 40 different cities and their coordinates.",
+        "Explain how the atmosphere of a planet affects the possibility of life.",
+        "Write a dialogue in Italian about Fibonacci sequences.",
+        "Show me how to implement a polynomial solver in Python.",
+        "List 35 materials that may be used for building a house.",
+        "Write a poem with 25 lines about red and yellow flowers.",
+    ];
+    let inputs = prompts
+        .iter()
+        .map(|p| tok.chat(p))
+        .collect::<Result<Vec<_>>>()?;
+    for n in [1, 2, 3, 4, 8] {
+        let slots = (0..n).collect::<Vec<_>>();
+        let mut reference = Vec::new();
+        for &limit in if (2..=4).contains(&n) {
+            &[0, 4][..]
+        } else {
+            &[0][..]
+        } {
+            engine.pair_limit(limit)?;
+            let mut ids = Vec::new();
+            for (i, p) in inputs[..n].iter().enumerate() {
+                ids.push(vec![start(&mut engine, i, p, 0, 180)?]);
+            }
+            let mut now = Instant::now();
+            let mut total = 0;
+            let mut warming = true;
+            while ids.iter().any(|v| v.len() < 96) {
+                let tokens = ids.iter().map(|v| *v.last().unwrap()).collect::<Vec<_>>();
+                let next = engine.decode_batch(&slots, &tokens, &vec![32; n])?;
+                for (v, group) in ids.iter_mut().zip(next) {
+                    total += group.len();
+                    v.extend(group);
+                }
+                if warming && ids.iter().all(|v| v.len() >= 6) {
+                    now = Instant::now();
+                    total = 0;
+                    warming = false;
+                }
+            }
+            let rate = total as f64 / now.elapsed().as_secs_f64();
+            eprintln!("width={n} pair_limit={limit} aggregate={rate:.2} tok/s");
+            for v in &mut ids {
+                v.truncate(96);
+            }
+            if limit == 0 {
+                reference = ids;
+            } else {
+                assert_eq!(ids, reference);
+            }
+        }
+    }
+    Ok(())
+}

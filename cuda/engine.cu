@@ -1,0 +1,1440 @@
+#include "mtp.cuh"
+#include "prefill.cuh"
+#include "q8.cuh"
+#include "low.cuh"
+#include "head.cuh"
+#include "long.cuh"
+#include "select.cuh"
+#include "sparse.cuh"
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+// Host descriptors, in the order checked by Builder::layer in weights.rs.
+struct Layer {
+    uint32_t kind, slot;
+    uint64_t w[20];
+};
+static_assert(sizeof(Layer) == 168);
+constexpr size_t cache_bytes(int capacity) { return size_t(capacity) * 9 * 640 * sizeof(BF); }
+constexpr int LP_TILE = 256;
+constexpr size_t SCRATCH_BYTES =
+    std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
+
+constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+static_assert(VERIFY <= SLOTS);
+struct Workspace {
+    // Bank zero holds live state. The remaining banks allow partial acceptance.
+    float recurrent_state[VERIFY * GDP_BANK];
+    float history[VERIFY * TAP_BANK];
+    int allow_eos;
+    Rows<1> row;
+    Rows<SLOTS> verify;
+    int8_t input[SLOTS * 12288];
+    float scales[SLOTS * 12288 / 64];
+    struct Step {
+        uint32_t ids[SLOTS];
+        int position;
+        int draft_position[VERIFY - 1];
+        Lane lanes[SLOTS];
+    } step;
+    float logits[SLOTS * VOCAB];
+    int candidates[SLOTS * head::count];
+    int winners[SLOTS * 256];
+    struct Result {
+        int token[SLOTS], committed;
+        int lengths[SLOTS / 2];
+    } result;
+    uint32_t proposal;
+    alignas(16) float paired_hidden[SLOTS / 2 * D];
+    Lane paired_lanes[SLOTS / 2];
+    uint32_t paired_ids[SLOTS / 2];
+    struct Errors {
+        int target[SLOTS], draft;
+    } errors;
+    alignas(16) float last[D], hidden[SLOTS * D];
+    DraftList list;
+};
+struct Snapshot {
+    float state[GDP_BANK], history[TAP_BANK], last[D];
+    float logits[VOCAB];
+};
+struct Session {
+    Workspace *ws = nullptr;
+    BF *data = nullptr;
+    Snapshot *saved = nullptr;
+    cudaGraphExec_t graphs[2][GRAPHS]{};
+    int capacity = 0, pos = 0, allow = 0, exact = 0, aligned = 0;
+    bool ready = false;
+    BF *keys() const { return data + 9 * capacity * 512; }
+    Lane lane() const {
+        return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow};
+    }
+};
+// matvec reads the final normalized row with aligned vector loads.
+static_assert(offsetof(Workspace, last) % 16 == 0);
+
+__global__ void finish_verify(Workspace *s, int batch) {
+    int n = accepted_rows(s->step.ids, s->result.token, batch);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!i)
+        s->result.committed = n;
+    if (i < n)
+        s->list.remember(s->step.ids[i], s->step.position + i);
+    s->last[i] = s->hidden[(n - 1) * D + i];
+}
+// Pair the last target hidden state with the input token in the draft cache.
+// The next turn can go back to MTP immediately when the batch shrinks to one.
+__global__ void prepare_lanes(Workspace *s) {
+    int row = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    auto lane = s->step.lanes[row];
+    s->hidden[row * D + i] = lane.workspace->last[i];
+    if (!i)
+        lane.workspace->list.remember(s->step.ids[row], lane.position);
+}
+__global__ void commit_pairs(Workspace *s) {
+    int pair = threadIdx.x, first = pair * 2;
+    int n = accepted_rows(s->step.ids + first, s->result.token + first, 2);
+    s->result.lengths[pair] = n;
+    s->paired_ids[pair] = s->step.ids[first + 1];
+    s->paired_lanes[pair] = s->step.lanes[first + 1];
+    for (int j = 0; j < n; ++j) {
+        const auto &lane = s->step.lanes[first + j];
+        lane.workspace->list.remember(s->step.ids[first + j], lane.position);
+    }
+}
+template <bool Paired = false> __global__ void update_lanes(Workspace *s) {
+    int first = blockIdx.y * (Paired ? 2 : 1);
+    int row = first, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (Paired) {
+        row += s->result.lengths[blockIdx.y] - 1;
+        if (i < D)
+            s->paired_hidden[blockIdx.y * D + i] = s->hidden[first * D + i];
+    }
+    auto *ws = s->step.lanes[row].workspace;
+    if (i < D)
+        ws->last[i] = s->hidden[row * D + i];
+    int id = blockIdx.x * 256 + threadIdx.x;
+    float score = s->logits[row * VOCAB + id];
+    __shared__ int best;
+    if (!threadIdx.x)
+        best = VOCAB;
+    float high = reduce<true>(score);
+    if (score == high)
+        atomicMin(&best, id);
+    __syncthreads();
+    if (!threadIdx.x) {
+        auto &list = ws->list;
+        bool use = best >= COMMON && best < VOCAB && !(list.seen[best / 32] & (1u << (best % 32)));
+        list.ids[WINDOW + blockIdx.x] = use ? best : 0;
+    }
+}
+__global__ void gather_proposals(Workspace *s) {
+    int row = threadIdx.x * 2;
+    auto *ws = s->step.lanes[row].workspace;
+    s->step.ids[row + 1] = ws->proposal;
+}
+
+// Ties go to the lower index. Reject non-finite logits rather than silently
+// continuing with a token from a broken state.
+template <bool Last, bool Multi = false>
+__global__ void argmax(Workspace *s, int blocks = 256, uint32_t *draft = nullptr,
+                       const uint32_t *history = nullptr) {
+    int t = threadIdx.x;
+    int *winners = s->winners + blockIdx.y * 256;
+    const float *logits = s->logits + blockIdx.y * VOCAB;
+    int best = -1;
+    float high = -INFINITY;
+    for (int j = 0; j < (Last ? 1 : 4); j++) {
+        if (Last && t >= blocks)
+            break;
+        int i = Last ? winners[t] : (blockIdx.x * 1024 + j * 256 + t);
+        float score = i < 0 ? INFINITY : logits[i];
+        if (!Last && i == 2) {
+            const auto &lane = s->step.lanes[blockIdx.y];
+            if (Multi ? lane.position < lane.allow_eos
+                      : s->step.position + int(blockIdx.y) < s->allow_eos)
+                continue;
+        }
+        if (!isfinite(score)) {
+            best = -1;
+            high = INFINITY;
+            break;
+        }
+        if (score > high) {
+            high = score;
+            best = i;
+        }
+    }
+    __shared__ int winner;
+    if (!t)
+        winner = VOCAB;
+    float maximum = reduce<true>(high);
+    if (high == maximum)
+        atomicMin(&winner, best);
+    __syncthreads();
+    if (!t) {
+        if (Last) {
+            if (draft) {
+                // Never feed an invalid token to the embedding table.
+                s->list.maximum = maximum;
+                *draft = winner < 0 ? 0 : winner < COMMON ? winner : history[winner - COMMON];
+                s->proposal = *draft;
+            } else {
+                s->result.token[blockIdx.y] = s->errors.target[blockIdx.y] ? -2 : winner;
+            }
+        } else
+            winners[blockIdx.x] = winner;
+    }
+}
+
+enum Mode { Reference, Bf16, Q8, Eager, Mtp1, Mtp2, Mtp3, Mtp, Fp4, Fp4q8 };
+struct Packed {
+    int8_t *data = nullptr;
+    BF *peaks = nullptr;
+};
+
+struct Engine {
+    uint8_t *base = nullptr;
+    Workspace *s = nullptr;
+    Prompt *prompt = nullptr;
+    IndexBuffers *dsa = nullptr;
+    BF *cache = nullptr;
+    BF *keys = nullptr;
+    int capacity = CONTEXT;
+    Session sessions[SLOTS];
+    cudaGraphExec_t multi[2][SLOTS + 1 + SLOTS / 2]{};
+    int pair_limit = 4;
+    bool dense_only = false;
+    void *scratch = nullptr;
+    GdpStream gdp;
+    cublasHandle_t handle = nullptr;
+    cublasLtHandle_t lt = nullptr;
+    uint8_t *low = nullptr;
+    Nvfp4 dense[72][16];
+    // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
+    cudaGraphExec_t *graph = nullptr;
+    int8_t *quantized = nullptr;
+    Packed packed[74][20], classifier, fusion;
+    // Bits: classifier shortlist, FFN, GDP Q/K/V, remaining projections.
+    int variant = 15;
+    ::low::Matrix compact[72][16]{}, vocab{};
+    Mode mode = Bf16;
+    size_t bytes;
+    Layer layer[74];
+    uint64_t top[9];
+    int position = 0;
+    void bind(Session &seq, bool short_prefix = false) {
+        s = seq.ws;
+        cache = seq.data;
+        keys = seq.keys();
+        capacity = seq.capacity;
+        position = seq.pos;
+        dense_only = short_prefix;
+        graph = seq.graphs[short_prefix];
+    }
+    BF *weight(uint64_t a) const { return reinterpret_cast<BF *>(base + a); }
+    float *scales(uint64_t a) const { return reinterpret_cast<float *>(base + a); }
+
+    void convert(uint64_t addr, uint64_t scale, int n) {
+        prepare_mx<<<n / 256, 256>>>(weight(addr), scales(scale), n);
+    }
+    // Same eligible projections as Q8, excluding the draft and output head.
+    size_t dense_layout() {
+        size_t used = 0;
+        for (int i = 0; i < 72; i++) {
+            const auto &l = layer[i];
+            auto matrix = [&](int j, int m, int k) {
+                if (low)
+                    dense[i][j] = pack_fp4<64>(weight(l.w[j]), low + used, m, k);
+                used += fp4_bytes(m, k);
+            };
+            if (l.kind == 'M') {
+                matrix(4, Q, D);
+                matrix(5, K, D);
+                matrix(6, V, D);
+                matrix(7, D, 1536);
+                matrix(15, 1536, D);
+            } else if (l.kind == '*') {
+                matrix(4, 4096, D);
+                matrix(7, D, 4096);
+            } else {
+                int width = l.kind == 'E' ? 4096 : 12288;
+                matrix(4, width, D);
+                matrix(5, D, width);
+            }
+        }
+        return used;
+    }
+    // Two passes over the same list: size first, then pack into one allocation.
+    // Small gates, routing and latent bottlenecks keep their original precision.
+    size_t layout() {
+        size_t used = 0;
+        auto add = [&](Packed &dest, uint64_t addr, int n) {
+            if (quantized) {
+                dest = {quantized + used, reinterpret_cast<BF *>(quantized + used + n)};
+                pack_q8(weight(addr), dest.data, dest.peaks, n, cudaStreamPerThread);
+            }
+            used += n + size_t(n / 64) * sizeof(BF);
+        };
+        for (int i = 0; i < 74; i++) {
+            auto &l = layer[i];
+            auto matrix = [&](int j, int size) {
+                add(packed[i][j], l.w[j], size);
+                if (i >= 72)
+                    return;
+                bool down = j == 7 || (j == 5 && (l.kind == '-' || l.kind == 'E'));
+                int cols = down ? size / D : D, rows = size / cols;
+                if (quantized)
+                    compact[i][j] = ::low::pack(
+                        weight(l.w[j]), reinterpret_cast<uint8_t *>(quantized + used), rows, cols);
+                used += ::low::bytes(rows, cols);
+            };
+            if (l.kind == 'M') {
+                matrix(4, Q * D);
+                matrix(5, K * D);
+                matrix(6, V * D);
+                matrix(7, D * 1536);
+                matrix(15, 1536 * D);
+            } else if (l.kind == '*') {
+                matrix(4, 4096 * D);
+                matrix(7, D * 4096);
+            } else {
+                int size = D * (l.kind == 'E' ? 4096 : 12288);
+                matrix(4, size);
+                matrix(5, size);
+            }
+        }
+        add(classifier, top[3], D * VOCAB);
+        add(fusion, top[6], 2 * D * D);
+        if (quantized)
+            vocab = ::low::pack(weight(top[3]), reinterpret_cast<uint8_t *>(quantized + used),
+                                VOCAB, D);
+        used += ::low::bytes(VOCAB, D);
+        return used;
+    }
+
+    template <int Batch, bool Multi = false, class T> void head(const T *last, bool compressed) {
+        float *hidden = Batch == 1 ? s->last : s->hidden;
+        norm<D><<<Batch, 256>>>(last, weight(top[1]), weight(top[2]), hidden);
+        if (compressed) {
+            quant_q8(hidden, s->input, s->scales, Batch * D, cudaStreamPerThread);
+            if (variant & 1) {
+                ::low::gemv<true, Batch>(vocab, s->input, s->scales, s->logits, VOCAB, D);
+                ::head::select<<<dim3(::head::buckets / 128, Batch), 128>>>(
+                    s->logits, s->candidates, s->errors.target);
+                ::head::rescore<<<dim3(::head::count / 8, Batch), 256>>>(weight(top[3]), hidden,
+                                                                         s->logits, s->candidates);
+                ::head::choose<<<Batch, 256>>>(s->logits, s->candidates, s->errors.target,
+                                               s->result.token, &s->step.position, &s->allow_eos,
+                                               Multi ? s->step.lanes : nullptr);
+                return;
+            }
+            gemv_q8<true, Batch>(classifier.data, classifier.peaks, s->input, s->scales, s->logits,
+                                 VOCAB, D, cudaStreamPerThread);
+        } else {
+            matvec<true><<<VOCAB / 8, 256>>>(weight(top[3]), hidden, s->logits, VOCAB, D);
+        }
+        argmax<false, Multi><<<dim3(256, Batch), 256>>>(s);
+        argmax<true><<<dim3(1, Batch), 256>>>(s);
+    }
+
+    template <int Batch = 1>
+    void compressed_mv(Packed matrix, const float *x, float *y, int rows, int width) {
+        quant_q8(x, s->input, s->scales, width * Batch, cudaStreamPerThread);
+        gemv_q8<false, Batch>(matrix.data, matrix.peaks, s->input, s->scales, y, rows, width,
+                              cudaStreamPerThread);
+    }
+
+    // Reconstruct the unquantized normalization used by the indexer before
+    // the MXFP8 activation rounding of the main Q/K/V projections.
+    template <int Capacity, class T>
+    void index_rows(Gemm &g, Rows<Capacity> *r, const T *streams, const uint64_t *w, int slot,
+                    const int *index, bool query, const Lane *lanes = nullptr) {
+        int n = g.n;
+        BF *bank = keys + slot * capacity * 128;
+        auto *read = slot == 8 ? nullptr : weight(w[0]);
+        if constexpr (Capacity == CHUNK) {
+            norm<D><<<n, 256>>>(streams, read, weight(w[1]), dsa->normed);
+            g.project(weight(w[12]), nullptr, 128, D, false, dsa->projected, dsa->normed);
+            index_norm<128>
+                <<<n, 128>>>(dsa->projected, weight(w[13]), weight(w[14]), dsa->projected);
+            index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
+            if (!query || !position)
+                return;
+            g.project(weight(w[19]), nullptr, 4, D, false, dsa->weights, dsa->normed);
+            index_norm<D><<<n, 256>>>(dsa->normed, weight(w[15]), weight(w[16]), dsa->input);
+            g.project(weight(w[17]), nullptr, 512, D, false, dsa->query, dsa->input);
+            index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
+        } else {
+            // These scratch rows are dead at attention entry. The main
+            // projections still use r->x and their own Q8 scale buffer.
+            norm<D><<<n, 256>>>(streams, read, weight(w[1]), r->ff);
+            matvec<<<dim3(16, n), 256>>>(weight(w[12]), r->ff, r->mixed, 128, D);
+            index_norm<128><<<n, 128>>>(r->mixed, weight(w[13]), weight(w[14]), r->mixed);
+            index_fp8<<<n, 128>>>(r->mixed, bank, position, index, lanes, slot);
+            if (!query || dense_only)
+                return;
+            matvec<<<dim3(1, n), 256>>>(weight(w[19]), r->ff, r->mixed, 4, D);
+            cast_rows<<<1, 256>>>(r->mixed, dsa->weights, n * 4);
+            index_norm<D><<<n, 256>>>(r->ff, weight(w[15]), weight(w[16]), r->ff);
+            matvec<<<dim3(64, n), 256>>>(weight(w[17]), r->ff, r->mixed, 512, D);
+            index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
+        }
+        select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position, index,
+                   lanes, slot);
+    }
+
+    cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
+        if (!count)
+            return CUBLAS_STATUS_SUCCESS;
+        norm<D><<<count, 256>>>(streams, weight(top[1]), weight(top[2]), prompt->input);
+        auto *logits = static_cast<float *>(scratch);
+        for (int i = 0; i < count; i += LP_TILE) {
+            Gemm g{handle, prompt, std::min(count - i, LP_TILE)};
+            g.project(weight(top[3]), logits, VOCAB, D, true, nullptr, prompt->input + i * D);
+            if (g.status != CUBLAS_STATUS_SUCCESS)
+                return g.status;
+            prompt_logprob<<<g.n, 512>>>(logits, next + i, dsa->logprobs + position + i + 1);
+        }
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    // The drafter has only one attention layer. Filling its cache requires
+    // fusion and K/V projections, not the query, experts or output logits.
+    template <int Batch, int Capacity>
+    cublasStatus_t draft_cache(Rows<Capacity> *r, const uint32_t *ids, const float *hidden, int n,
+                               const int *index, bool query = false, const Lane *lanes = nullptr) {
+        auto *w = layer[72].w;
+        Gemm gemm{handle, prompt, n};
+        join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
+                                   r->ff);
+        dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
+        if constexpr (Capacity == CHUNK) {
+            gemm.input(r->ff, 2 * D);
+            gemm.project(weight(top[6]), nullptr, D, 2 * D);
+            index_rows(gemm, r, prompt->result, w, 8, index, query);
+            norm<D, true><<<n, 256>>>(prompt->result, nullptr, weight(w[1]), prompt->input);
+            gemm.project(weight(w[5]), r->k, 256, D);
+            gemm.project(weight(w[6]), r->v, 256, D);
+        } else {
+            compressed_mv<Batch>(fusion, r->ff, r->streams, D, 2 * D);
+            index_rows(gemm, r, r->streams, w, 8, index, query, lanes);
+            norm<D, true><<<n, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
+            matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
+            matvec<<<dim3(32, n), 256>>>(weight(w[6]), r->x, r->v, 256, D);
+        }
+        cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, cache + 8 * capacity * 512, position, index,
+                                        lanes, 8);
+        return gemm.status;
+    }
+
+    void propose(int i) {
+        auto *r = &s->row;
+        auto *index = s->step.draft_position + i;
+        draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
+        compressed_mv(packed[72][4], r->x, r->q, 4096, D);
+        decode_attention(r->q, cache + 8 * capacity * 512, r->mixed, prompt->scores, 1, 0, index,
+                         dsa->selected);
+        dynamic_mx<<<4096 / 128, 128>>>(r->mixed);
+        compressed_mv(packed[72][7], r->mixed, r->update, D, 4096);
+
+        auto *w = layer[73].w;
+        norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
+        add_residual<<<D / 256, 256>>>(r->streams, r->update);
+        norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
+        dynamic_mx<<<D / 128, 128>>>(r->x);
+        compressed_mv(packed[73][4], r->x, r->ff, 4096, D);
+        relu2<false><<<16, 256>>>(r->ff);
+        dynamic_mx<<<4096 / 128, 128>>>(r->ff);
+        compressed_mv(packed[73][5], r->ff, r->update, D, 4096);
+        matvec<true><<<64, 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
+        top10<<<1, 512>>>(r->router, scales(w[11]), r->route, &s->errors.draft);
+        matvec<<<96, 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
+        expert_mv<false><<<dim3(512, 10), 256>>>(base + w[15], base + w[16], r->latent, r->route,
+                                                 r->intermediate, 4096, 768);
+        relu2<true><<<160, 256>>>(r->intermediate);
+        expert_mv<true><<<dim3(96, 10), 256>>>(base + w[17], base + w[18], r->intermediate,
+                                               r->route, r->bank, 768, 4096);
+        combine<<<3, 256>>>(r->bank, r->route, r->latent);
+        norm<768><<<1, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
+        matvec<<<D / 8, 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
+        add_residual<<<D / 256, 256>>>(r->streams, r->update, r->extra);
+        norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
+
+        quant_q8(s->last, s->input, s->scales, D, cudaStreamPerThread);
+        gemv_q8<true>(classifier.data, classifier.peaks, s->input, s->scales, s->logits, COMMON, D,
+                      cudaStreamPerThread);
+        q8::gemv<true, D, 1, true><<<GATHER / 4, 128>>>(classifier.data, classifier.peaks, s->input,
+                                                        s->scales, s->logits + COMMON, GATHER, D,
+                                                        s->list.ids);
+        suffix_bonus<<<1, 256>>>(s->logits, &s->list, s->step.ids + i, index);
+        constexpr int blocks = (COMMON + GATHER) / 1024;
+        argmax<false><<<blocks, 256>>>(s);
+        argmax<true><<<1, 256>>>(s, blocks, s->step.ids + i + 1, s->list.ids);
+        confidence<<<1, 256>>>(s->logits, &s->list, &s->errors.draft);
+    }
+
+    template <int Batch> void verify() {
+        forward<Batch>(&s->verify, Batch, s->step.ids, true, true);
+        finish_verify<<<D / 256, 256>>>(s, Batch);
+        shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, &s->result.committed);
+        // Replace provisional K/V with projections of real target states.
+        // Rows after a rejection are beyond the causal prefix and overwritten.
+        draft_cache<Batch - 1>(&s->verify, s->step.ids + 1, s->hidden, Batch - 1,
+                               &s->step.position);
+    }
+    template <int Batch> void together() {
+        prepare_lanes<<<dim3(D / 256, Batch), 256>>>(s);
+        draft_cache<Batch>(&s->verify, s->step.ids, s->hidden, Batch, nullptr, false,
+                           s->step.lanes);
+        forward<Batch, true>(&s->verify, Batch, s->step.ids, true, true);
+        update_lanes<<<dim3(BUCKETS, Batch), 256>>>(s);
+    }
+    template <int Batch> void pairs() {
+        static_assert(2 * Batch <= SLOTS);
+        gather_proposals<<<1, Batch>>>(s);
+        forward<2 * Batch, true, 2>(&s->verify, 2 * Batch, s->step.ids, true, true);
+        commit_pairs<<<1, Batch>>>(s);
+        update_lanes<true><<<dim3(BUCKETS, Batch), 256>>>(s);
+        // Pair each proposed input with its true preceding hidden row.
+        // Rejected rows are overwritten before the next causal read.
+        draft_cache<Batch>(&s->verify, s->paired_ids, s->paired_hidden, Batch, nullptr, false,
+                           s->paired_lanes);
+    }
+
+    // Both the router and the down projection read the same pre-mixer
+    // shortcut. Save the combined latent until the shared FFN has run.
+    void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr) {
+        int n = gemm.n;
+        auto *r = &prompt->rows;
+        auto *g = &prompt->groups;
+        gemm.project(weight(w[10]), r->router, 512, D, true, nullptr, prompt->shortcut);
+        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target);
+        gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
+        if (gemm.status != CUBLAS_STATUS_SUCCESS)
+            return;
+        group_routes<<<1, 512>>>(r->route, g, n);
+        if (fast)
+            quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
+        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n)) {
+            gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
+            return;
+        }
+        if (fast) {
+            auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
+            // Interleave W1 at 256 output rows to improve reuse across groups.
+            grouped_fp4<false><<<dim3(4, group_limit(n), 16), 128>>>(
+                base + w[15], base + w[16], prompt->low, g, bytes, 4096, 768);
+            grouped_fp4<true><<<dim3(12, group_limit(n)), 128>>>(base + w[17], base + w[18], bytes,
+                                                                 g, prompt->result, 768, 4096);
+        } else {
+            // Visit all groups of the same expert before advancing 64 rows.
+            grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
+                base + w[15], base + w[16], prompt->result, g, r->intermediate, 4096, 768);
+            grouped_mv<true><<<dim3(12, group_limit(n)), 128>>>(
+                base + w[17], base + w[18], r->intermediate, g, prompt->result, 768, 4096);
+        }
+        combine<<<dim3(3, n), 256>>>(prompt->result, r->route, r->latent);
+        if (state && gdp.join())
+            gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
+    }
+
+    template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
+    cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
+                           bool predict) {
+        constexpr bool block = Capacity == CHUNK;
+        const Lane *lanes = Multi ? s->step.lanes : nullptr;
+        static_assert(block || Capacity >= Batch);
+        Gemm gemm{handle, prompt, n};
+        const bool fast = block && (mode == Fp4 || mode == Fp4q8);
+        gemm.lt = lt;
+        embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
+        for (int i = 0; i < 72; i++) {
+            const auto &l = layer[i];
+            const auto *w = l.w;
+            const float *src = nullptr;
+            int width = 0;
+            auto input = [&](float *x, int k, bool mx = false) {
+                if (mx)
+                    dynamic_mx<<<n * k / 128, 128>>>(x);
+                src = x;
+                width = k;
+                if constexpr (block)
+                    gemm.input(x, k);
+                else if (compressed && packed[i][4].data && x != r->shortcut && x != r->latent)
+                    quant_q8(x, s->input, s->scales, Batch * k, cudaStreamPerThread);
+            };
+            auto project = [&](int j, float *y, int rows, bool full = false) {
+                const auto &q = packed[i][j];
+                if constexpr (block) {
+                    // The gate must survive the expert GEMMs. Its last read
+                    // precedes the output projection that reuses update.
+                    BF *dst = y == r->update || y == r->gate ? prompt->update : prompt->result;
+                    if (y == r->update || y == r->gate || y == r->extra)
+                        y = nullptr;
+                    if (fast && dense[i][j].values)
+                        gemm.low_project(dense[i][j], y, rows, width, dst);
+                    else
+                        gemm.project(weight(w[j]), y, rows, width, full, dst);
+                } else if (compressed && q.data) {
+                    int group = (l.kind == 'E' || l.kind == '-') ? 2
+                                : (l.kind == 'M' && j <= 6)      ? 4
+                                                                 : 8;
+                    if (variant & group)
+                        ::low::gemv<false, Batch>(compact[i][j], s->input, s->scales, y, rows,
+                                                  width);
+                    else
+                        gemv_q8<false, Batch>(q.data, q.peaks, s->input, s->scales, y, rows, width,
+                                              cudaStreamPerThread);
+                } else if (full)
+                    matvec<true><<<dim3(rows / 8, Batch), 256>>>(weight(w[j]), src, y, rows, width);
+                else
+                    matvec<<<dim3(rows / 8, Batch), 256>>>(weight(w[j]), src, y, rows, width);
+            };
+            // Write directly to the next projection's input during prefill.
+            auto normalize = [&](auto *dst) {
+                if (l.kind == 'M')
+                    norm<D><<<n, 256>>>(r->streams, weight(w[0]), weight(w[1]), dst);
+                else
+                    norm<D, true><<<n, 256>>>(r->streams, weight(w[0]), weight(w[1]), dst);
+            };
+            if constexpr (block) {
+                if (!i)
+                    normalize(prompt->input);
+                width = D;
+                if (fast)
+                    gemm.quantize(D);
+            } else {
+                normalize(r->x);
+                input(r->x, D);
+            }
+            // Shortcut routing observes the streams BEFORE the paired mixer.
+            if ((!block || !i) && i + 1 < 72 && layer[i + 1].kind == 'E') {
+                const auto *next = layer[i + 1].w;
+                if constexpr (block)
+                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]),
+                                        prompt->shortcut);
+                else
+                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]), r->shortcut);
+            }
+            if (l.kind == 'M') {
+                project(11, r->beta, 72);
+                project(12, r->dt, 24);
+                auto convolve = [&](float *x, int offset, int cols, int slot) {
+                    float *h = s->history + l.slot * TAPS + offset;
+                    if constexpr (block) {
+                        const float *prev = position ? h + TAP_BANK : nullptr;
+                        project(slot, nullptr, cols);
+                        if (slot == 4)
+                            gdp_conv<true><<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n,
+                                                           r->dt, weight(w[13]), weight(w[14]),
+                                                           prompt->coeff, prompt->gdp, prev);
+                        else if (slot == 5)
+                            gdp_conv<false><<<9 * n, 256>>>(prompt->result, h, weight(w[9]), n,
+                                                            r->beta, nullptr, nullptr,
+                                                            prompt->coeff, prompt->gdp, prev);
+                        else
+                            prompt_conv<<<dim3(cols / 256, n), 256>>>(
+                                prompt->result, x, h, weight(w[slot + 4]), n, cols, prev);
+                    } else {
+                        project(slot, x, cols);
+                        conv<<<dim3(cols / 256, Multi ? Batch / Span : 1), 256>>>(
+                            x, h, weight(w[slot + 4]), CONV, Multi ? Span : n, cols,
+                            !Multi && Batch > 1 ? h + TAP_BANK : nullptr, TAP_BANK, lanes,
+                            l.slot * TAPS + offset);
+                    }
+                };
+                convolve(r->q, 0, Q, 4);
+                convolve(r->k, Q, K, 5);
+                convolve(r->v, Q + K, V, 6);
+                project(15, r->gate, 1536);
+                float *state = s->recurrent_state + l.slot * GDP_SIZE;
+                if constexpr (block) {
+                    if (layer[i + 1].kind == 'E') {
+                        prompt_experts(gemm, layer[i + 1].w, fast, state);
+                        if (gemm.status != CUBLAS_STATUS_SUCCESS)
+                            return gemm.status;
+                    } else
+                        prompt_recurrent<<<dim3(8, 24), 64>>>(prompt->gdp, r->v, prompt->coeff,
+                                                              state, r->mixed, n);
+                    prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
+                                                prompt->input);
+                    width = 1536;
+                } else {
+                    recurrent<<<dim3(8, 24, Multi ? Batch / Span : 1), 256>>>(
+                        r->q, r->k, r->v, r->dt, r->beta, weight(w[13]), weight(w[14]), state,
+                        r->mixed, Multi ? Span : n,
+                        !Multi && Batch > 1 ? state + GDP_BANK : nullptr, GDP_BANK, lanes, l.slot);
+                    gate_norm<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]));
+                    input(r->mixed, 1536);
+                }
+                if (fast)
+                    gemm.quantize(1536);
+                project(7, r->update, D);
+            } else if (l.kind == '*') {
+                const int *index = block || Multi ? nullptr : &s->step.position;
+                index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes);
+                if (!fast)
+                    project(4, r->q, 4096);
+                project(5, r->k, 256);
+                project(6, r->v, 256);
+                auto *kv = cache + capacity * 512 * l.slot;
+                cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, kv, position, index, lanes, l.slot);
+                if (fast) {
+                    // K and V are cached, so Q can keep the BF16 projection buffer.
+                    project(4, nullptr, 4096);
+                    if (position)
+                        fast_attend(gemm, kv, dsa->selected);
+                    else
+                        gemm.attend(prompt->result, kv, prompt->input);
+                    width = 4096;
+                    gemm.low_input = pack_fp4<4, true>(prompt->input, prompt->low, n, width);
+                } else {
+                    if constexpr (block)
+                        attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,
+                                                          dsa->selected);
+                    else
+                        decode_attention(r->q, kv, r->mixed, prompt->scores, n, position + 1,
+                                         index, dsa->selected, lanes, l.slot);
+                    input(r->mixed, 4096, true);
+                }
+                project(7, r->update, D);
+            } else {
+                int hidden = l.kind == 'E' ? 4096 : 12288;
+                if constexpr (block) {
+                    project(4, nullptr, hidden);
+                    width = hidden;
+                    if (fast)
+                        gemm.low_input =
+                            pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
+                    else
+                        prompt_activation<<<n * hidden / 128, 128>>>(prompt->result, prompt->input);
+                    project(5, r->update, D);
+                } else {
+                    project(4, r->ff, hidden);
+                    relu2<false><<<n * hidden / 256, 256>>>(r->ff);
+                    input(r->ff, hidden, true);
+                    project(5, r->update, D);
+                }
+                if (l.kind == 'E') {
+                    if constexpr (block) {
+                        if (layer[i - 1].kind != 'M')
+                            prompt_experts(gemm, w, fast);
+                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
+                        width = 768;
+                    } else {
+                        input(r->shortcut, D);
+                        project(10, r->router, 512, true);
+                        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target,
+                                          Batch > 1);
+                        project(12, r->latent, 768);
+                        // Interleave expert slots by weight footprint. W2
+                        // rows are over five times wider, so use smaller
+                        // panels to preserve L2 reuse for shared experts.
+                        expert_mv<false><<<dim3(32, 10 * Batch, 16), 256>>>(
+                            base + w[15], base + w[16], r->latent, r->route, r->intermediate, 4096,
+                            768);
+                        relu2<true><<<160 * Batch, 256>>>(r->intermediate);
+                        expert_mv<true><<<dim3(4, 10 * Batch, 24), 256>>>(
+                            base + w[17], base + w[18], r->intermediate, r->route, r->bank, 768,
+                            4096);
+                        combine<<<dim3(3, n), 256>>>(r->bank, r->route, r->latent);
+                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
+                        input(r->latent, 768);
+                    }
+                    project(14, r->extra, D);
+                }
+            }
+            if (gemm.status != CUBLAS_STATUS_SUCCESS)
+                return gemm.status;
+            if constexpr (block) {
+                const auto &next = layer[i + 1];
+                // For an upcoming mixer + MoE pair, read the shortcut here,
+                // before the mixer modifies the residuals.
+                const auto *route =
+                    i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
+                prompt_stream<<<n, 256>>>(r->streams, weight(w[2]), weight(w[3]), prompt->update,
+                                          l.kind == 'E' ? prompt->result : nullptr,
+                                          i < 71 ? weight(next.w[0]) : nullptr,
+                                          i < 71 ? weight(next.w[1]) : nullptr, prompt->input,
+                                          next.kind != 'M', route ? weight(route[8]) : nullptr,
+                                          route ? weight(route[9]) : nullptr, prompt->shortcut);
+            } else {
+                write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
+                                                           r->update,
+                                                           l.kind == 'E' ? r->extra : nullptr);
+            }
+        }
+        if (predict)
+            head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
+        return gemm.status;
+    }
+};
+
+// Built with --default-stream=per-thread so cuBLAS and the scalar kernels
+// share the stream while single-position kernels can also be captured.
+#define TRY(expr)                                                                                  \
+    do {                                                                                           \
+        cudaError_t rc = (expr);                                                                   \
+        if (rc != cudaSuccess)                                                                     \
+            return cudaGetErrorString(rc);                                                         \
+    } while (0)
+extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
+                               const uint64_t *top) {
+    cudaDeviceProp prop{};
+    TRY(cudaGetDeviceProperties(&prop, 0));
+    if (prop.major != 12 || prop.minor != 1)
+        return "SM121 required";
+    size_t free, total;
+    TRY(cudaMemGetInfo(&free, &total));
+    Engine *e = *handle = new (std::nothrow) Engine;
+    if (!e)
+        return "cannot allocate engine";
+    e->bytes = bytes;
+    std::memcpy(e->layer, layers, sizeof(e->layer));
+    std::memcpy(e->top, top, sizeof(e->top));
+    size_t extra = e->layout();
+    // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
+    // can otherwise be refused solely because the checkpoint is cached.
+    auto fp4 = e->dense_layout();
+    size_t required = bytes + sizeof(Workspace) + sizeof(Prompt) + extra + fp4 + (4ULL << 30) +
+                      cache_bytes(CONTEXT) + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    if (free < required) {
+        if (FILE *info = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            size_t kib = 0;
+            while (fgets(line, sizeof(line), info)) {
+                if (sscanf(line, "MemAvailable: %zu kB", &kib) == 1)
+                    break;
+            }
+            fclose(info);
+            free = std::min(total, kib * 1024);
+        }
+        if (free < required)
+            return "insufficient GPU memory: stop other inference engines";
+    }
+    TRY(cudaMalloc(&e->base, bytes));
+    auto &primary = e->sessions[0];
+    primary.capacity = CONTEXT;
+    TRY(cudaMalloc(&primary.ws, sizeof(Workspace)));
+    TRY(cudaMalloc(&e->prompt, sizeof(Prompt)));
+    TRY(cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
+    TRY(cudaMalloc(&primary.data, cache_bytes(CONTEXT)));
+    e->bind(primary);
+    TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
+    TRY(cudaMalloc(&e->quantized, extra));
+    TRY(cudaMalloc(&e->low, fp4));
+    TRY(e->gdp.open());
+    if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetStream(e->handle, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS)
+        return "cuBLAS initialization failed";
+    return nullptr;
+}
+extern "C" const char *nc_copy(Engine *e, size_t offset, const void *data, size_t bytes) {
+    if (offset > e->bytes || bytes > e->bytes - offset)
+        return "invalid upload range";
+    TRY(cudaMemcpy(e->base + offset, data, bytes, cudaMemcpyHostToDevice));
+    return nullptr;
+}
+static const char *solo_graphs(Engine *e, int first = 0);
+extern "C" const char *nc_prepare(Engine *e) {
+    e->convert(e->top[6], e->top[7], D * 2 * D);
+    for (const auto &l : e->layer) {
+        const auto *w = l.w;
+        if (l.kind == '*') {
+            e->convert(w[17], w[18], D * 512);
+            for (int j = 0; j < 4; j++)
+                e->convert(w[4 + j], w[8 + j], D * ((j == 0 || j == 3) ? 4096 : 256));
+        } else if (l.kind == '-' || l.kind == 'E') {
+            int n = D * (l.kind == 'E' ? 4096 : 12288);
+            e->convert(w[4], w[6], n);
+            e->convert(w[5], w[7], n);
+            if (l.kind == 'E') {
+                pack_experts<768><<<512 * 4096 / 8, 256>>>(e->base + w[15], e->base + w[16]);
+                pack_experts<4096><<<512 * 768 / 8, 256>>>(e->base + w[17], e->base + w[18]);
+            }
+        }
+    }
+    e->layout();
+    e->dense_layout();
+    TRY(cudaGetLastError());
+    TRY(cudaDeviceSynchronize());
+    return solo_graphs(e);
+}
+
+static const char *solo_graphs(Engine *e, int first) {
+    for (int q = first; q < GRAPHS; q++) {
+        if (e->graph[q])
+            continue;
+        cudaGraph_t graph = nullptr;
+        TRY(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        if (q < 2)
+            e->forward(&e->s->row, 1, e->s->step.ids, q != 0, true);
+        else if (q == 2)
+            e->verify<2>();
+        else if (q == 3)
+            e->verify<3>();
+        else if (q == 4)
+            e->verify<4>();
+        else if (q == 5)
+            e->verify<5>();
+        else if (q == 6)
+            e->verify<6>();
+        else
+            e->propose(q - DRAFT_GRAPH);
+        TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
+        cudaGraphDestroy(graph);
+        TRY(status);
+        TRY(cudaGraphUpload(e->graph[q], cudaStreamPerThread));
+    }
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    return nullptr;
+}
+static void release_graphs(Session &seq) {
+    for (auto &set : seq.graphs)
+        for (auto &g : set)
+            if (g) {
+                cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+}
+extern "C" int nc_variant(Engine *e) { return e->variant; }
+extern "C" const char *nc_pair_limit(Engine *e, int limit) {
+    if (limit < 0 || limit > SLOTS / 2)
+        return "invalid paired batch limit";
+    e->pair_limit = limit;
+    return nullptr;
+}
+// Used only by the offline test harness, before starting a fresh prompt.
+extern "C" const char *nc_configure(Engine *e, int variant) {
+    if (variant < 0 || variant > 15)
+        return "invalid precision variant";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    for (auto &set : e->multi)
+        for (auto &g : set)
+            if (g) {
+                TRY(cudaGraphExecDestroy(g));
+                g = nullptr;
+            }
+    for (auto &seq : e->sessions)
+        release_graphs(seq);
+    e->variant = variant;
+    e->bind(e->sessions[0]);
+    return solo_graphs(e);
+}
+
+// Keep only enough K/V space for this session. Growth preserves all valid
+// rows, including the immutable prefix. Shared batch graphs read addresses
+// from the step descriptor, so only this slot's solo graphs need rebuilding.
+static const char *reserve(Session &seq, int needed, int keep) {
+    if (!seq.ws)
+        TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
+    if (!seq.saved)
+        TRY(cudaMalloc(&seq.saved, 2 * sizeof(Snapshot)));
+    if (seq.capacity >= needed)
+        return nullptr;
+    int capacity = std::min(CONTEXT, std::max({16384, 2 * seq.capacity, needed + 8192}));
+    capacity = (capacity + 2047) / 2048 * 2048;
+    BF *data = nullptr;
+    TRY(cudaMalloc(&data, cache_bytes(capacity)));
+    if (keep) {
+        // The last MTP pair may be absent and is reconstructed before use.
+        auto rc = cudaMemcpy2D(data, capacity * 512 * sizeof(BF), seq.data,
+                               seq.capacity * 512 * sizeof(BF), keep * 512 * sizeof(BF), 9,
+                               cudaMemcpyDeviceToDevice);
+        if (!rc)
+            rc = cudaMemcpy2D(data + 9 * capacity * 512, capacity * 128 * sizeof(BF), seq.keys(),
+                              seq.capacity * 128 * sizeof(BF), keep * 128 * sizeof(BF), 9,
+                              cudaMemcpyDeviceToDevice);
+        if (rc) {
+            cudaFree(data);
+            return cudaGetErrorString(rc);
+        }
+    }
+    release_graphs(seq);
+    cudaFree(seq.data);
+    seq.data = data;
+    seq.capacity = capacity;
+    return nullptr;
+}
+
+static const char *batch_graph(Engine *e, int batch) {
+    auto &exec = e->multi[e->dense_only][batch];
+    if (exec)
+        return nullptr;
+    cudaGraph_t graph = nullptr;
+    TRY(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    switch (batch) {
+    case 2:
+        e->together<2>();
+        break;
+    case 3:
+        e->together<3>();
+        break;
+    case 4:
+        e->together<4>();
+        break;
+    case 5:
+        e->together<5>();
+        break;
+    case 6:
+        e->together<6>();
+        break;
+    case 7:
+        e->together<7>();
+        break;
+    case 8:
+        e->together<8>();
+        break;
+    case SLOTS + 2:
+        e->pairs<2>();
+        break;
+    case SLOTS + 3:
+        e->pairs<3>();
+        break;
+    case SLOTS + 4:
+        e->pairs<4>();
+        break;
+    }
+    TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    auto status = cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    TRY(status);
+    return nullptr;
+}
+static const char *prediction(Engine *e, int *result) {
+    TRY(cudaGetLastError());
+    TRY(cudaMemcpy(result, e->s->result.token, sizeof(int), cudaMemcpyDeviceToHost));
+    if (*result == -2)
+        return "invalid expert routing scores";
+    if (*result < 0 || *result >= VOCAB)
+        return "non-finite logits";
+    return nullptr;
+}
+extern "C" const char *nc_full_score(Engine *e, uint32_t token, int *best, float *logprob) {
+    if (token >= VOCAB)
+        return "invalid score token";
+    auto *s = e->s;
+    TRY(cudaMemcpy(s->step.ids, &token, sizeof(token), cudaMemcpyHostToDevice));
+    matvec<true><<<VOCAB / 8, 256>>>(e->weight(e->top[3]), s->last, s->logits, VOCAB, D);
+    prompt_logprob<<<1, 512>>>(s->logits, s->step.ids, e->dsa->logprobs);
+    argmax<false><<<256, 256>>>(s);
+    argmax<true><<<1, 256>>>(s);
+    TRY(cudaMemcpy(logprob, e->dsa->logprobs, sizeof(float), cudaMemcpyDeviceToHost));
+    return prediction(e, best);
+}
+extern "C" const char *nc_step(Engine *e, uint32_t token, int *result) {
+    if (token >= VOCAB || e->position >= CONTEXT)
+        return "token or position out of range";
+    Workspace::Step step{{token}, e->position++, {}};
+    TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    if (e->mode == Reference || e->mode == Eager) {
+        e->forward(&e->s->row, 1, e->s->step.ids, false, result != nullptr);
+    } else {
+        TRY(cudaGraphLaunch(e->graph[e->mode != Bf16], cudaStreamPerThread));
+    }
+    if (result)
+        return prediction(e, result);
+    TRY(cudaGetLastError());
+    return nullptr;
+}
+extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t *out, int *count,
+                                 int *proposed) {
+    int pos = e->position;
+    if (token >= VOCAB || pos < 1 || batch < 2 || batch > VERIFY || pos + batch > CONTEXT ||
+        e->mode < Mtp1 || (e->mode != Mtp && batch > e->mode - Mtp1 + 2))
+        return "invalid speculation request";
+    Workspace::Step step{{token}, pos};
+    for (int i = 0; i < batch - 1; ++i)
+        step.draft_position[i] = pos - 1 + i;
+    auto *s = e->s;
+    TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    // Discarded verifier rows and the draft have independent error flags.
+    // Only the accepted prefix is examined, and none leak into the next round.
+    TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
+    int width = 1;
+    for (int i = 0; i < batch - 1; i++) {
+        TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH + i], cudaStreamPerThread));
+        if (e->mode == Mtp) {
+            float p;
+            TRY(cudaMemcpy(&p, &s->list.probability, sizeof(float), cudaMemcpyDeviceToHost));
+            // An uncertain draft still primes K/V for the current input.
+            // Avoid an extra target row, or stop extending a marginal draft.
+            if (!(p >= (i < 3 ? 0.40f : 0.65f)))
+                break;
+            width++;
+            if (p < (i < 2 ? 0.80f : 0.92f))
+                break;
+        } else {
+            width++;
+        }
+    }
+    batch = width;
+    *proposed = batch - 1;
+    if (batch == 1) {
+        add_candidates<<<1, 1>>>(&s->list, s->step.ids, 1, pos);
+        TRY(cudaGraphLaunch(e->graph[1], cudaStreamPerThread));
+        shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, nullptr);
+        int next;
+        if (auto *error = prediction(e, &next))
+            return error;
+        out[0] = next;
+        *count = 1;
+        e->position++;
+        return nullptr;
+    }
+    TRY(cudaGraphLaunch(e->graph[batch], cudaStreamPerThread));
+    Workspace::Result verified;
+    TRY(cudaMemcpy(&verified, &s->result, sizeof(verified), cudaMemcpyDeviceToHost));
+    int n = verified.committed;
+    if (n < 1 || n > batch)
+        return "invalid accepted prefix";
+    for (int i = 0; i < n; i++) {
+        if (verified.token[i] == -2)
+            return "invalid expert routing scores";
+        if (verified.token[i] < 0 || verified.token[i] >= VOCAB)
+            return "non-finite logits";
+        out[i] = verified.token[i];
+    }
+    if (n < batch) {
+        TRY(cudaMemcpyAsync(s->recurrent_state, s->recurrent_state + n * GDP_BANK,
+                            GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice,
+                            cudaStreamPerThread));
+        TRY(cudaMemcpyAsync(s->history, s->history + n * TAP_BANK, TAP_BANK * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    }
+    *count = n;
+    e->position += n;
+    return nullptr;
+}
+static const char *snapshot(Session &seq, int length, bool restore, bool with_logits) {
+    Snapshot *p = seq.saved + (length % WINDOW != 0);
+    auto transfer = [&](float *live, float *saved, int n) {
+        return cudaMemcpyAsync(restore ? live : saved, restore ? saved : live,
+                               size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice,
+                               cudaStreamPerThread);
+    };
+    TRY(transfer(seq.ws->recurrent_state, p->state, GDP_BANK));
+    TRY(transfer(seq.ws->history, p->history, TAP_BANK));
+    TRY(transfer(seq.ws->last, p->last, D));
+    if (with_logits)
+        TRY(transfer(seq.ws->logits, p->logits, VOCAB));
+    return nullptr;
+}
+
+static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
+                                bool speculative, float *logprobs, bool checkpoint) {
+    if (e->position)
+        TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    auto *r = &e->prompt->rows;
+    auto status = e->forward(r, rows, block, false, final);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return cublasGetStatusString(status);
+    int pairs = rows - int(final);
+    if (logprobs && pairs) {
+        status = e->score_rows(r->streams, block + 1, pairs);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return cublasGetStatusString(status);
+        int first = e->position + 1;
+        TRY(cudaMemcpy(logprobs + first, e->dsa->logprobs + first, pairs * sizeof(float),
+                       cudaMemcpyDeviceToHost));
+    }
+    if (speculative && pairs) {
+        norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
+        if (!final && checkpoint)
+            TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return cublasGetStatusString(status);
+    }
+    TRY(cudaGetLastError());
+    return nullptr;
+}
+extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int mode, int *result,
+                                  size_t min_tokens, float *logprobs) {
+    e->bind(e->sessions[0]);
+    e->sessions[0].exact = e->sessions[0].aligned = 0;
+    e->sessions[0].ready = false;
+    if (!n || n >= CONTEXT || min_tokens > CONTEXT - n || mode < Reference || mode > Fp4q8)
+        return "invalid prompt or mode";
+    for (size_t i = 0; i < n; i++)
+        if (ids[i] >= VOCAB)
+            return "invalid token";
+    e->position = 0;
+    e->mode = Mode(mode);
+    // Cache rows are overwritten before use. Only the recurrent state must
+    // be cleared, including the three raw convolution taps.
+    TRY(cudaMemset(e->s->recurrent_state, 0, GDP_BANK * sizeof(float)));
+    TRY(cudaMemset(e->s->history, 0, TAP_BANK * sizeof(float)));
+    TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
+    int allow = int(n + min_tokens) - 1;
+    int last = int(n) - 1;
+    TRY(cudaMemcpy(&e->s->allow_eos, &allow, sizeof(int), cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(&e->s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
+    if (e->mode == Reference) {
+        if (logprobs)
+            return "prompt scores require block prefill";
+        for (size_t i = 0; i < n; i++)
+            if (auto *error = nc_step(e, ids[i], i + 1 == n ? result : nullptr))
+                return error;
+        return nullptr;
+    }
+    TRY(cudaMemcpy(e->prompt->ids, ids, n * sizeof(*ids), cudaMemcpyHostToDevice));
+    bool speculative = mode >= Mtp1 && mode != Fp4q8;
+    if (speculative) {
+        TRY(cudaMemset(&e->s->list, 0, sizeof(DraftList)));
+        add_candidates<<<(n + 255) / 256, 256>>>(&e->s->list, e->prompt->ids, n, 0);
+    }
+    if (logprobs)
+        logprobs[0] = 0;
+    for (int start = 0; start < int(n);) {
+        int rows = prefill_span(start, int(n) - start);
+        bool final = start + rows == int(n);
+        e->position = start;
+        if (auto *err =
+                prefill_rows(e, e->prompt->ids + start, rows, final, speculative, logprobs, false))
+            return err;
+        start += rows;
+    }
+    // Both FP4 modes share the same greedy target, with or without drafts.
+    if (mode == Fp4 || mode == Fp4q8)
+        e->mode = speculative ? Mtp : Q8;
+    e->position = int(n);
+    if (speculative)
+        shortlist<<<BUCKETS, 256>>>(e->s->logits, &e->s->list, nullptr);
+    return prediction(e, result);
+}
+// The prefix ID buffer belongs to its session. Only scratch space is shared
+// between calls: other prefills and decoding steps can run between chunks.
+extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
+                               size_t minimum, size_t offset, int resume, float *scores, int *out) {
+    if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
+        (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
+        return "invalid prefix segment";
+    auto &seq = e->sessions[slot];
+    int start = int(offset), end = start + prefill_span(start, int(n) - start);
+    bool final = end == int(n);
+    *out = -1;
+    if (resume) {
+        if (!seq.ready || (start != seq.aligned && (start != seq.exact || !final || n != offset)))
+            return "unavailable prefix checkpoint";
+    } else if (start && (seq.ready || seq.pos != start || start == end)) {
+        return "invalid prefix continuation";
+    }
+    if (!start || resume) {
+        for (size_t i = 0; i < n; ++i)
+            if (ids[i] >= VOCAB)
+                return "invalid token";
+        if (auto *err = reserve(seq, int(n), start))
+            return err;
+        seq.ready = false;
+        seq.pos = start;
+        seq.allow = int(n + minimum) - 1;
+        if (resume) {
+            if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
+                return err;
+        } else {
+            seq.aligned = 0;
+            TRY(cudaMemset(seq.ws->recurrent_state, 0, GDP_BANK * sizeof(float)));
+            TRY(cudaMemset(seq.ws->history, 0, TAP_BANK * sizeof(float)));
+            if (scores)
+                scores[0] = 0;
+        }
+        auto *list = &seq.ws->list;
+        TRY(cudaMemset(list, 0, offsetof(DraftList, prefix)));
+        TRY(cudaMemcpy(list->prefix, ids, n * sizeof(*ids), cudaMemcpyHostToDevice));
+        int candidates = std::min(int(n), WINDOW);
+        add_candidates<<<(candidates + 255) / 256, 256>>>(list, list->prefix, candidates, 0);
+    }
+    if (int(n) > seq.capacity)
+        return "prefix exceeds reservation";
+    e->bind(seq);
+    e->mode = Fp4;
+    auto *s = seq.ws;
+    TRY(cudaMemset(&s->errors, 0, sizeof(s->errors)));
+    if (final) {
+        int last = int(n) - 1;
+        TRY(cudaMemcpy(&s->allow_eos, &seq.allow, sizeof(int), cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(&s->step.position, &last, sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (start == end) {
+        // A non-final aligned checkpoint has a hidden state but no prediction.
+        // Always repeat argmax so a changed EOS policy takes effect.
+        if (start != seq.exact) {
+            matvec<true><<<VOCAB / 8, 256>>>(e->weight(e->top[3]), s->last, s->logits, VOCAB, D);
+            if (auto *err = snapshot(seq, end, false, true))
+                return err;
+        }
+        argmax<false><<<256, 256>>>(s);
+        argmax<true><<<1, 256>>>(s);
+    } else {
+        auto *block = s->list.prefix + start;
+        if (resume) {
+            // The token immediately after the boundary may have changed.
+            // Rebuild its MTP pair from the saved normalized target state.
+            e->position = start - 1;
+            auto status = e->draft_cache<1>(&e->prompt->rows, block, s->last, 1, nullptr);
+            if (status != CUBLAS_STATUS_SUCCESS)
+                return cublasGetStatusString(status);
+            e->position = start;
+        }
+        bool save = final || int(n) - end < WINDOW;
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save))
+            return err;
+        if (save) {
+            if (auto *err = snapshot(seq, end, false, final))
+                return err;
+            if (end % WINDOW == 0)
+                seq.aligned = end;
+        }
+    }
+    seq.pos = end;
+    if (!final) {
+        int invalid;
+        TRY(cudaMemcpy(&invalid, s->errors.target, sizeof(int), cudaMemcpyDeviceToHost));
+        return invalid ? "invalid expert routing scores" : nullptr;
+    }
+    shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, nullptr);
+    if (auto *err = prediction(e, out))
+        return err;
+    seq.exact = end;
+    seq.ready = true;
+    return nullptr;
+}
+
+extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const uint32_t *tokens,
+                                 const size_t *remaining, uint32_t *out, int *count) {
+    if (!n || n > SLOTS)
+        return "invalid batch size";
+    Workspace::Step step{};
+    bool used[SLOTS]{}, dense = true;
+    bool paired =
+        n > 1 && n <= size_t(e->pair_limit) && *std::min_element(remaining, remaining + n) >= 2;
+    for (size_t i = 0; i < n; ++i) {
+        size_t id = slots[i];
+        if (id >= SLOTS || used[id] || tokens[i] >= VOCAB || !remaining[i])
+            return "invalid decode slot or token";
+        used[id] = true;
+        auto &seq = e->sessions[id];
+        if (!seq.ready || remaining[i] > size_t(CONTEXT - seq.pos))
+            return "invalid decode position";
+        int width = n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : paired ? 2 : 1;
+        if (auto *err = reserve(seq, seq.pos + width, seq.pos))
+            return err;
+        dense &= seq.pos + width <= WINDOW;
+        int row = paired ? i * 2 : i;
+        step.lanes[row] = seq.lane();
+        step.ids[row] = tokens[i];
+        if (paired) {
+            step.lanes[row + 1] = seq.lane();
+            step.lanes[row + 1].position++;
+        }
+    }
+    e->mode = Mtp;
+    std::fill_n(count, n, 1);
+    if (n == 1) {
+        auto &seq = e->sessions[slots[0]];
+        e->bind(seq, dense);
+        if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
+            if (auto *err = solo_graphs(e, 1))
+                return err;
+        int width = int(std::min<size_t>(VERIFY, remaining[0]));
+        if (width == 1) {
+            int next;
+            TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
+            if (auto *err = nc_step(e, tokens[0], &next))
+                return err;
+            out[0] = next;
+        } else {
+            int proposed;
+            if (auto *err = nc_verify(e, tokens[0], width, out, count, &proposed))
+                return err;
+        }
+        seq.pos = e->position;
+        return nullptr;
+    }
+    // Reuse the one-token draft graph of each participating session. The
+    // primary workspace may itself be among these slots: keep its proposal
+    // outside the step structure, overwritten below with interleaved rows.
+    if (paired) {
+        for (size_t i = 0; i < n; ++i) {
+            auto &seq = e->sessions[slots[i]];
+            e->bind(seq, dense);
+            if (!e->graph[DRAFT_GRAPH])
+                if (auto *err = solo_graphs(e, DRAFT_GRAPH))
+                    return err;
+            Workspace::Step first{{tokens[i]}, seq.pos, {seq.pos - 1}};
+            TRY(cudaMemcpy(&seq.ws->step, &first, offsetof(Workspace::Step, lanes),
+                           cudaMemcpyHostToDevice));
+            TRY(cudaMemsetAsync(&seq.ws->errors, 0, sizeof(seq.ws->errors), cudaStreamPerThread));
+            TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH], cudaStreamPerThread));
+        }
+    }
+    // The primary workspace supplies scratch buffers, never the positions,
+    // state, history, causal cache or EOS policy for other rows.
+    e->bind(e->sessions[0], dense);
+    int key = paired ? SLOTS + int(n) : int(n);
+    if (auto *err = batch_graph(e, key))
+        return err;
+    auto *s = e->s;
+    TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
+    TRY(cudaGraphLaunch(e->multi[dense][key], cudaStreamPerThread));
+    Workspace::Result result;
+    TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
+    int cursor = 0;
+    for (size_t i = 0; i < n; ++i) {
+        auto &seq = e->sessions[slots[i]];
+        if (paired) {
+            count[i] = result.lengths[i];
+            if (count[i] != 1 && count[i] != 2)
+                return "invalid accepted pair";
+            if (count[i] == 1) {
+                auto *ws = seq.ws;
+                TRY(cudaMemcpyAsync(ws->recurrent_state, ws->recurrent_state + GDP_BANK,
+                                    GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice,
+                                    cudaStreamPerThread));
+                TRY(cudaMemcpyAsync(ws->history, ws->history + TAP_BANK, TAP_BANK * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            }
+        }
+        for (int j = 0; j < count[i]; j++) {
+            int id = result.token[(paired ? i * 2 : i) + j];
+            if (id < 0 || id >= VOCAB)
+                return "invalid routing scores or logits in batch";
+            out[cursor++] = id;
+        }
+        seq.pos += count[i];
+    }
+    return nullptr;
+}
+extern "C" void nc_close(Engine *e) {
+    if (!e)
+        return;
+    for (auto &set : e->multi)
+        for (auto g : set)
+            if (g)
+                cudaGraphExecDestroy(g);
+    for (auto &seq : e->sessions) {
+        release_graphs(seq);
+        cudaFree(seq.saved);
+        cudaFree(seq.data);
+        cudaFree(seq.ws);
+    }
+    if (e->handle)
+        cublasDestroy(e->handle);
+    if (e->lt)
+        cublasLtDestroy(e->lt);
+    cudaFree(e->low);
+    cudaFree(e->scratch);
+    cudaFree(e->dsa);
+    cudaFree(e->prompt);
+    cudaFree(e->quantized);
+    cudaFree(e->base);
+    delete e;
+}

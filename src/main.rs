@@ -1,0 +1,337 @@
+mod chat;
+mod engine;
+#[cfg(test)]
+mod gpu_tests;
+mod scheduler;
+mod server;
+mod tokenizer;
+mod weights;
+
+use anyhow::{Context, Result, bail, ensure};
+use engine::{Engine, Mode, VERIFY};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    env,
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    time::Instant,
+};
+use tokenizer::Tekken;
+use weights::Plan;
+
+pub const CONTEXT: usize = 270336;
+const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+
+fn validate(ids: &[u32], max: usize) -> Result<()> {
+    ensure!(
+        !ids.is_empty() && max > 0 && ids.len() <= CONTEXT && max <= CONTEXT - ids.len(),
+        "expected a nonempty prompt and positive output limit, total <= {CONTEXT}"
+    );
+    ensure!(
+        ids.iter().all(|&id| id < 262144),
+        "token outside Nano vocabulary"
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct Reply {
+    thinking: bool,
+    pending: Vec<u8>,
+    text: String,
+}
+impl Reply {
+    fn after(ids: &[u32]) -> Self {
+        // Raw IDs can resume inside a block, without another opening marker.
+        let last_marker = ids.iter().rev().copied().find(|&id| id == 34 || id == 35);
+        Self {
+            thinking: last_marker == Some(34),
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, id: u32, piece: &[u8]) {
+        match id {
+            34 => {
+                self.thinking = true;
+                return;
+            }
+            35 => {
+                self.thinking = false;
+                return;
+            }
+            2 => return,
+            _ if self.thinking => return,
+            _ => {}
+        }
+        self.pending.extend_from_slice(piece);
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    self.text.push_str(s);
+                    self.pending.clear();
+                }
+                Err(e) => {
+                    let end = e.valid_up_to();
+                    self.text
+                        .push_str(std::str::from_utf8(&self.pending[..end]).unwrap());
+                    self.pending.drain(..end);
+                    if let Some(n) = e.error_len() {
+                        self.pending.drain(..n);
+                        self.text.push('\u{fffd}');
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    mode: Option<Mode>,
+    prompt: Option<String>,
+    ids: Option<Vec<u32>>,
+    max_tokens: usize,
+    // Test mode only: compare predictions along a fixed reference continuation.
+    teacher: Option<Vec<u32>>,
+}
+
+impl Request {
+    fn tokens(&self, tok: &Tekken) -> Result<Vec<u32>> {
+        let ids = match (&self.prompt, &self.ids) {
+            (Some(p), None) => tok.chat(p)?,
+            (None, Some(ids)) => ids.clone(),
+            _ => bail!("choose either prompt or ids"),
+        };
+        validate(&ids, self.max_tokens)?;
+        if let Some(t) = &self.teacher {
+            ensure!(
+                t.len() == self.max_tokens && t.iter().all(|&id| id < 262144),
+                "invalid teacher sequence"
+            );
+        }
+        Ok(ids)
+    }
+}
+
+fn run(
+    engine: &mut Engine,
+    tok: &Tekken,
+    req: &Request,
+    ids: &[u32],
+    stream: bool,
+    mode: Mode,
+    load_s: f64,
+) -> Result<()> {
+    let start = Instant::now();
+    // A teacher already supplies the continuation: follow the greedy target
+    // directly rather than speculating on a different, greedy continuation.
+    let mode = if req.teacher.is_some() {
+        mode.target()
+    } else {
+        mode
+    };
+    let mut chunk = [0; VERIFY];
+    chunk[0] = engine.prefill(ids, mode)?;
+    let first = start.elapsed();
+    let mut generated = Vec::with_capacity(req.max_tokens);
+    let mut reply = Reply::after(ids);
+    let mut count = 1;
+    let (mut proposed, mut accepted, mut rounds) = (0, 0, 0);
+    let mut rejections = [0; VERIFY - 1];
+    let mut depths = [0; VERIFY];
+    'generate: loop {
+        for &next in &chunk[..count] {
+            generated.push(next);
+            let old = reply.text.len();
+            if req.teacher.is_none() {
+                reply.push(next, tok.piece(next)?);
+                if stream && reply.text.len() > old {
+                    print!("{}", &reply.text[old..]);
+                    io::stdout().flush()?;
+                }
+                if next == 2 {
+                    break 'generate;
+                }
+            }
+        }
+        let remaining = req.max_tokens - generated.len();
+        if remaining == 0 {
+            break;
+        }
+        let batch = remaining.min(mode.depth() + 1);
+        let i = generated.len() - 1;
+        if batch == 1 {
+            chunk[0] = engine.next(req.teacher.as_ref().map_or(generated[i], |t| t[i]))?;
+            count = 1;
+        } else {
+            let depth;
+            (count, depth) = engine.verify(generated[i], batch, &mut chunk)?;
+            depths[depth] += 1;
+            rounds += 1;
+            proposed += depth;
+            accepted += count - 1;
+            if count <= depth && chunk[count - 1] != 2 {
+                rejections[count - 1] += 1;
+            }
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let decode = elapsed - first.as_secs_f64();
+    let speed = if generated.len() > 1 && decode > 0.0 {
+        (generated.len() - 1) as f64 / decode
+    } else {
+        0.0
+    };
+    let prompt_rate = ids.len() as f64 / first.as_secs_f64();
+    if stream {
+        println!();
+        eprintln!(
+            "{mode:?} | {} input / {} generated | first token {:.3} s | {prompt_rate:.1} tok/s prefill | {speed:.2} tok/s decode",
+            ids.len(),
+            generated.len(),
+            first.as_secs_f64(),
+        );
+        if reply.thinking {
+            eprintln!("output limit reached during reasoning; increase MAX_TOKENS");
+        }
+    } else {
+        let report = json!({
+            "mode":mode, "load_s":load_s, "prompt_tokens":ids.len(), "token_ids":generated, "text":reply.text,
+            "prompt_tok_s":prompt_rate, "teacher_forced":req.teacher.is_some(),
+            "first_token_s":first.as_secs_f64(), "total_s":elapsed,
+            "proposed":proposed, "accepted":accepted, "rounds":rounds, "rejections":rejections, "depths":depths,
+            "decode_tok_s":speed, "stopped":generated.last()==Some(&2)
+        });
+        println!("{report}");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let dir = PathBuf::from(args.next().context(HELP)?);
+    let cmd = args.next().context(HELP)?;
+    if cmd == "inspect" {
+        let plan = Plan::load(&dir)?;
+        println!(
+            "72 sublayers + MTP, {:.3} GiB checkpoint tensors + Q8 and workspace, {CONTEXT} positions",
+            plan.bytes as f64 / 1073741824.
+        );
+        return Ok(());
+    }
+    let tok = Tekken::load(&dir.join("tekken.json"))?;
+    if cmd == "encode" {
+        let ids = tok.chat(&args.next().context(HELP)?)?;
+        println!("{}", json!(ids));
+        return Ok(());
+    }
+    if cmd == "serve" {
+        let port: u16 = args.next().context(HELP)?.parse()?;
+        ensure!(args.next().is_none() && port != 0 && port != 8888, HELP);
+        let start = Instant::now();
+        let mut engine = Engine::load(&Plan::load(&dir)?)?;
+        eprintln!("Loaded FP4 + MTP in {:.2} s", start.elapsed().as_secs_f64());
+        return server::serve(&tok, &mut engine, port);
+    }
+    let default_mode = match env::var("NANO_MODE") {
+        Ok(m) => serde_json::from_value::<Mode>(m.into()).context("invalid NANO_MODE")?,
+        Err(env::VarError::NotPresent) => Mode::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut loaded = None;
+    let mut submit = |req: Request| -> Result<()> {
+        let ids = req.tokens(&tok)?;
+        if loaded.is_none() {
+            let started = Instant::now();
+            let plan = Plan::load(&dir)?;
+            eprintln!(
+                "Loading {:.3} GiB of checkpoint tensors and preparing Q8…",
+                plan.bytes as f64 / 1073741824.
+            );
+            let engine = Engine::load(&plan)?;
+            let load_s = started.elapsed().as_secs_f64();
+            loaded = Some((engine, load_s));
+            eprintln!("Loaded in {load_s:.2} s");
+        }
+        let (engine, load_s) = loaded.as_mut().unwrap();
+        run(
+            engine,
+            &tok,
+            &req,
+            &ids,
+            cmd == "generate",
+            req.mode.unwrap_or(default_mode),
+            *load_s,
+        )
+    };
+    match cmd.as_str() {
+        "generate" => {
+            let prompt = args.next().context(HELP)?;
+            let max_tokens = args.next().map(|n| n.parse()).transpose()?.unwrap_or(128);
+            ensure!(args.next().is_none(), HELP);
+            submit(Request {
+                mode: None,
+                prompt: Some(prompt),
+                max_tokens,
+                ids: None,
+                teacher: None,
+            })?;
+        }
+        "batch" => {
+            for line in io::stdin().lock().lines() {
+                submit(serde_json::from_str(&line?)?)?;
+            }
+        }
+        _ => bail!(HELP),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_truncation_or_invalid_inputs() {
+        assert!(validate(&[1; 2047], 1).is_ok());
+        assert!(validate(&[1; 2047], 2).is_ok());
+        assert!(validate(&vec![1; 262144], 8192).is_ok());
+        assert!(validate(&vec![1; 262144], 8193).is_err());
+        assert!(validate(&[], 1).is_err());
+        assert!(validate(&[262144], 1).is_err());
+        assert!(validate(&[1], 0).is_err());
+        assert!(validate(&[1], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn raw_prefix_can_end_inside_a_thinking_block() {
+        let mut reply = Reply::after(&[1, 3, 4, 34, 1111]);
+        reply.push(1112, b"private");
+        reply.push(35, b"[/THINK]");
+        reply.push(1113, b"42");
+        assert_eq!(reply.text, "42");
+        assert!(!Reply::after(&[1, 34, 1111, 35]).thinking);
+    }
+
+    #[test]
+    fn decoder_keeps_partial_utf8_and_hides_internal_blocks() {
+        let mut reply = Reply::default();
+        for (id, bytes) in [
+            (34, b"[THINK]".as_slice()),
+            (1000, b"internal"),
+            (35, b"[/THINK]"),
+            (1001, b"\xc3"),
+            (1002, b"\xa9"),
+            (2, b"</s>"),
+        ] {
+            reply.push(id, bytes);
+            assert!(!reply.text.contains('\u{fffd}'));
+        }
+        assert_eq!(reply.text, "é");
+    }
+}

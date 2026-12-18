@@ -1,0 +1,42 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let cuda =
+        PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda-13.0".into()));
+    let build = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-changed=cuda/engine.cu");
+    println!("cargo:rerun-if-changed=cuda/ops.cuh");
+    println!("cargo:rerun-if-changed=cuda/prefill.cuh");
+    println!("cargo:rerun-if-changed=cuda/fp4.cuh");
+    println!("cargo:rerun-if-changed=cuda/q8.cuh");
+    println!("cargo:rerun-if-changed=cuda/low.cuh");
+    println!("cargo:rerun-if-changed=cuda/head.cuh");
+    println!("cargo:rerun-if-changed=cuda/mtp.cuh");
+    println!("cargo:rerun-if-changed=cuda/long.cuh");
+    println!("cargo:rerun-if-changed=cuda/select.cuh");
+    println!("cargo:rerun-if-changed=cuda/sparse.cuh");
+    let status = Command::new(cuda.join("bin/nvcc"))
+        .args([
+            "-std=c++17",
+            "-gencode=arch=compute_121a,code=sm_121a",
+            "--default-stream=per-thread",
+            "-O3",
+            "-Xcompiler",
+            "-fPIC",
+            "--lib",
+            "cuda/engine.cu",
+            "-o",
+        ])
+        .arg(build.join("libnano.a"))
+        .status()
+        .expect("CUDA 13 nvcc required, set CUDA_HOME");
+    assert!(status.success(), "CUDA build failed");
+    println!("cargo:rustc-link-search=native={}", build.display());
+    println!("cargo:rustc-link-search=native={}/lib64", cuda.display());
+    println!("cargo:rustc-link-lib=static=nano");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cublasLt");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+}

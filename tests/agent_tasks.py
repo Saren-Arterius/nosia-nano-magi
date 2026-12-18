@@ -375,11 +375,14 @@ def exchange(api, body, send, turn):
         with send(ROUTES[api], body) as stream:
             events = read_stream(stream, api, turn, start)
         (chat_turn if api == "chat" else responses_turn)(events, turn)
-        if "name" in turn:
-            # TOOL_CALL, at least one name token and ARGS precede the
-            # argument delta. This is a lower bound, not a BPE estimate.
-            minimum = 3 + bool(turn["payload"])
-            require(turn["usage"]["output_tokens"] >= minimum, "invalid_usage")
+        # A tool requires TOOL_CALL, a name and ARGS. Nonempty output
+        # adds at least one token, and every completed strict turn counts EOS.
+        minimum = 3 if "name" in turn else 0
+        minimum += bool(turn["payload"])
+        minimum += turn["finish"] not in ("length", "incomplete")
+        if turn["usage"]["output_tokens"] < minimum:
+            del turn["usage"]
+            raise Failure("invalid_usage")
     except (
         KeyError,
         TypeError,
@@ -818,14 +821,29 @@ class Offline(unittest.TestCase):
 
     def test_tool_control_tokens_are_included_in_usage(self):
         for api in ROUTES:
-            frames = fixture(api, self.lookup, "lookup")
-            if api == "chat":
-                frames[-2]["usage"].update(completion_tokens=1, total_tokens=21)
-            else:
-                frames[-1]["response"]["usage"].update(output_tokens=1, total_tokens=21)
-            row, _ = self.run_script(api, "lookup", frames)
-            self.assertEqual(row["failure"], "invalid_usage")
-            self.assertNotIn("result", row["requests"][0])
+            for index, n in [(0, 1), (0, 4), (1, 1)]:
+                with self.subTest(api=api, index=index, n=n):
+                    turns = [
+                        fixture(api, self.lookup, "lookup"),
+                        fixture(api, self.answer),
+                    ]
+                    frames = turns[index]
+                    if api == "chat":
+                        frames[-2]["usage"].update(
+                            completion_tokens=n, total_tokens=20 + n
+                        )
+                    else:
+                        frames[-1]["response"]["usage"].update(
+                            output_tokens=n, total_tokens=20 + n
+                        )
+                    send = Mock(side_effect=[sse(turn) for turn in turns])
+                    row = evaluate(api, "lookup", self.case, send)
+                    self.assertEqual(row["failure"], "invalid_usage")
+                    self.assertEqual(send.call_count, index + 1)
+                    self.assertNotIn("result", row["requests"][index])
+                    self.assertNotIn("usage", row["requests"][index])
+                    self.assertEqual(row["usage"]["output_tokens"], 8 * index)
+                    self.assertIsNone(summarize([row])["output_tokens_s"])
 
     def test_invalid_calls_never_execute(self):
         for api in ("chat", "responses"):

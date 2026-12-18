@@ -1,5 +1,13 @@
 # Nosia Nano releases
 
+## 7.6.0 — Compatibility and distribution candidate
+
+- Add independently sampled choices, indexed streaming, aggregate usage and
+  atomic admission to Completions and Chat Completions.
+- Check responses to SDK tool requests, history, interrupted streams and
+  selected draft 2020-12 schemas. Accept integral decimal size bounds.
+- Separate hosted ARM64 CPU checks from manual trusted GB10 checks.
+
 ## 7.5.0 — Shared service candidate
 
 - Add reloadable inference and metrics scopes with independent credentials.

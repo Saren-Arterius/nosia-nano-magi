@@ -1,4 +1,4 @@
-# Nosia Nano 7.5.0
+# Nosia Nano 7.6.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -18,8 +18,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.5.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.5.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.6.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.6.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -348,6 +348,27 @@ two simultaneous requests. Each request still uses `n: 1`. The tested
 collector fixes `top_p` at `1`. To try both filters, use the
 [quick start request](#quick-start).
 
+### Multiple choices
+
+Chat Completions and Completions accept `n` from 1 to the smaller of 4 and
+the configured session count. Choice zero uses the original seed. Each
+subsequent choice adds `0x9e3779b97f4a7c15` modulo 2⁶⁴. Greedy choices can
+be identical. Each choice has independent grammar, sampling and stop state.
+Responses remains stateless with a single output.
+
+The server admits all choices together. Each consumes one request and its
+full prompt plus output limit in a scoped client's budget. The sum of the
+output limits must fit one context. Echo and prompt scoring count the input
+length for every choice toward this bound. Buffered logprob limits apply
+to all alternatives combined. A disconnect cancels all remaining choices.
+
+Buffered results are ordered by index. For SSE, group deltas by `index`;
+each choice emits one finish reason. With `stream_options.include_usage`
+the server sends one final usage event before `[DONE]`. Usage counts the
+prompt once and sums all outputs and reasoning. The common cached count
+excludes reuse between choices in the same request. Prometheus measures
+each scheduled choice independently.
+
 ### Agent performance options
 
 The following variables are read at startup and passed through by Compose.
@@ -557,7 +578,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.5.0",
+          "name": "Nosia Nano 7.6.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }

@@ -309,6 +309,42 @@ fn response_schema(format: &Value) -> Result<Option<Value>> {
     }
 }
 
+// Draft 2020-12 allows 2.0 as a count. Only normalize keywords in schema
+// positions; property names, examples, const and enum are user data.
+fn normalize_cardinality(schema: &mut Value, depth: usize) -> Result<()> {
+    ensure!(depth <= 16, "JSON schema too complex or recursive");
+    let Some(fields) = schema.as_object_mut() else {
+        return Ok(());
+    };
+    for (name, value) in fields {
+        let visit = |child: &mut Value| normalize_cardinality(child, depth + 1);
+        match name.as_str() {
+            "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minLength"
+            | "maxLength" => {
+                if let Some(n) = value.as_f64()
+                    && (0.0..=65536.).contains(&n)
+                    && n.fract() == 0.
+                {
+                    *value = Value::from(n as u64);
+                }
+            }
+            "$defs" | "definitions" | "properties" => {
+                if let Some(map) = value.as_object_mut() {
+                    map.values_mut().try_for_each(visit)?;
+                }
+            }
+            "prefixItems" | "anyOf" | "allOf" => {
+                if let Some(children) = value.as_array_mut() {
+                    children.iter_mut().try_for_each(visit)?;
+                }
+            }
+            "items" | "additionalProperties" => visit(value)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // Neither library treats unknown JSON Schema keywords as errors. Check the
 // subset explicitly, including otherwise unused definitions. Charge references
 // against both the depth and node limits to bound cycles and repeated expansion.
@@ -424,7 +460,8 @@ impl JsonParser {
         Ok(cache.insert(key, Arc::new(parser), charge))
     }
 
-    fn build(tok: &Tekken, schema: Value, bytes: usize) -> Result<(Self, usize)> {
+    fn build(tok: &Tekken, mut schema: Value, bytes: usize) -> Result<(Self, usize)> {
+        normalize_cardinality(&mut schema, 0)?;
         let mut fuel = MAX_SCHEMA_NODES;
         let mut patterns = 0;
         check_schema(&schema, &schema, 0, &mut fuel, &mut patterns)?;
@@ -767,6 +804,105 @@ mod tests {
             panic!("expected JSON phase")
         };
         &json.parser.validator
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON and NANO_SCHEMA_SUITE to the draft2020-12 directory from 23.2.0"]
+    fn upstream_draft_2020_12() -> Result<()> {
+        let Some(root) = std::env::var_os("NANO_SCHEMA_SUITE") else {
+            return Ok(());
+        };
+        let mut validator_checks = 0;
+        let mut token_checks = 0;
+        let mut excluded = 0;
+        for keyword in [
+            "type",
+            "const",
+            "enum",
+            "required",
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "minItems",
+            "maxItems",
+            "minProperties",
+            "maxProperties",
+        ] {
+            let data = std::fs::read(Path::new(&root).join(format!("{keyword}.json")))?;
+            let groups: Vec<Value> = serde_json::from_slice(&data)?;
+            for group in groups {
+                let schema = &group["schema"];
+                let cases = group["tests"].as_array().context("missing cases")?;
+                let fmt = format(schema.clone());
+                let compiled = Grammar::compile(&CACHED_TOK, Some(&fmt), None);
+                let g = match compiled {
+                    Ok(Some(g)) => g,
+                    Err(error)
+                        if keyword == "const"
+                            && error.to_string().contains("outside safe range") =>
+                    {
+                        eprintln!(
+                            "unavailable {keyword} group {}: {error}",
+                            group["description"]
+                        );
+                        excluded += cases.len();
+                        continue;
+                    }
+                    _ => bail!("failed to compile {keyword}: {schema}"),
+                };
+                for case in cases {
+                    let value = &case["data"];
+                    let valid = case["valid"].as_bool().context("missing verdict")?;
+                    assert_eq!(
+                        validator(&g).is_valid(value),
+                        valid,
+                        "{keyword}: {schema} {value}"
+                    );
+                    validator_checks += 1;
+                    if keyword == "type" {
+                        // Canonicalize integral decimals to an integer spelling.
+                        let text = match value.as_f64() {
+                            Some(v) if v.fract() == 0.0 => format!("{v:.0}"),
+                            _ => serde_json::to_string(value)?,
+                        };
+                        let mut parser = Grammar::compile(&CACHED_TOK, Some(&fmt), None)?.unwrap();
+                        let accepted = feed(&mut parser, &text)
+                            .and_then(|_| parser.advance(EOS))
+                            .is_ok();
+                        assert_eq!(accepted, valid, "{schema} input {text}");
+                        token_checks += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "Upstream: {validator_checks} validator cases, {token_checks} Tekken cases, {excluded} unsupported"
+        );
+        ensure!(
+            token_checks == 80 && validator_checks == 238 && excluded == 4,
+            "incomplete suite"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn decimal_cardinality_operates_only_on_schema_keywords() -> Result<()> {
+        let value = json!({"minItems":1.5});
+        let fmt = format(json!({"type":"object","properties":{
+            "minLength":{"type":"string","minLength":2.0},
+            "data":{"const":value}
+        },"required":["minLength","data"],"additionalProperties":false}));
+        let mut g = Grammar::compile(&TOK, Some(&fmt), None)?.unwrap();
+        // The generator emits properties in the declared order.
+        feed(&mut g, r#"{"minLength":"ab","data":{"minItems":1.5}}"#)?;
+        g.advance(EOS)?;
+        for bad in [1.5, -1.0, 65537.0] {
+            let fmt = format(json!({"type":"array","maxItems":bad}));
+            assert!(Grammar::compile(&TOK, Some(&fmt), None).is_err());
+        }
+        Ok(())
     }
 
     #[test]

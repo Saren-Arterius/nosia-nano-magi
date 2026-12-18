@@ -285,11 +285,22 @@ def check_schema(choice, case):
     assert case.accepts(value) is True, f"{case.name}: invalid output {value!r}"
 
 
+def standalone(schema, keyword):
+    if not isinstance(schema, dict):
+        return False
+    if (
+        "$schema" in schema
+        and schema["$schema"] != "https://json-schema.org/draft/2020-12/schema"
+    ):
+        raise ValueError("unexpected upstream schema draft")
+    return schema.keys() - {"$schema"} == {keyword}
+
+
 def type_cases(groups):
     cases = []
     for group in groups:
         schema = group["schema"]
-        if not isinstance(schema, dict) or schema.keys() != {"type"}:
+        if not standalone(schema, "type"):
             continue
         kind = schema["type"]
         if not isinstance(kind, str):
@@ -314,7 +325,7 @@ def select_groups(groups):
     for key in ("oneOf", "uniqueItems"):
         for group in groups[key]:
             schema = group["schema"]
-            if isinstance(schema, dict) and schema.keys() == {key} and schema[key]:
+            if standalone(schema, key) and schema[key]:
                 rejected.append((schema, KEYWORD + key))
                 break
         else:
@@ -479,6 +490,18 @@ def self_test(supported, rejected):
         "tests": [{"data": 3.0, "valid": True}, {"data": True, "valid": False}],
     }
     test.assertEqual(len(type_cases([group, {"schema": {"type": ["null"]}}])), 1)
+    declared = {
+        **group,
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "integer",
+        },
+    }
+    test.assertEqual(len(type_cases([declared])), 1)
+    with test.assertRaises(ValueError):
+        type_cases(
+            [{**declared, "schema": {"$schema": "unrecognized", "type": "integer"}}]
+        )
     group["tests"][1]["valid"] = True
     with test.assertRaises(AssertionError):
         type_cases([group])

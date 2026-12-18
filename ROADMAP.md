@@ -51,6 +51,18 @@ loading weights. Live concurrent model and shutdown trials remain pending.
 
 ## 7.6 — Compatibility and distribution
 
+The candidate includes [multiple choices](README.md#multiple-choices).
+Hosted CI runs `bash scripts/check-cpu.sh` and `docker build --target
+cpu-tests .` without GPU access. `scripts/check-gb10.sh` is manual and
+requires a trusted local checkout, `NANO_TRUSTED_GB10=1`, `MODEL_DIR` and
+`NANO_SCHEMA_SUITE` pointing at `tests/draft2020-12` from
+[JSON Schema Test Suite 23.2.0](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/95fe6ca20a90a019f4538f3670b6dd49d91dfdee).
+Use `python3 tests/compatibility.py --self-test --suite "$NANO_SCHEMA_SUITE"`
+for offline fixtures or `uv run --no-project --with 'openai>=2,<3' python
+tests/compatibility.py --live --suite "$NANO_SCHEMA_SUITE"` for an isolated
+server. Generation probes cover a subset of schemas. Live SDK and OpenCode
+tests remain separate from the CPU checks. No response persistence is enabled.
+
 - Support multiple choices (`n > 1`) with independent seeds, SSE indices,
   usage accounting and explicit admission limits.
 - Extend JSON Schema coverage against the upstream conformance suite.

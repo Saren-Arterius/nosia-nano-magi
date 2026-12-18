@@ -1,4 +1,4 @@
-# Nosia Nano 7.8.0
+# Nosia Nano 7.9.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -18,8 +18,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.8.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.8.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.9.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.9.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -580,7 +580,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.8.0",
+          "name": "Nosia Nano 7.9.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -712,6 +712,34 @@ Reports include synthetic challenges, expected answers, local tool results,
 response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
 nonempty argument or answer delta. Missing usage suppresses throughput.
 The client exits 1 if any task fails. Keep failed runs for analysis.
+
+### Four-client endurance
+
+Reserve an isolated GB10 and a loopback server with at least four sessions,
+adaptive prefix checkpoints and sufficient quota. Set `NANO_BASE_URL`,
+`NANO_API_KEY_FILE` and, for separate metrics access, `NANO_METRICS_KEY_FILE`.
+Supply the host PID of the inference process as `GPU_PID` and choose a new
+output directory for every run. Only `--duration` starts traffic.
+
+```sh
+python3 tests/endurance.py --self-test
+python3 tests/endurance.py --duration 120 --smoke --gpu-pid "$GPU_PID" --output short-run
+python3 tests/endurance.py --duration 86400 --gpu-pid "$GPU_PID" --output full-run
+python3 tests/endurance.py --validate full-run
+```
+
+Four clients generate code, prose, tool calls and strict JSON. The prose
+client also submits cold, repeated and edited long prompts. The full run
+reserves 14 min 24 s beyond the first day for gaps between requests, then
+drains outstanding work. Validation requires 24 h of simultaneous requests
+in flight, measured from the intersection of the four clients' intervals.
+It checks prompt reuse and reconciles intermediate and final server counters.
+
+Keep `raw.jsonl` and `report.json` together. The report includes latency
+and first-content percentiles, aggregate throughput, MTP acceptance, peak
+and change in process memory, and measured board joules per generated token.
+Power is device-wide and includes other GPU users. Missing power or memory
+samples prevent qualification. `--smoke` can exercise the collector only.
 
 ## Performance and licensing
 

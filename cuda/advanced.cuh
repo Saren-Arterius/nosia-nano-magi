@@ -1,7 +1,10 @@
 #pragma once
 #include "filter.cuh"
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
 
 namespace advanced {
@@ -26,8 +29,8 @@ namespace detail {
 using sampling::Candidate;
 using sampling::blocks;
 
-// Use row zero of the normal filter scratch. Its keys, in vocabulary order,
-// retain the adjusted model scores even after the stable out-of-place sort.
+// Row zero retains all adjusted scores in vocabulary order for the draw and
+// logprob normalizer. Partial selection borrows row one's keys for candidates.
 struct Scratch {
     sampling::Filters filters;
     uint32_t mask[VOCAB / 32], history[VOCAB];
@@ -90,6 +93,31 @@ __global__ void adjust(Scratch *ws, const float *logits, Options opt, const uint
     best = winner(best);
     if (!threadIdx.x)
         ws->partial[blockIdx.x] = best;
+}
+
+// Anything discarded already has `keep` tokens ahead of it in its own tile.
+// Both radix sorts are stable: load consecutive IDs in blocked order and
+// concatenate tile prefixes in vocabulary order to preserve the ID tiebreak.
+constexpr int max_partial = 64;
+__global__ void tile_candidates(sampling::Filters *f, int keep) {
+    static_assert(SLOTS >= 2 && sampling::tile == 256 * 4 && max_partial <= 256);
+    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
+    __shared__ typename Sort::TempStorage storage;
+    float keys[4];
+    int ids[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int id = blockIdx.x * sampling::tile + 4 * threadIdx.x + j;
+        keys[j] = f->keys[0][id];
+        ids[j] = id;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(keys, ids);
+    int t = threadIdx.x;
+    if (t < keep) {
+        int i = blockIdx.x * keep + t;
+        f->keys[1][i] = keys[0];
+        f->ids[i] = ids[0];
+    }
 }
 
 __global__ void prepare(Scratch *ws, Options opt, bool filtered) {
@@ -195,16 +223,28 @@ __global__ void finish(Scratch *ws, Options opt, bool draw) {
 }
 
 template <typename T, size_t N>
-inline cudaError_t upload(T (&dest)[N], const T *src) {
-    return src ? cudaMemcpy(dest, src, sizeof(dest), cudaMemcpyHostToDevice) : cudaSuccess;
+inline cudaError_t upload(T (&dest)[N], const T *src, uint64_t *upload_ns) {
+    if (!src)
+        return cudaSuccess;
+    using Clock = std::chrono::steady_clock;
+    auto start = upload_ns ? Clock::now() : Clock::time_point{};
+    auto rc = cudaMemcpy(dest, src, sizeof(dest), cudaMemcpyHostToDevice);
+    if (upload_ns) {
+        auto elapsed = Clock::now() - start;
+        *upload_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    }
+    return rc;
 }
 } // namespace detail
 
 // Only scratch and logits are device pointers. The final copy synchronizes
-// the per-thread stream and leaves the original model row intact.
+// the per-thread stream and leaves the original model row intact. upload_ns
+// reports host time spent in this call's mask, bias and history copies only.
 inline const char *select(void *scratch, size_t bytes, const float *logits, Options opt,
                           const uint32_t *mask, const float *bias, const uint32_t *history,
-                          Result *out) {
+                          Result *out, bool partial = false, uint64_t *upload_ns = nullptr) {
+    if (upload_ns)
+        *upload_ns = 0;
     if (!scratch || bytes <= detail::offset || !logits || !out)
         return "invalid advanced sampling buffers";
     if (opt.position < 0 || !std::isfinite(opt.temperature) || opt.temperature < 0 ||
@@ -217,24 +257,33 @@ inline const char *select(void *scratch, size_t bytes, const float *logits, Opti
         opt.top_k = VOCAB;
     auto *ws = static_cast<detail::Scratch *>(scratch);
     cudaError_t rc;
-    if ((rc = detail::upload(ws->mask, mask)) != cudaSuccess ||
-        (rc = detail::upload(ws->bias, bias)) != cudaSuccess ||
-        (rc = detail::upload(ws->history, history)) != cudaSuccess)
+    if ((rc = detail::upload(ws->mask, mask, upload_ns)) != cudaSuccess ||
+        (rc = detail::upload(ws->bias, bias, upload_ns)) != cudaSuccess ||
+        (rc = detail::upload(ws->history, history, upload_ns)) != cudaSuccess)
         return cudaGetErrorString(rc);
 
     bool draw = opt.original < 0 && opt.temperature > 0 && opt.top_k > 1 && opt.top_p > 0;
     bool filtered = draw && (opt.top_k < VOCAB || opt.top_p < 1 || opt.min_p > 0);
     bool rank = filtered || opt.top_n > 0;
+    // Reported alternatives may extend past the sampling cutoff.
+    int keep = std::max(opt.top_k, opt.top_n);
+    bool compact = partial && rank && keep <= detail::max_partial;
     detail::adjust<<<sampling::blocks, 256>>>(ws, logits, opt, mask ? ws->mask : nullptr,
                                               bias ? ws->bias : nullptr,
-                                              history ? ws->history : nullptr, rank);
+                                              history ? ws->history : nullptr, rank && !compact);
     auto &f = ws->filters;
     if (rank) {
+        int count = VOCAB;
+        auto *keys = f.keys[0];
+        if (compact) {
+            detail::tile_candidates<<<sampling::tiles, 256>>>(&f, keep);
+            keys = f.keys[1];
+            count = sampling::tiles * keep;
+        }
         size_t available = bytes - detail::offset;
         auto *temp = static_cast<char *>(scratch) + detail::offset;
-        rc = cub::DeviceRadixSort::SortPairsDescending(temp, available, f.keys[0], f.sorted[0],
-                                                      f.ids, f.ranks[0], VOCAB, 0, 32,
-                                                      cudaStreamPerThread);
+        rc = cub::DeviceRadixSort::SortPairsDescending(
+            temp, available, keys, f.sorted[0], f.ids, f.ranks[0], count, 0, 32, cudaStreamPerThread);
         if (rc != cudaSuccess)
             return cudaGetErrorString(rc);
     }

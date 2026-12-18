@@ -19,8 +19,12 @@ export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$HOME=/builder"
 cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$work/target"
 install -m 755 "$work/target/release/nosia-nano" "$pkg/bin/"
+if ! LC_ALL=C readelf -h "$pkg/bin/nosia-nano" | grep -Eq 'Machine:[[:space:]]+AArch64$'; then
+    echo "Expected an AArch64 ELF executable" >&2
+    exit 1
+fi
 strings "$pkg/bin/nosia-nano" > "$work/strings"
-if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/opencode/' "$work/strings"; then
+if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' "$work/strings"; then
     echo "Unexpected private build path in release executable" >&2
     exit 1
 fi

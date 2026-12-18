@@ -90,11 +90,18 @@ reject "${install[@]}" --model-dir "$tmp/corrupt"
 "${install[@]}" --uninstall
 [[ ! -L $cli && ! -e $cli && -s $FIXTURES/params.json ]]
 
+export HF_HUB_CACHE="$tmp/partial hub"
+partial=$HF_HUB_CACHE/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6
+mkdir -p "$partial"
+cp "$FIXTURES/params.json" "$tmp/params.blob"
+ln -s "$tmp/params.blob" "$partial/params.json"
 "${install[@]}" --download > "$tmp/download.log"
 grep -q 'commercial license' "$tmp/download.log"
 [[ -s $FIXTURES/requests ]]
 model=$("$cli" inspect | sed -n 2p)
 cmp MODEL-LICENSE.md "$model/LICENSE.md"
+rm "$partial/params.json" "$tmp/params.blob"
+cmp "$FIXTURES/params.json" "$model/params.json"
 rm "$FIXTURES/requests"
 "${install[@]}" --offline
 [[ ! -e $FIXTURES/requests ]]

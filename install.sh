@@ -127,6 +127,7 @@ fetch_model() {
     echo "Mistral 5 Ecosystem Open-Weight License: $root/MODEL-LICENSE.md"
     echo "https://huggingface.co/$repo/blob/$revision/LICENSE.md"
     cat "$root/MODEL-LICENSE.md"
+    printf '\n'
     if (( !download )); then
         [[ -t 0 ]] || die 'Non-interactive install: use --download to allow the model download.'
         read -r -p "Download missing weights under $local_model? [y/N] " answer
@@ -139,16 +140,23 @@ fetch_model() {
     install -m 644 "$root/MODEL-LICENSE.md" "$local_model/LICENSE.md"
     while read -r hash name; do
         [[ ! -e $local_model/$name ]] || continue
-        if [[ -s $snapshot/$name ]]; then
-            ln -s -- "$(realpath "$snapshot/$name")" "$local_model/$name"
-            continue
-        fi
         part=$local_model/$name.part
         [[ ! -L $part ]] || die "Unexpected symlink: $part"
-        echo "Downloading $name"
-        curl -q --fail --location --proto '=https' --proto-redir '=https' \
-            --retry 4 --connect-timeout 30 --progress-bar --continue-at - \
-            --output "$part" "https://huggingface.co/$repo/resolve/$revision/$name"
+        if [[ -s $snapshot/$name ]]; then
+            # Keep partial cache hits usable if Hugging Face prunes its blobs.
+            ln -L -- "$snapshot/$name" "$local_model/$name" 2>/dev/null ||
+                {
+                    cp -L --remove-destination --reflink=auto -- "$snapshot/$name" "$local_model/$name.copy"
+                    mv -T -- "$local_model/$name.copy" "$local_model/$name"
+                }
+            continue
+        else
+            [[ ! -e $part || ( -f $part && $(stat -c %h "$part") == 1 ) ]] || die "Unsafe partial file: $part"
+            echo "Downloading $name"
+            curl -q --fail --location --proto '=https' --proto-redir '=https' \
+                --retry 4 --connect-timeout 30 --progress-bar --continue-at - \
+                --output "$part" "https://huggingface.co/$repo/resolve/$revision/$name"
+        fi
         if ! (cd "$local_model" && printf '%s  %s.part\n' "$hash" "$name" | sha256sum --status -c -); then
             rm -f -- "$part"
             die "Checksum failed: $name. Re-run to retry."

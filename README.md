@@ -738,8 +738,10 @@ It checks prompt reuse and reconciles intermediate and final server counters.
 Keep `raw.jsonl` and `report.json` together. The report includes latency
 and first-content percentiles, aggregate throughput, MTP acceptance, peak
 and change in process memory, and measured board joules per generated token.
-Power is device-wide and includes other GPU users. Missing power or memory
-samples prevent qualification. `--smoke` can exercise the collector only.
+Power is device-wide. A full run refuses other GPU processes, and missing
+power or memory samples prevent qualification. `--smoke` can exercise the
+collector on a shared board with an explicit `--gpu-pid`; in that case
+the energy estimate is omitted.
 
 ## Performance and licensing
 

@@ -269,7 +269,7 @@ def consume(stream, agent, start, clock=time.monotonic_ns):
     return row
 
 
-def gpu_sample(rows, power, requested=None):
+def gpu_sample(rows, power, requested=None, *, smoke=False):
     """Attribute single-device power only on an isolated host. Unknown stays null."""
 
     def positive(text, convert):
@@ -282,8 +282,18 @@ def gpu_sample(rows, power, requested=None):
         return None
 
     processes = (rows or "").strip().splitlines()
-    require(len(processes) <= 1, "other GPU processes")
-    pid, _, memory = (rows or "").partition(",")
+    if len(processes) > 1:
+        require(smoke and requested is not None, "other GPU processes")
+        # A shared board can exercise the sampler with an explicit PID,
+        # but attribution of its power to the selected process is invalid.
+        power = None
+        processes = [
+            line
+            for line in processes
+            if positive(line.partition(",")[0], int) == requested
+        ]
+        require(len(processes) == 1, "missing or ambiguous inference PID")
+    pid, _, memory = (processes[0] if processes else "").partition(",")
     pid = positive(pid, int)
     require(not requested or not pid or pid == requested, "unexpected GPU process")
     return {
@@ -726,7 +736,7 @@ def nvidia_smi(query):
 class Server:
     """One direct connection per request, no proxies, redirects or shared sockets."""
 
-    def __init__(self, pid):
+    def __init__(self, pid, *, smoke=False):
         url = urlsplit(os.getenv("NANO_BASE_URL", "http://127.0.0.1:18765/v1"))
         require(
             url.scheme in ("http", "https")
@@ -743,6 +753,7 @@ class Server:
             else http.client.HTTPSConnection
         )
         self.pid = pid
+        self.smoke = smoke
         key = os.getenv("NANO_API_KEY_FILE")
         metrics_key = os.getenv("NANO_METRICS_KEY_FILE", key)
         keys = {
@@ -777,6 +788,7 @@ class Server:
             nvidia_smi("--query-compute-apps=pid,used_memory"),
             nvidia_smi("--query-gpu=power.draw"),
             self.pid,
+            smoke=self.smoke,
         )
         stamp = {"time_ns": time.monotonic_ns(), "utc_ns": time.time_ns()}
         with self.open("/metrics", self.metrics_key) as response:
@@ -875,7 +887,7 @@ def live(args):
     try:
         with raw.open("x") as stream:
             try:
-                server = Server(args.gpu_pid)
+                server = Server(args.gpu_pid, smoke=args.smoke)
                 collect(stream, args.duration, server.request, server.probe)
             except LIVE_ERRORS as exc:
                 print(
@@ -989,6 +1001,15 @@ def self_test():
     for rows in ("17, 700\n99, 123", "99, 123"):
         with test.assertRaises(ValueError):
             gpu_sample(rows, "30", 17)
+    test.assertEqual(
+        gpu_sample("99, 123\n17, 700", "30", 17, smoke=True),
+        {"pid": 17, "mib": 700, "watts": None},
+    )
+    for pid in (None, 42):
+        with test.assertRaises(Invalid):
+            gpu_sample("17, 700\n99, 123", "30", pid, smoke=True)
+    with test.assertRaises(Invalid):
+        gpu_sample("17, 700\n17, 123", "30", 17, smoke=True)
 
     def fixture(seconds=86400, change=None, *, edit_hit=18432, alternating=False):
         stats = dict.fromkeys(METRICS, 0)

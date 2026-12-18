@@ -1,5 +1,70 @@
 # Nosia Nano — DGX Spark measurements
 
+## 8.0 experimental context
+
+The `1m-experimental` image reads the checkpoint metadata without uploading
+weights when run with `/model inspect`. For revision
+`9cd610c3f4de49ebdaed5ca745acee74757713d6` and six snapshots it reports
+these startup estimates, in bytes:
+
+| Sessions | Fixed | Session state | Full K/V + DSA | Margin | Required |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 71,080,113,792 | 407,320,560 | 12,079,595,520 | 4,294,967,296 | 87,861,997,168 |
+| 2 | 71,080,113,792 | 814,641,120 | 24,159,191,040 | 4,294,967,296 | 100,348,913,248 |
+
+These are calculated budgets. Physical cache mappings grow by 90 MiB per
+8,192 rows per session on the tested GB10. `NANO_TRUSTED_GB10=1 bash
+scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with
+synthetic data under Compute Sanitizer. `python3 tests/context.py --self-test`
+checks the report reader without a GPU.
+
+### Full-model comparison
+
+Use an exclusive GB10 with no inference server or other GPU workload. Run
+from one reviewed Git commit. The following three invocations each load the
+checkpoint and perform two long prefills. They run sequentially. `MODEL_DIR`
+must contain the pinned checkpoint. Keep the original logs with the report.
+
+```bash
+set -euo pipefail
+export NANO_TEST_DIR="$(realpath "$MODEL_DIR")" NANO_ISOLATED_GPU=1
+out=$(mktemp -d)
+git diff --exit-code HEAD
+manifest="$PWD/model.sha256"
+(cd "$NANO_TEST_DIR" && sha256sum -c "$manifest") > "$out/weights.log"
+{
+    git rev-parse HEAD
+    rustc --version
+    nvcc --version
+    nvidia-smi --query-gpu=name,uuid,driver_version --format=csv
+} > "$out/environment.log"
+run_context() {
+    cargo test --release --frozen --features "$1" "gpu_tests::$2" -- \
+        --exact --ignored --nocapture --test-threads=1 > "$out/$3.log" 2>&1
+}
+run_context long-context gpu_context_boundary long
+run_context paged-context gpu_matched_512k matched
+run_context paged-context gpu_context_boundary full
+python3 tests/context.py --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
+    > "$out/context.json"
+```
+
+The 512K tests use the same 524,256 input IDs. Both must recover the code
+near the start of the prompt and agree on all 32 generated IDs. The 1M
+test uses 1,048,544 input IDs. Each test checks both MTP streams against
+its own target-only run. The two boundary tests consume the last legal
+position and reject a further step. The paged tests also check the byte
+count after cloning, releasing a session, replaying and resetting the cache.
+
+`load`, `target`, `prefill`, `fork` and `decode` report elapsed seconds,
+peak process MiB from `nvidia-smi`, and minimum host available and swap-free
+KiB from `/proc/meminfo`. The sampler waits 250 ms between reads and takes
+a final sample. Brief spikes may fall between samples. Host and GPU memory
+share the same physical pool on GB10; never add these figures. Decode
+throughput counts 31 intervals per stream, excluding the two first tokens.
+The comparison describes one retrieval case. Broader quality, endurance
+and full-model memory measurements are still pending.
+
 ## 7.4 candidate — qualification protocol
 
 Use the same `tests/performance.py` from this checkout for both servers.

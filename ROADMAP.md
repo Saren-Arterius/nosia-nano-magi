@@ -97,10 +97,12 @@ short runs exercise the collector and validator only.
 
 ## 8.0 — Context and memory architecture
 
-Prototype a 1,048,576-token profile with fewer sessions, paged K/V storage
-and bounded recurrent checkpoints. Measure peak unified memory during model
-load, prefill, speculative decoding and concurrent cache growth. Compare
-retrieval, quality and latency with the 512K profile on the same machine.
+The [experimental 1M profile](README.md#experimental-1m-context) supports
+one or two sessions, paged K/V and DSA storage and at most six recurrent
+checkpoints per session. The [qualification protocol](BENCHMARK.md#80-experimental-context)
+compares retrieval, token IDs, latency and sampled memory peaks during load,
+prefill, prefix copy and speculative decoding with the 512K profile.
+Full-model measurements and long-context quality evaluation remain pending.
 
 Ship 1M only after exact-boundary, out-of-memory recovery, isolation and
 long-context quality checks pass on a single GB10. Keep both existing

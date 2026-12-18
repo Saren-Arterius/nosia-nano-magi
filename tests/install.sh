@@ -73,7 +73,7 @@ grep -qx unrelated "$cli"
 rm "$cli"
 
 "${install[@]}" --offline --model-dir "$FIXTURES"
-"$cli" --version | grep -Fxq 'nosia-nano 7.9.0'
+"$cli" --version | grep -Fxq 'nosia-nano 8.0.0'
 "$cli" generate 'two words' 32 > "$tmp/output"
 printf 'fp4\n%s\ngenerate\ntwo words\n32\n' "$FIXTURES" | diff -u - "$tmp/output"
 "$cli" serve | tail -2 | diff -u <(printf 'serve\n18765\n') -

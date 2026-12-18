@@ -1,5 +1,16 @@
 # Nosia Nano releases
 
+## 8.0.0 — Experimental context candidate
+
+- Add an opt-in `1m-experimental` Docker build and `paged-context` Cargo
+  feature. Keep the 270K native and 512K Docker defaults.
+- Map K/V and DSA storage on demand at stable virtual addresses. Limit this
+  profile to two sessions, check the full budget at startup and release
+  unused suffixes at idle. Export mapped bytes and retired slots.
+- Test CUDA mapping recovery, prefix copies and the final address without
+  weights. Add isolated full-model comparisons and phase memory sampling.
+  The 1M profile still needs hardware and quality qualification.
+
 ## 7.9.0 — Endurance candidate
 
 - Record four concurrent HTTP workloads and periodic server, GPU memory

@@ -161,7 +161,6 @@ fn context_run(limit: usize) -> Result<()> {
     assert_eq!(crate::validate(&ids, length + 1).is_err(), limit == CONTEXT);
     let mut engine = measure("load", || Engine::load_reserved(&Plan::load(&root)?, 2))?;
     let expected = measure("target", || reference(&mut engine, &ids, length))?;
-    eprintln!("context={CONTEXT} limit={limit} target_ids={expected:?}");
     // Consume the final valid token at CONTEXT-1, then ensure the next
     // step fails before touching any address beyond that row.
     engine.next(expected[length - 1])?;
@@ -183,6 +182,7 @@ fn context_run(limit: usize) -> Result<()> {
     assert_eq!(crate::engine::paged_bytes(), 2 * limit * 9 * 640 * 2);
     let mut got = [vec![first], vec![fork]];
     let mut drafts = 0;
+    let mut accepted = 0;
     measure("decode", || {
         while got[0].len() < length {
             let remaining = length - got[0].len();
@@ -193,6 +193,7 @@ fn context_run(limit: usize) -> Result<()> {
             )?;
             assert_eq!(step[0], step[1]);
             drafts += count;
+            accepted += (step[0].len() - 1) * 2;
             for (row, next) in got.iter_mut().zip(step) {
                 row.extend(next);
                 assert_eq!(row, &expected[..row.len()]);
@@ -216,11 +217,24 @@ fn context_run(limit: usize) -> Result<()> {
         reply.push(id, tok.piece(id)?);
     }
     eprintln!(
-        "context={CONTEXT} final_id={} drafts={drafts} answer={:?}",
-        expected[length - 1],
-        reply.text
+        "boundary {}",
+        serde_json::json!({
+            "context": CONTEXT, "limit": limit, "pid": std::process::id(),
+            "prompt_tokens": ids.len(), "sessions": got.len(), "ids": expected,
+            "drafts": drafts, "accepted": accepted, "answer": reply.text
+        })
     );
-    assert!(reply.text.contains("BLUE-48217"));
+    // EOS is masked for the boundary exercise. Allow trailing prose but
+    // require the first answer to give the complete code.
+    assert!(
+        reply
+            .text
+            .trim_start()
+            .strip_prefix("BLUE-48217")
+            .is_some_and(
+                |tail| !tail.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            )
+    );
     Ok(())
 }
 

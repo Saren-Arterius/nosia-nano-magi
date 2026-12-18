@@ -1,12 +1,13 @@
-# Nosia Nano 7.9.0
+# Nosia Nano 8.0.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
 OpenAI-compatible API and a CLI. It supports streamed function calls,
 [structured output](#structured-output), [CUDA sampling](#temperature-and-seeds) and two
-context profiles: 270,336 tokens with up to eight sessions for the standard
+established context profiles: 270,336 tokens with up to eight sessions for the standard
 native build, or [524,288 tokens with up to four sessions](#512k-context)
-by default in Docker.
+by default in Docker. The [experimental 1M profile](#experimental-1m-context)
+requires a separate build and an isolated GB10 for qualification.
 Choose a native executable or [Docker Compose](#docker-compose). Neither
 runtime requires Python, PyTorch or vLLM.
 
@@ -18,8 +19,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.9.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.9.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-8.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-8.0.0-source.tar.gz` — all three build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -179,6 +180,35 @@ prompt, chat template, tool definitions and requested output. For example,
 reserving 8,192 output tokens leaves 516,096 input tokens in the 512K build.
 HTTP requests are limited to 16 MiB. For large inputs use HTTP or `batch`
 with token IDs; CLI text prompts are limited to 64 KiB.
+
+### Experimental 1M context
+
+The `paged-context` build permits 1,048,576 tokens including output, with
+`NANO_SESSIONS=1` or `2` (default 2). It needs a GB10 driver with CUDA virtual
+memory management. Build it from source with `cargo build --release --frozen
+--features paged-context`, separately from `long-context`, or use Docker:
+
+```bash
+NANO_PROFILE=1m-experimental docker compose build nano
+MODEL_DIR="$MODEL_DIR" bash tests/paged.sh
+```
+
+The smoke test checks Compose, inspects the local checkpoint metadata and
+rejects three sessions before loading weights. It leaves the running API
+alone. See [the qualification protocol](BENCHMARK.md#80-experimental-context)
+before running inference. Keep production on a previously qualified build.
+
+Each session reserves a fixed 11.25 GiB virtual address range. K/V and DSA
+storage grows in blocks of 8,192 positions on the GB10. At idle, Nano frees
+complete blocks beyond the saved prompt. The startup check still budgets for
+full occupancy. `inspect` prints a JSON estimate for each session count.
+Other processes may allocate memory later, so admission cannot guarantee
+that every future allocation will succeed.
+
+If a failed request leaves unusable mappings, Nano resets that session.
+Failed cleanup is retried once before retiring the slot. When all sessions
+are retired, `/ready` and generation return HTTP 503. Check the memory and
+driver logs before restarting the experimental server.
 
 ## CLI and API
 
@@ -535,6 +565,7 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
 | `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled` | Process settings, 0 or 1. |
 | `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
+| `nosia_paged_cache_mapped_bytes`, `nosia_paged_cache_retired_sessions` | Physical cache mappings in bytes and slots withdrawn after cleanup failure. Experimental 1M build only. |
 
 Optional integration check: on an idle loopback server, set `NANO_BASE_URL`
 and `NANO_API_KEY_FILE` as below, then run
@@ -580,7 +611,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.9.0",
+          "name": "Nosia Nano 8.0.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }

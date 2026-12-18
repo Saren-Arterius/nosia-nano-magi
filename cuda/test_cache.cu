@@ -26,7 +26,7 @@ int main() {
     constexpr int n = 5 * WINDOW + 5;
     assert(!cudaSetDevice(0));
     assert(!cudaFree(nullptr));
-    assert(nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false));
+    assert(nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false));
     assert(e->session_limit == 2);
     static_assert(SELECT_BYTES < (1200ULL << 20));
     static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);

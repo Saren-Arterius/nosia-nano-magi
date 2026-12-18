@@ -12,9 +12,11 @@ export NANO_SCHEMA_SUITE="${NANO_SCHEMA_SUITE:?point to JSON Schema Test Suite 2
 cargo fmt --all -- --check
 cargo clippy --frozen --all-targets -- -D warnings
 cargo clippy --frozen --all-targets --features long-context -- -D warnings
+cargo clippy --frozen --all-targets --features paged-context -- -D warnings
 bash scripts/check-cpu.sh
 bash check.sh
 cargo test --frozen --features long-context -- --include-ignored --skip gpu_tests::
+cargo test --frozen --features paged-context -- --include-ignored --skip gpu_tests::
 for test in test_filter test_advanced test_pairs test_cache test_prompt; do
     nvcc -DNANO_LONG_CONTEXT -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 \
         --default-stream=per-thread "cuda/$test.cu" -lcublas -lcublasLt -o "target/${test}_long"
@@ -24,3 +26,4 @@ for test in test_filter test_advanced test_pairs test_cache test_prompt; do
         compute-sanitizer --tool "$tool" --error-exitcode 42 "target/${test}_long" "${args[@]}"
     done
 done
+bash scripts/check-paged.sh

@@ -26,6 +26,11 @@ RUN --network=none case "$PROFILE" in \
 FROM build AS cpu-tests
 COPY test_sessions.py ./
 RUN --network=none cargo test --frozen && cargo test --frozen --features long-context
+# Only the VMM profile links the driver directly. Allow the loader to find
+# the toolkit stub in this test stage; the runtime uses the NVIDIA driver.
+RUN --network=none mkdir /test-driver && \
+    ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" /test-driver/libcuda.so.1 && \
+    LD_LIBRARY_PATH="/test-driver:${LD_LIBRARY_PATH}" cargo test --frozen --features paged-context
 
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
 ARG PROFILE=512k

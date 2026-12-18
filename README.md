@@ -1,4 +1,4 @@
-# Nosia Nano 7.6.0
+# Nosia Nano 7.7.0
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -18,8 +18,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.6.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.6.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-7.7.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-7.7.0-source.tar.gz` — both build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -580,7 +580,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.6.0",
+          "name": "Nosia Nano 7.7.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -692,6 +692,12 @@ Rust documentation, GNU tar, gzip and binutils installed. It creates both
 archives and a checksum list in `dist/`.
 
 ## Performance and licensing
+
+The [SparkModelBench instructions](tests/sparkmodelbench.md) cover the
+seven benchmark lanes, the pinned runner and offline receipt validation.
+Use a new directory per run. Only `--live` contacts a server and runs the
+upstream benchmark, which executes model-generated programs in containers.
+The offline self-test uses synthetic data.
 
 With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the 7.2.2 Docker 512K
 server decoded **67.18 tokens/s** for one stream and **96.98 tokens/s**

@@ -1,5 +1,12 @@
 # Nosia Nano releases
 
+## 7.7.0 — Benchmark candidate
+
+- Prepare, collect and validate one candidate run of all seven SparkModelBench
+  lanes. Bind the run to the commit, model, profile and sampling parameters.
+- Check timing, transcripts, benchmark summaries and checksums offline.
+  Keep incorrect answers and timeouts visible. A new measured score is pending.
+
 ## 7.6.0 — Compatibility and distribution candidate
 
 - Add independently sampled choices, indexed streaming, aggregate usage and

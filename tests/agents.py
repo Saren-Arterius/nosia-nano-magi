@@ -19,6 +19,7 @@ FLAGS = {
     "pairs": "nosia_constrained_mtp_enabled",
     "fast-top-k": "nosia_fast_top_k_enabled",
     "fused-prefill": "nosia_fused_prefill_enabled",
+    "native-expert": "nosia_native_expert_enabled",
 }
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
@@ -111,9 +112,11 @@ def sample(job):
 def run(mode, repeats):
     assert urlparse(BASE).hostname in ("127.0.0.1", "localhost", "::1")
     initial = metrics()
-    assert initial["nosia_grammar_cache_mib"] == (32 if mode == "cache" else 0)
+    cached = mode in {"cache", "combined"}
+    assert initial["nosia_grammar_cache_mib"] == (32 if cached else 0)
     for key, name in FLAGS.items():
-        assert initial[name] == (mode == key), f"unexpected {key} setting"
+        enabled = mode == key or (mode == "combined" and key != "parallel")
+        assert initial[name] == enabled, f"unexpected {key} setting"
     assert initial["nosia_sessions"] >= 4
     cases = {}
     reports = {}
@@ -142,7 +145,7 @@ def run(mode, repeats):
             assert delta["vllm:time_to_first_token_seconds_count"] == total
             assert delta["nosia_grammar_mask_seconds_count"] > 0
             assert delta["nosia_cuda_upload_seconds_count"] > 0
-            if mode == "cache":
+            if cached:
                 assert delta["nosia_grammar_compile_seconds_count"] == 0
                 assert delta["nosia_grammar_cache_hits_total"] == total
             else:
@@ -150,7 +153,7 @@ def run(mode, repeats):
                 assert delta["nosia_grammar_cache_hits_total"] == 0
             proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
             accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
-            assert (proposed > 0) == (mode == "pairs")
+            assert (proposed > 0) == (mode in {"pairs", "combined"})
             times = {
                 name: {
                     "ms": delta[key + "_sum"] * 1000,
@@ -255,7 +258,7 @@ if __name__ == "__main__":
     group.add_argument(
         "--compare", nargs=2, type=Path, metavar=("REFERENCE", "CANDIDATE")
     )
-    group.add_argument("--mode", choices=["reference", "cache", *FLAGS])
+    group.add_argument("--mode", choices=["reference", "cache", "combined", *FLAGS])
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repeats", type=int, default=7)
     args = parser.parse_args()

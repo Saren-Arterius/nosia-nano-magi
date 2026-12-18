@@ -6,6 +6,7 @@ TTFT measures the first nonempty argument or answer delta, excluding headers.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -374,6 +375,11 @@ def exchange(api, body, send, turn):
         with send(ROUTES[api], body) as stream:
             events = read_stream(stream, api, turn, start)
         (chat_turn if api == "chat" else responses_turn)(events, turn)
+        if "name" in turn:
+            # TOOL_CALL, at least one name token and ARGS precede the
+            # argument delta. This is a lower bound, not a BPE estimate.
+            minimum = 3 + bool(turn["payload"])
+            require(turn["usage"]["output_tokens"] >= minimum, "invalid_usage")
     except (
         KeyError,
         TypeError,
@@ -420,6 +426,7 @@ def evaluate(api, task, case, send):
     prompt, tools, steps, expected = scenario(task, case)
     history = [{"role": "user", "content": prompt}]
     used_calls = set()
+    fragment = None
     row = {
         "api": api,
         "task": task,
@@ -449,6 +456,7 @@ def evaluate(api, task, case, send):
                 require(
                     turn.get("name") == "lookup" and turn["payload"], "missing_fragment"
                 )
+                fragment = turn["payload"]
             elif cut:
                 raise Failure("truncated")
             elif phase == "answer":
@@ -459,12 +467,31 @@ def evaluate(api, task, case, send):
                 require(turn["name"] == phase, "wrong_tool")
                 require(turn["call_id"] not in used_calls, "duplicate_call_id")
                 verify(turn["payload"], tools[phase][0], "arguments")
+                if fragment is not None:
+                    # The retry uses the same history and greedy decoding.
+                    # Require actual JSON from the truncated turn to match.
+                    require(
+                        fragment.lstrip().startswith("{")
+                        and turn["payload"].startswith(fragment),
+                        "inconsistent_retry",
+                    )
                 # Only a complete, validated call can release a mock result.
                 used_calls.add(turn["call_id"])
                 turn["result"] = tools[phase][1]
                 replay(api, turn, history)
     except Failure as exc:
         row["failure"] = str(exc)
+    # Keep wire identifiers and generated content local to the exchange.
+    # Only the closed fixture table supplies names and recorded tool results.
+    for turn in row["requests"]:
+        turn.pop("id", None)
+        turn.pop("call_id", None)
+        if turn.get("name") not in tools:
+            turn.pop("name", None)
+        if "payload" in turn:
+            raw = turn.pop("payload").encode("utf-8", "surrogatepass")
+            turn["payload_sha256"] = hashlib.sha256(raw).hexdigest()
+            turn["payload_bytes"] = len(raw)
     row.update(
         success=row["failure"] is None,
         end_to_end_ms=elapsed(start),
@@ -755,6 +782,50 @@ class Offline(unittest.TestCase):
                 self.assertEqual(requests[0].pop(limit), 8)
                 self.assertGreater(requests[1].pop(limit), 8)
                 self.assertEqual(requests[0], requests[1])
+
+    def test_recovery_requires_matching_argument_prefix(self):
+        for api in ROUTES:
+            for fragment in ('{"order_id":"O-42', "not JSON", "  "):
+                row, _ = self.run_script(
+                    api,
+                    "recovery",
+                    fixture(api, fragment, "lookup", cut=True),
+                    fixture(api, self.lookup, "lookup"),
+                )
+                self.assertEqual(row["failure"], "inconsistent_retry")
+                self.assertNotIn("result", row["requests"][-1])
+
+    def test_never_records_arbitrary_model_output(self):
+        for api in ROUTES:
+            secret = "output_sentinel_8501"
+            for frames in (
+                [fixture(api, secret, "lookup")],
+                [fixture(api, self.lookup, secret)],
+                [fixture(api, self.lookup, "lookup"), fixture(api, secret)],
+            ):
+                row, _ = self.run_script(api, "lookup", *frames)
+                self.assertFalse(row["success"])
+                self.assertNotIn(secret, json.dumps(row))
+            row, _ = self.run_script(
+                api,
+                "lookup",
+                fixture(api, self.lookup, "lookup"),
+                fixture(api, self.answer),
+            )
+            for turn in row["requests"]:
+                self.assertFalse({"id", "call_id", "payload"}.intersection(turn))
+                self.assertRegex(turn["payload_sha256"], r"^[a-f0-9]{64}$")
+
+    def test_tool_control_tokens_are_included_in_usage(self):
+        for api in ROUTES:
+            frames = fixture(api, self.lookup, "lookup")
+            if api == "chat":
+                frames[-2]["usage"].update(completion_tokens=1, total_tokens=21)
+            else:
+                frames[-1]["response"]["usage"].update(output_tokens=1, total_tokens=21)
+            row, _ = self.run_script(api, "lookup", frames)
+            self.assertEqual(row["failure"], "invalid_usage")
+            self.assertNotIn("result", row["requests"][0])
 
     def test_invalid_calls_never_execute(self):
         for api in ("chat", "responses"):

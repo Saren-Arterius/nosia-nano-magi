@@ -8,9 +8,12 @@
 Live only: set NANO_BASE_URL (default http://127.0.0.1:18765/v1) and
 NANO_API_KEY_FILE as in nano_http.py. Use NANO_METRICS_KEY_FILE for a
 separate metrics credential. Reserve the host and four sessions first.
-The output directory must be new. Durations are seconds; allow in-flight
-requests to drain. Smoke reports never qualify. Inspect raw.jsonl for
-monotonic ns timestamps (sample UTC anchors), usage and output hashes.
+The output directory must be new. Durations are seconds of four-way request
+overlap. Allow 1% extra wall time (14m24s per day) plus the final drain.
+Within the shared span, simultaneous pauses count once; more than 1% of the
+requested duration paused disqualifies the run. Smoke reports never qualify.
+Inspect raw.jsonl for monotonic ns timestamps (sample UTC anchors), usage
+and output hashes.
 
 TTFT starts before POST and excludes empty deltas and tool headers.
 Per-request throughput includes prefill through [DONE]. Percentiles are
@@ -29,7 +32,7 @@ import secrets
 import subprocess
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,10 +42,14 @@ from urllib.parse import urlsplit
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 AGENTS = ("code", "prose", "tool", "schema")
 NS = 1_000_000_000
+PAUSE_NS_PER_SECOND = NS // 100
 DAY = 86400
 TIMEOUT = 180
 LIMIT = 128
 INTERVAL = 5
+BLOCK = 2048  # scheduler::Prompt::hit
+MAX_DRAFTS = 5  # engine::VERIFY - 1
+WORK = ("completed", "computed", "prompt_tokens", "cached_tokens", "completion_tokens")
 SAMPLING = {"seed": 42, "temperature": 0, "max_tokens": LIMIT}
 INPUT_ERRORS = (
     ValueError,
@@ -316,6 +323,7 @@ class Totals:
         for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
             self.counts[key] += row[key]
         self.counts["full_hits"] += row["cached_tokens"] == row["prompt_tokens"]
+        self.counts["partial_hits"] += 0 < row["cached_tokens"] < row["prompt_tokens"]
         latency = row["end_ns"] - row["start_ns"]
         self.ttft.add(row["ttft_ns"] / 1e6)
         self.latency.add(latency / 1e6)
@@ -385,6 +393,16 @@ class Resources:
             require(pid and count(mib), "invalid process memory")
             self.peak = max(self.peak, mib)
         if before:
+            # The scheduler accounts for a speculative batch just before
+            # emitting at least one token per row. A scrape can split that
+            # batch, leaving up to one unreported step per running request.
+            stats = row["stats"]
+            drafts = stats["drafted"] - before["stats"]["drafted"]
+            generated = (
+                stats["completion_tokens"] - before["stats"]["completion_tokens"]
+            )
+            if drafts > MAX_DRAFTS * (generated + stats["running"]):
+                self.missing.add("intermediate counter: drafted")
             delta = timestamp - before["time_ns"]
             require(0 < delta <= 12 * NS and utc > before["utc_ns"], "sample gap")
             require(
@@ -445,6 +463,9 @@ def check_request(row, expected, last):
     check_reply(agent, row)
     if mode in ("fresh", "replay", "edited"):
         require(row["prompt_tokens"] >= 32768, "short long-context request")
+    # Only an exact replay can use the final, possibly unaligned checkpoint.
+    if row["cached_tokens"] < row["prompt_tokens"]:
+        require(row["cached_tokens"] % BLOCK == 0, "unaligned partial cache hit")
     if mode == "edited":
         require(row["cached_tokens"] < row["prompt_tokens"], "missing edit")
     elif mode != "replay":
@@ -480,10 +501,84 @@ def raw_lines(stream):
     return iter(lambda: stream.readline(8193), b"")
 
 
+class Timeline:
+    """Merge disjoint per-client intervals and compare work at each scrape."""
+
+    def __init__(self, resources):
+        self.resources = resources
+        self.pending = {agent: deque() for agent in AGENTS}
+        self.samples = deque()
+        self.finished = Counter()
+        self.checked = 0
+        self.concurrent = 0
+
+    def add(self, row, last):
+        queue = self.samples if row["type"] == "sample" else self.pending[row["agent"]]
+        # A long prefill can finish after many short calls. Never silently
+        # discard records or buffer a whole run on malformed input.
+        require(len(queue) < 4096, "excessive timeline backlog")
+        queue.append(row)
+        if len(last) == len(AGENTS):
+            self.compare_until(min(last.values()))
+
+    @staticmethod
+    def record(counts, row):
+        counts["completed"] += 1
+        counts["computed"] += row["prompt_tokens"] - row["cached_tokens"]
+        for key in ("prompt_tokens", "cached_tokens", "completion_tokens"):
+            counts[key] += row[key]
+
+    def retire_before(self, stamp):
+        while True:
+            heads = [q[0] for q in self.pending.values() if q]
+            first_done = min(heads, key=lambda r: r["end_ns"], default=None)
+            if first_done is None or first_done["end_ns"] >= stamp:
+                return
+            if len(heads) == len(AGENTS):
+                start = max(r["start_ns"] for r in heads)
+                self.concurrent += max(0, first_done["end_ns"] - start)
+            # The earliest finisher cannot intersect any later interval.
+            self.record(self.finished, first_done)
+            self.pending[first_done["agent"]].popleft()
+
+    def compare_until(self, through):
+        # time_ns precedes GET /metrics. The next probe (at most 12 s
+        # later) bounds the response, even if request rows overtook it.
+        # Wait for each agent to cover that boundary, or for the final drain.
+        first = self.resources.first
+        while len(self.samples) > 1 and self.samples[1]["time_ns"] < through:
+            sample = self.samples.popleft()
+            if sample is first:
+                continue
+            self.retire_before(sample["time_ns"])
+            # Work ending before the GET must be visible. Prefill, cache and
+            # decode can already include unfinished calls, at most four at
+            # once. Only credit actual requests started by the next probe.
+            possible = self.finished.copy()
+            for queue in self.pending.values():
+                for row in queue:
+                    if row["start_ns"] > self.samples[0]["time_ns"]:
+                        break
+                    self.record(possible, row)
+            stats = sample["stats"]
+            possible["completed"] -= stats["running"] + stats["waiting"]
+            for key in WORK:
+                delta = stats[key] - first["stats"][key]
+                if not self.finished[key] <= delta <= possible[key]:
+                    self.resources.missing.add(f"intermediate counter: {key}")
+            self.checked += 1
+
+    def finish(self):
+        self.compare_until(math.inf)
+        self.retire_before(math.inf)
+        return self.concurrent
+
+
 def summarize(lines):
     """Rebuild the entire gate from raw JSONL in bounded memory."""
     checksum = hashlib.sha256()
     resources = Resources()
+    timeline = Timeline(resources)
     total, groups = Totals(), defaultdict(Totals)
     first, last, indices, lengths = {}, {}, Counter(), {}
     header = prior = None
@@ -511,6 +606,7 @@ def summarize(lines):
         require(row.keys() == RECORDS.get(kind), "failure or malformed record")
         if kind == "sample":
             resources.add(row)
+            timeline.add(row, last)
         elif kind == "request":
             require(resources.first, "missing initial resources")
             agent = row["agent"]
@@ -518,12 +614,18 @@ def summarize(lines):
             mode = "fresh" if row["mode"] == "replay" else row["mode"]
             tokens = row["prompt_tokens"]
             require(lengths.setdefault(mode, tokens) == tokens, "prompt length changed")
+            if mode == "edited":
+                require(
+                    row["cached_tokens"] < lengths["fresh"],
+                    "edit hit reaches end of source prompt",
+                )
             require(
                 tokens + LIMIT <= resources.first["stats"]["context"], "over context"
             )
             indices[agent] += 1
             first.setdefault(agent, row["start_ns"])
             last[agent] = row["end_ns"]
+            timeline.add(row, last)
             total.add(row)
             groups[row["mode"]].add(row)
         else:
@@ -533,11 +635,18 @@ def summarize(lines):
         prior = kind
     require(prior == "end" and set(indices) == set(AGENTS), "incomplete run")
     require(max(first.values()) - min(first.values()) <= 2 * NS, "staggered agents")
-    concurrent = min(last.values()) - max(first.values())
+    span = min(last.values()) - max(first.values())
+    budget = duration * PAUSE_NS_PER_SECOND
     require(
-        duration * NS <= concurrent <= (duration + TIMEOUT + 2) * NS,
-        "insufficient concurrent time",
+        duration * NS <= span <= (duration + TIMEOUT + 2) * NS + budget,
+        "invalid shared span",
     )
+    concurrent = timeline.finish()
+    paused = span - concurrent
+    if concurrent < duration * NS:
+        resources.missing.add("insufficient concurrent time")
+    if paused > budget:
+        resources.missing.add("excessive client pauses")
     require(
         0 <= min(first.values()) - resources.first["time_ns"] <= 12 * NS, "late start"
     )
@@ -547,6 +656,9 @@ def summarize(lines):
     readings = resources.summary(total.counts)
     if groups.keys() != PROMPTS.keys() or not groups["replay"].counts["full_hits"]:
         resources.missing.add("long prompt cycle with cache hit")
+    # Other sessions may evict a bank between calls, so allow individual misses.
+    if "edited" not in groups or not groups["edited"].counts["partial_hits"]:
+        resources.missing.add("edited prompt cache hit")
     status = "incomplete" if resources.missing else "passed"
     elapsed = (max(last.values()) - min(first.values())) / NS
     return {
@@ -554,8 +666,12 @@ def summarize(lines):
         "missing": sorted(resources.missing),
         "raw_sha256": checksum.hexdigest(),
         "run": header,
+        "shared_span_seconds": span / NS,
         "concurrent_seconds": concurrent / NS,
+        "paused_seconds": paused / NS,
+        "pause_budget_seconds": budget / NS,
         "elapsed_seconds": elapsed,
+        "intermediate_samples_checked": timeline.checked,
         "agents": dict(indices),
         "errors": 0,
         "total": total.summary(),
@@ -641,9 +757,7 @@ class Server:
             conn.close()
 
     def request(self, agent, body, start):
-        with self.open(
-            "/v1/chat/completions", self.api_key, json.dumps(body).encode()
-        ) as stream:
+        with self.open("/v1/chat/completions", self.api_key, body) as stream:
             require(
                 stream.headers.get_content_type() == "text/event-stream", "expected SSE"
             )
@@ -664,6 +778,9 @@ class Server:
 
 def collect(stream, duration, request, probe, clock=time.monotonic_ns):
     run_id = secrets.token_hex(16)
+    # Reserve the entire pause budget before draining any client. Only the
+    # measured intersection qualifies, even when the wall deadline was met.
+    span = duration * (NS + PAUSE_NS_PER_SECOND)
     lock, stop = Lock(), Event()
     issued = 0
     starts = {}
@@ -690,7 +807,7 @@ def collect(stream, duration, request, probe, clock=time.monotonic_ns):
         ready.wait()
         index, last = 0, None
         while not stop.is_set():
-            body = payload(agent, index, run_id)
+            body = json.dumps(payload(agent, index, run_id)).encode()
             with lock:
                 issued += 1
                 start = clock()
@@ -706,12 +823,8 @@ def collect(stream, duration, request, probe, clock=time.monotonic_ns):
                 raise Invalid(f"{agent} request {index}: {diagnostic(exc)}") from None
             write("request", **row)
             last = row["end_ns"]
-            # Start the shared duration at the last client's first POST.
             with lock:
-                if (
-                    len(starts) == len(AGENTS)
-                    and last >= max(starts.values()) + duration * NS
-                ):
+                if len(starts) == len(AGENTS) and last >= max(starts.values()) + span:
                     return
             index += 1
 
@@ -775,6 +888,7 @@ def live(args):
 def self_test():
     """Entirely synthetic; never load credentials, open sockets or run nvidia-smi."""
     from io import BytesIO, StringIO
+    from threading import local
     from unittest import TestCase
 
     test = TestCase()
@@ -867,7 +981,7 @@ def self_test():
         with test.assertRaises(ValueError):
             gpu_sample(rows, "30", 17)
 
-    def fixture(seconds=86400, change=None):
+    def fixture(seconds=86400, change=None, *, edit_hit=18432, alternating=False):
         stats = dict.fromkeys(METRICS, 0)
         stats.update(sessions=4, context=524288)
 
@@ -889,39 +1003,54 @@ def self_test():
             max_tokens=128,
             prompt_sha256={k: digest(v) for k, v in PROMPTS.items()},
         )
-        for sec in range(0, seconds + 1, 10):
+
+        def entry(agent, index, start, end):
+            mode = workload(agent, index)
+            tokens = 40000 if mode in ("fresh", "replay", "edited") else 40
+            hit = {"replay": tokens, "edited": edit_hit}.get(mode, 0)
+            stats["completed"] += 1
+            stats["prompt_tokens"] += tokens
+            stats["computed"] += tokens - hit
+            stats["cached_tokens"] += hit
+            stats["completion_tokens"] += 12
+            stats["drafted"] += 6
+            stats["accepted"] += 3
+            return line(
+                "request",
+                agent=agent,
+                index=index,
+                mode=mode,
+                **{
+                    **row,
+                    "start_ns": start * NS,
+                    "end_ns": end * NS,
+                    "ttft_ns": NS,
+                    "prompt_tokens": tokens,
+                    "cached_tokens": hit,
+                    "finish": "tool_calls" if agent == "tool" else "stop",
+                },
+            )
+
+        for sec in range(0, seconds + 1, 1 if alternating else 10):
+            if alternating and sec >= 6:
+                # After the first six seconds only one of these two clients
+                # is active. Both drain at the end, sharing the final second.
+                agent = "schema" if sec % 2 else "code"
+                if sec != seconds - 1:
+                    yield entry(agent, (sec - 6) // 2, 0 if sec < 8 else sec - 1, sec)
+                if sec == seconds:
+                    yield entry("schema", (sec - 7) // 2, sec - 2, sec)
             if sec and sec % 120 == 0:
-                index = sec // 120 - 1
-                for agent in ("code", "prose", "tool", "schema"):
-                    mode = workload(agent, index)
-                    tokens = 40000 if mode in ("fresh", "replay", "edited") else 40
-                    hit = {"replay": tokens, "edited": 20480}.get(mode, 0)
-                    stats["completed"] += 1
-                    stats["prompt_tokens"] += tokens
-                    stats["computed"] += tokens - hit
-                    stats["cached_tokens"] += hit
-                    stats["completion_tokens"] += 12
-                    stats["drafted"] += 6
-                    stats["accepted"] += 3
-                    yield line(
-                        "request",
-                        agent=agent,
-                        index=index,
-                        mode=mode,
-                        **{
-                            **row,
-                            "start_ns": (sec - 120) * NS,
-                            "end_ns": sec * NS,
-                            "ttft_ns": NS,
-                            "prompt_tokens": tokens,
-                            "cached_tokens": hit,
-                            "finish": "tool_calls" if agent == "tool" else "stop",
-                        },
-                    )
+                for agent in ("prose", "tool") if alternating else AGENTS:
+                    yield entry(agent, sec // 120 - 1, sec - 120, sec)
+            if sec % 10 and sec != 5:
+                continue
             stats["running"] = 4 if 0 < sec < seconds else 0
+            if alternating and 6 < sec < seconds:
+                stats["running"] = 3
             yield line(
                 "sample",
-                stats=stats,
+                stats=stats.copy(),
                 time_ns=sec * NS,
                 utc_ns=(1_800_000_000 + sec) * NS,
                 mib=90000 + sec,
@@ -943,6 +1072,121 @@ def self_test():
         report["run"]["prompt_sha256"]["fresh"], digest(fresh["messages"][0]["content"])
     )
     test.assertEqual(report.get("max_running"), 4)
+    with test.assertRaisesRegex(Invalid, "unaligned"):
+        summarize(fixture(480, edit_hit=39999))
+
+    def partial_replay(event):
+        if event.get("mode") == "replay":
+            event["cached_tokens"] = 39999
+
+    with test.assertRaisesRegex(Invalid, "unaligned"):
+        summarize(fixture(480, partial_replay))
+
+    def beyond_source(event):
+        if event.get("mode") == "edited":
+            event.update(prompt_tokens=45000, cached_tokens=40960)
+        if event.get("time_ns") == 480 * NS:
+            stats = event["stats"]
+            stats["prompt_tokens"] += 5000
+            stats["cached_tokens"] += 40960 - 18432
+            stats["computed"] = stats["prompt_tokens"] - stats["cached_tokens"]
+
+    with test.assertRaisesRegex(Invalid, "source prompt"):
+        summarize(fixture(480, beyond_source))
+    cold_edits = summarize(fixture(edit_hit=0))
+    test.assertEqual(cold_edits["status"], "incomplete")
+    test.assertIn("edited prompt cache hit", cold_edits["missing"])
+    test.assertEqual(report["workloads"]["edited"]["partial_hits"], 180)
+    test.assertEqual(report["workloads"]["replay"]["full_hits"], 180)
+    alternating = summarize(fixture(alternating=True))
+    test.assertEqual(alternating["status"], "incomplete")
+    test.assertEqual(alternating["concurrent_seconds"], 7)
+    test.assertEqual(alternating["paused_seconds"], 86393)
+    test.assertIn("insufficient concurrent time", alternating["missing"])
+    test.assertIn("excessive client pauses", alternating["missing"])
+
+    def gaps(event):
+        if event["type"] == "run":
+            event["duration"] = DAY
+        if event.get("index") == 1 and event["agent"] in ("code", "schema"):
+            event["start_ns"] += NS
+
+    short_overlap = summarize(fixture(change=gaps))
+    test.assertEqual(short_overlap["concurrent_seconds"], DAY - 1)
+    test.assertEqual(short_overlap["status"], "incomplete")
+    covered = summarize(fixture(DAY + 120, gaps))
+    test.assertEqual(covered["status"], "passed")
+    test.assertEqual(covered["shared_span_seconds"], DAY + 120)
+    test.assertEqual(covered["concurrent_seconds"], DAY + 119)
+    test.assertEqual(covered["paused_seconds"], 1)
+    test.assertEqual(covered["pause_budget_seconds"], 864)
+
+    def long_gaps(event):
+        if event["type"] == "run":
+            event["duration"] = DAY
+        if event.get("index") and event["agent"] == "code":
+            event["start_ns"] += 1_250_000_000
+
+    over_budget = summarize(fixture(DAY + 960, long_gaps))
+    test.assertGreater(over_budget["concurrent_seconds"], DAY)
+    test.assertEqual(over_budget["status"], "incomplete")
+    test.assertIn("excessive client pauses", over_budget["missing"])
+
+    work = (
+        "completed",
+        "computed",
+        "prompt_tokens",
+        "cached_tokens",
+        "completion_tokens",
+    )
+
+    def freeze(keys, until):
+        def change(event):
+            if event["type"] == "sample" and event["time_ns"] < until * NS:
+                event["stats"].update(dict.fromkeys(keys, 0))
+
+        return change
+
+    frozen = summarize(fixture(change=freeze((*work, "drafted", "accepted"), DAY)))
+    test.assertEqual(frozen["status"], "incomplete")
+    for key in work:
+        test.assertIn(f"intermediate counter: {key}", frozen["missing"])
+        one = summarize(fixture(480, freeze([key], 480)))
+        test.assertIn(f"intermediate counter: {key}", one["missing"])
+
+    def premature(event):
+        if event.get("time_ns"):
+            stats = event["stats"]
+            stats["cached_tokens"] = max(stats["cached_tokens"], 2048)
+            stats["completed"] = max(stats["completed"], 5)
+
+    early = summarize(fixture(480, premature))
+    test.assertIn("intermediate counter: completed", early["missing"])
+    test.assertIn("intermediate counter: cached_tokens", early["missing"])
+
+    def skew(event):
+        if event["type"] != "sample":
+            return
+        # Nonzero process counters, prefill before completion and a GET
+        # timestamp just before the requests recorded ahead of its response.
+        stats = event["stats"]
+        if event["time_ns"] == 110 * NS:
+            stats.update(prompt_tokens=160, computed=160, completion_tokens=12)
+        if event["time_ns"] == 120 * NS:
+            event["time_ns"] -= NS // 2
+            event["utc_ns"] -= NS // 2
+        for key in work:
+            stats[key] += 123
+
+    test.assertEqual(summarize(fixture(480, skew))["missing"], [])
+    mtp_jump = summarize(fixture(2400, freeze(("drafted", "accepted"), 2400)))
+    test.assertIn("intermediate counter: drafted", mtp_jump["missing"])
+    test.assertEqual(report.get("intermediate_samples_checked"), 8639)
+    backlog = Timeline(Resources())
+    with test.assertRaisesRegex(Invalid, "backlog"):
+        for _ in range(4097):
+            backlog.add({"type": "sample"}, {})
+
     dist = Distribution()
     for i in range(1, 101):
         dist.add(i)
@@ -1028,7 +1272,11 @@ def self_test():
         with test.assertRaises(ValueError):
             parse_metrics(bad)
 
-    after = {**before, "time_ns": NS + 1000, "utc_ns": before["utc_ns"] + NS + 1000}
+    after = {
+        **before,
+        "time_ns": 1_010_001_000,
+        "utc_ns": before["utc_ns"] + 1_010_001_000,
+    }
     after["stats"] = {
         **before["stats"],
         "completed": 4,
@@ -1042,12 +1290,13 @@ def self_test():
     log = StringIO()
 
     def request(agent, body, start):
-        test.assertTrue(body["stream_options"]["include_usage"])
+        test.assertTrue(isinstance(body, bytes), "serialize before timing the POST")
+        test.assertTrue(decode(body)["stream_options"]["include_usage"])
         barrier.wait()
         return {
             **parse(tool if agent == "tool" else schema, agent),
             "start_ns": start,
-            "end_ns": start + NS + 100,
+            "end_ns": start + 1_010_000_100,
         }
 
     collect(log, 1, request, iter((before, after)).__next__, iter(range(50)).__next__)
@@ -1058,6 +1307,46 @@ def self_test():
         len({event["start_ns"] for event in events if event["type"] == "request"}), 4
     )
     test.assertNotIn("Paris", log.getvalue())
+
+    # At t=1 s each client has spent 5 ms between calls. A third round is
+    # needed to achieve a full second of four-way overlap.
+    simulated = local()
+    log = StringIO()
+
+    def delayed(agent, body, start):
+        response = request(agent, body, start)
+        end = {0: NS // 2, 505_000_000: NS, NS: 1_020_000_000}[start]
+        simulated.now = end + (5_000_000 if not start else 0)
+        if agent == "prose" and start:
+            response.update(
+                prompt_tokens=40000, cached_tokens=40000 if start == NS else 0
+            )
+        return {**response, "end_ns": end}
+
+    drained = {
+        **after,
+        "time_ns": 1_020_000_000,
+        "utc_ns": before["utc_ns"] + 1_020_000_000,
+        "stats": {
+            **after["stats"],
+            "completed": 12,
+            "computed": 40400,
+            "prompt_tokens": 80400,
+            "cached_tokens": 40000,
+            "completion_tokens": 144,
+        },
+    }
+
+    def samples():
+        yield before
+        repeated = [decode(line) for line in log.getvalue().splitlines()]
+        test.assertEqual(sum(r["type"] == "request" for r in repeated), 12)
+        yield drained
+
+    collect(log, 1, delayed, samples().__next__, lambda: getattr(simulated, "now", 0))
+    test.assertEqual(
+        summarize(BytesIO(log.getvalue().encode()))["concurrent_seconds"], 1.015
+    )
 
     def failed(agent, *_):
         raise OSError("private")

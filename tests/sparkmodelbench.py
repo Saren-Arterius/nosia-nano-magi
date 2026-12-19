@@ -1010,7 +1010,10 @@ def needles(raw, plan):
 
 
 def fidelity(raw):
-    data = read(raw / "fidelity.json")
+    return validate_fidelity(read(raw / "fidelity.json"))
+
+
+def validate_fidelity(data):
     rows = repetitions(data, "chunks", 47)
     ids = canonical([r["id"] for r in rows])
     require(

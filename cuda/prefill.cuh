@@ -340,7 +340,7 @@ __device__ inline uint4 expert_fragment(const uint8_t *ptr) {
     return p;
 }
 
-template <bool Second, bool Fixed = false, int width = 16>
+template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false>
 __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8_t *x,
                             const Groups *groups, std::conditional_t<Second, BF, uint8_t> *out,
                             int rows, int cols) {
@@ -359,7 +359,10 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
     const uint8_t *inputs[width / 8];
 #pragma unroll
     for (int j = 0; j < width / 8; j++) {
-        int slot = r + 8 * j < g.count ? groups->slots[g.begin + r + 8 * j] : 0;
+        // W1 can store the packed intermediate in expert order. W2 then
+        // streams consecutive rows; only its final output needs scattering.
+        int offset = g.begin + r + 8 * j;
+        int slot = r + 8 * j < g.count ? (Second && Linear ? offset : groups->slots[offset]) : 0;
         inputs[j] = x + (Second ? slot : slot / 10) * expert_pitch(cols);
     }
     w += size_t(index - r) * (cols / 2) + r * 64;
@@ -399,47 +402,60 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
                 : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
         }
     }
-    if constexpr (!Second) {
-        // A CTA produces up to 32 assignments x 64 output channels. Transpose the
-        // fragments in shared memory and pack W2 inputs before leaving the SM.
-        __shared__ BF temp[width][72];
+    if constexpr (!Second || Vector) {
+        // Transpose the fragments in shared memory for either W1 packing
+        // or contiguous 16-byte writes to the original W2 routing slots.
+        __shared__ __align__(16) BF temp[width][72];
 #pragma unroll
         for (int j = 0; j < width / 8; j++) {
 #pragma unroll
             for (int k = 0; k < 2; k++) {
                 int assignment = 8 * j + 2 * sub + k;
-                temp[assignment][row % 64] = expert_output<false>(v[j][k]);
-                temp[assignment][row % 64 + 8] = expert_output<false>(v[j][k + 2]);
+                temp[assignment][row % 64] = expert_output<Second>(v[j][k]);
+                temp[assignment][row % 64 + 8] = expert_output<Second>(v[j][k + 2]);
             }
         }
         __syncthreads();
+        if constexpr (Second) {
 #pragma unroll
-        for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
-            if (assign >= g.count)
-                return;
-            int l = threadIdx.x % 8;
-            float data[8], peak = 0;
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                data[i] = float(temp[assign][l * 8 + i]);
-                peak = fmaxf(peak, data[i]);
+            for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
+                if (assign >= g.count)
+                    return;
+                int col = threadIdx.x % 8 * 8;
+                int dst = groups->slots[g.begin + assign] * rows + tile * 64 + col;
+                memcpy(__builtin_assume_aligned(out + dst, 16),
+                       __builtin_assume_aligned(temp[assign] + col, 16), 16);
             }
-            unsigned mask = 0xfu << (lane & ~3);
-            for (int b = 2; b; b /= 2)
-                peak = fmaxf(peak, __shfl_xor_sync(mask, peak, b));
-            unsigned e = (__float_as_uint(peak / 6.f) + 0x7fffffU) >> 23;
-            float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
-            unsigned bits = 0;
+        } else {
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                auto pair = make_float2(data[2 * i] * inv, data[2 * i + 1] * inv);
-                bits |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (i * 8);
+            for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
+                if (assign >= g.count)
+                    return;
+                int l = threadIdx.x % 8;
+                float data[8], peak = 0;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    data[i] = float(temp[assign][l * 8 + i]);
+                    peak = fmaxf(peak, data[i]);
+                }
+                unsigned mask = 0xfu << (lane & ~3);
+                for (int b = 2; b; b /= 2)
+                    peak = fmaxf(peak, __shfl_xor_sync(mask, peak, b));
+                unsigned e = (__float_as_uint(peak / 6.f) + 0x7fffffU) >> 23;
+                float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+                unsigned bits = 0;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    auto pair = make_float2(data[2 * i] * inv, data[2 * i + 1] * inv);
+                    bits |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (i * 8);
+                }
+                int slot = Linear ? g.begin + assign : groups->slots[g.begin + assign];
+                uint8_t *base = out + slot * expert_pitch(rows);
+                if (!(l % 4))
+                    base[rows / 2 + tile * 2 + l / 4] = e;
+                int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
+                memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
             }
-            uint8_t *base = out + groups->slots[g.begin + assign] * expert_pitch(rows);
-            if (!(l % 4))
-                base[rows / 2 + tile * 2 + l / 4] = e;
-            int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
-            memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
         }
     } else {
 #pragma unroll

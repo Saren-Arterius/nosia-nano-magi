@@ -2,6 +2,7 @@
 #include "prefill.cuh"
 #include "q8.cuh"
 #include "low.cuh"
+#include "shared_int4.cuh"
 #include "head.cuh"
 #include "filter.cuh"
 #include "advanced.cuh"
@@ -291,6 +292,7 @@ struct Engine {
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
     bool gb10_kernels = false;
+    bool shared_int4 = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
@@ -715,8 +717,8 @@ struct Engine {
                                 : (l.kind == 'M' && j <= 6)      ? 4
                                                                  : 8;
                     if (variant & group)
-                        ::low::gemv<false, Batch>(compact[i][j], s->input, s->scales, y, rows,
-                                                  width);
+                        ::low::decode<Batch>(shared_int4, l.kind, j, compact[i][j], s->input,
+                                             s->scales, y, rows, width);
                     else
                         gemv_q8<false, Batch>(q.data, q.peaks, s->input, s->scales, y, rows, width,
                                               cudaStreamPerThread);
@@ -917,7 +919,7 @@ extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
-                               bool gb10_kernels) {
+                               bool gb10_kernels, bool shared_int4) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -934,6 +936,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->fused_prefill = fused_prefill;
     e->native_expert = native_expert;
     e->gb10_kernels = gb10_kernels;
+    e->shared_int4 = shared_int4;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1077,16 +1080,18 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 // Offline comparison only, between complete, cold sets of requests.
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
-                                 bool gb10_kernels) {
+                                 bool gb10_kernels, bool shared_int4) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
-    if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels) {
-        // Expert kernels are captured in both verifier and draft graphs.
+    if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
+        e->shared_int4 != shared_int4) {
+        // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
+        e->shared_int4 = shared_int4;
         return nc_configure(e, e->variant);
     }
     return nullptr;

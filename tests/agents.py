@@ -219,16 +219,16 @@ def compare(reference, candidate):
 def self_test():
     from performance import REQUIRED
 
-    for mode in ("kernels", "gb10", "combined"):
+    for mode in ("kernels", "gb10", "combined", "shared-int4", "gb10-int4"):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
-        flag = "nosia_gb10_kernels_enabled"
-        for value in (1 - trial.get(flag, 0), 0.5):
-            try:
-                check_settings(mode, {**trial, flag: value})
-            except (ValueError, AssertionError):
-                continue
-            raise AssertionError("incorrect kernel mode accepted")
+        for flag in ("nosia_gb10_kernels_enabled", "nosia_shared_int4_enabled"):
+            for value in (1 - trial.get(flag, 0), 0.5):
+                try:
+                    check_settings(mode, {**trial, flag: value})
+                except (ValueError, AssertionError):
+                    continue
+                raise AssertionError("incorrect kernel mode accepted")
 
     def frame(delta, reason=None):
         data = {"choices": [{"delta": delta, "finish_reason": reason}]}

@@ -937,7 +937,7 @@ mod gpu_tests {
         for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
             for temp in [0., 0.7] {
                 let mut s = Scheduler::new(width);
-                engine.set_trials(false, false, false, false)?;
+                engine.set_trials(false, false, false, false, false)?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
                 if n == width && temp > 0. {
                     for (fast, fused, native) in [
@@ -946,7 +946,7 @@ mod gpu_tests {
                         (false, false, true),
                         (true, true, true),
                     ] {
-                        engine.set_trials(fast, fused, native, false)?;
+                        engine.set_trials(fast, fused, native, false, false)?;
                         let (ids, _, _) = run_cases(
                             &mut Scheduler::new(width),
                             &mut engine,
@@ -960,7 +960,7 @@ mod gpu_tests {
                             "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
                         );
                     }
-                    engine.set_trials(false, false, false, false)?;
+                    engine.set_trials(false, false, false, false, false)?;
                     // The preceding runs replaced the physical prefix banks.
                     s = Scheduler::new(width);
                     assert_eq!(
@@ -991,12 +991,12 @@ mod gpu_tests {
                 if n == 1 {
                     assert!(accepted > 0);
                 }
-                // Compare native experts alone and then all switches used in
-                // the combined HTTP trial. Reuse the same physical banks only
-                // within a single configuration.
+                // Compare shared INT4 alone and on top of the GB10 setting.
+                // Compare proposal counts only within the same cache state:
+                // the fourth cold prompt spans two prefill calls.
                 let mut control = [None; 2];
-                for (combined, kernels) in [(false, false), (true, false), (true, true)] {
-                    engine.set_trials(combined, combined, true, kernels)?;
+                for (combined, tiles) in [(false, true), (true, false), (true, true)] {
+                    engine.set_trials(combined, combined, combined, combined, tiles)?;
                     engine.set_partial(combined);
                     let mut trial = Scheduler::new(width);
                     trial.tuning.pairs = combined;
@@ -1006,14 +1006,14 @@ mod gpu_tests {
                             run_cases(&mut trial, &mut engine, tokenizer, n, temp, hit)?;
                         assert_eq!(
                             ids, reference,
-                            "batch {n} T={temp} combined={combined} kernels={kernels} cached={hit}"
+                            "batch {n} T={temp} combined={combined} tiles={tiles} cached={hit}"
                         );
                         if combined {
                             assert!(draft > 0);
-                            if kernels {
+                            if tiles {
                                 assert_eq!(control[usize::from(hit)], Some((draft, good)));
                                 eprintln!(
-                                    "gb10 width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
+                                    "gb10-int4 width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
                                 );
                             } else {
                                 control[usize::from(hit)] = Some((draft, good));

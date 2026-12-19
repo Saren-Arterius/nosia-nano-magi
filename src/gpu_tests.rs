@@ -198,14 +198,14 @@ pub(crate) fn compare_gb10(
         cases.push((name, ids, options));
     }
     let mut baseline = vec![None; cases.len()];
-    for (setting, combined, kernels) in [
-        ("default", false, false),
-        ("kernels", false, true),
-        ("combined", true, false),
-        ("gb10", true, true),
-        ("restored", false, false),
+    for (setting, combined, kernels, tiles) in [
+        ("default", false, false, false),
+        ("shared-int4", false, false, true),
+        ("gb10", true, true, false),
+        ("gb10-int4", true, true, true),
+        ("restored", false, false, false),
     ] {
-        engine.set_trials(combined, combined, combined, kernels)?;
+        engine.set_trials(combined, combined, combined, kernels, tiles)?;
         for (i, (name, prompt, options)) in cases.iter().enumerate() {
             let control = &reference["warmup"][name];
             assert_eq!(control["usage"]["prompt_tokens"], prompt.len());
@@ -284,7 +284,7 @@ fn gpu_grouped_prefill() -> Result<()> {
     for series in 0..2 {
         for run in 0..=5 {
             for &(grid, fused) in &settings {
-                engine.set_trials(false, fused, false, false)?;
+                engine.set_trials(false, fused, false, false, false)?;
                 engine.set_group_trial(grid)?;
                 for (i, prompt) in prompts.iter().enumerate() {
                     let begin = Instant::now();

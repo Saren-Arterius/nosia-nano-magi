@@ -180,6 +180,8 @@ REQUIRED = set().union(*VARIANTS.values())
 # Seven original switches remain sufficient for historical protocol 2 runs.
 VARIANTS["kernels"] = {"nosia_gb10_kernels_enabled": 1}
 VARIANTS["gb10"] = {**VARIANTS["combined"], **VARIANTS["kernels"]}
+VARIANTS["shared-int4"] = {"nosia_shared_int4_enabled": 1}
+VARIANTS["gb10-int4"] = {**VARIANTS["gb10"], **VARIANTS["shared-int4"]}
 
 
 def verify_switches(version, switches, variant):
@@ -842,12 +844,16 @@ def self_test():
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=6, accepted=3)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
-    for mode, control in (("kernels", new), ("gb10", declared)):
+    for mode, control, flag in (
+        ("kernels", new, "nosia_gb10_kernels_enabled"),
+        ("gb10", declared, "nosia_gb10_kernels_enabled"),
+        ("shared-int4", new, "nosia_shared_int4_enabled"),
+        ("gb10-int4", declared, "nosia_shared_int4_enabled"),
+    ):
         candidate = deepcopy(control)
         candidate["variant"] = mode
-        if mode == "gb10":
-            candidate["switches"].update(VARIANTS["combined"])
-        flag = "nosia_gb10_kernels_enabled"
+        if mode.startswith("gb10"):
+            candidate["switches"].update(VARIANTS["gb10"])
         candidate["switches"][flag] = 1
         test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
         for changed in (0, 32, True, None):

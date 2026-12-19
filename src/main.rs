@@ -41,6 +41,7 @@ struct Tuning {
     fused_prefill: bool,
     native_expert: bool,
     gb10_kernels: bool,
+    shared_int4: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -71,6 +72,7 @@ impl Tuning {
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
+            shared_int4: flag("NANO_SHARED_INT4")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -549,6 +551,19 @@ mod tests {
         }
         assert_eq!(reply.text, "é");
     }
+    #[test]
+    fn shared_int4_is_independent_and_default_off() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_SHARED_INT4").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let selected = parse("1")?;
+        assert!(selected.shared_int4);
+        assert!(!selected.gb10_kernels && !selected.native_expert && !selected.pairs);
+        Ok(())
+    }
+
     #[test]
     fn gb10_kernels_are_explicit_and_independent() -> Result<()> {
         let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_KERNELS").then(|| s.to_owned()));

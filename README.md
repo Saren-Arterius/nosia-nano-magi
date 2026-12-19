@@ -363,6 +363,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
 | `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
+| `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -629,7 +630,7 @@ NANO_ISOLATED_GPU=1 NANO_GB10_REFERENCE=baseline.json \
 ```
 
 This checks the two prefill prompts and the three text prompts in five
-configurations (reference, kernels, combined, gb10, back to reference).
+configurations (reference, shared-int4, gb10, gb10-int4, back to reference).
 All 262144 first-token logits must match bit for bit. It also checks each
 continuation ID, the original text, proposed and accepted counts, and
 constrained outputs with and without prefix reuse. Without the reference
@@ -642,6 +643,13 @@ all optimizations off, then restart with one option enabled. Use
 `native-expert` or `fused-prefill` and a new output file. `combined`
 enables these options together except for parallel masks. `kernels` sets
 only `NANO_GB10_KERNELS=1`. `gb10` adds that switch to `combined`.
+Use `shared-int4` for `NANO_SHARED_INT4=1` alone and `gb10-int4` on top
+of `gb10`. The switch applies to the shared 3072 → 4096 → 3072 path.
+At 3–5 rows each 32-term integer dot is split in half and added before
+scaling. At 6–8 rows it uses a single accumulation chain. The main and
+draft classifiers, attention, dense layers, routed experts, and batches
+of one or two use their existing paths. `cuda/test_shared_int4.cu`
+checks both projections through the activation and Q8 quantization.
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

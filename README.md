@@ -410,10 +410,14 @@ change at a time on the same machine before using it for inference.
 |---|---|---|
 | `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
+| `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
+| `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
+| `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
+| `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -432,6 +436,17 @@ combinations use the reference path. The second row is sampled only after
 the first masked target matches the proposal and is not EOS. The server
 commits the chosen prefix before publishing either token. Ordinary tools
 in automatic mode continue to use normal MTP unless strict mode is requested.
+
+The sparse draft scores just the current grammar's candidates with the Q8
+draft classifier, using the target's position, seed and vocabulary IDs for
+sampling. This proposal omits the suffix bonus and probability cutoffs.
+The target applies all requested filters and checks all logits. Plain rows,
+larger masks, empty masks after the minimum-length rule, and active logit
+bias use the original proposal. The draft never consumes a grammar token.
+For mask cardinalities, use `NANO_SCHEMA_REPORT=ref.json TEKKEN_JSON=... cargo
+test --locked replay_schema_masks -- --ignored --nocapture` with a completed
+`tests/performance.py` report. The test re-encodes the JSON bytes with Tekken;
+several sequences of vocabulary IDs can represent the same bytes.
 
 ### Authentication
 
@@ -697,12 +712,118 @@ unset `NANO_GRAMMAR_CACHE_MIB` and run `NANO_GRAMMAR_SOAK_SECONDS=60 cargo
 test --release --locked grammar_soak -- --ignored --nocapture`. This tests
 four concurrent parser clients and compares every mask with a fresh parser.
 
+The test-only MXFP4 prefill experiment uses the original grid, fixed
+dimensions with different W1 launch grids, contiguous expert intermediates
+and vectorized W2 writes. The server stays on the original grid. The
+standalone sweep compares every packed byte, scale and BF16 result. It
+rotates ten variants ten times for each length. For the full checkpoint,
+keep groups of 16 assignments and choose the variant with the largest
+minimum speedup across 2048 and 4096 rows. This choice is fixed before
+timing the full model. Use an isolated GB10 and the same 7.3.0 HTTP
+reference as `tests/performance.py`:
+
+```sh
+NANO_BENCH_GROUPS=1 target/test_grouped > grids.log
+python3 tests/grouped.py --grids grids.log > grids.json
+export NANO_GROUP_TRIAL=$(python3 -c 'import json; print(json.load(open("grids.json"))["selected"])')
+NANO_ISOLATED_GPU=1 cargo test --release --frozen --features long-context \
+  gpu_tests::gpu_grouped_prefill -- --ignored --exact --nocapture \
+  --test-threads=1 > prefill.log 2>&1
+python3 tests/grouped.py --grids grids.log --log prefill.log --reference baseline.json
+```
+
+Set `NANO_TEST_DIR` to the checkpoint directory first. The Rust test
+measures two series in opposite order: original, fused packing, grid
+alone and grid with fused packing. Each series starts with an untimed
+round and includes five timed repetitions. It checks all 262144 FP32
+logits of the first token bit for bit and eight continuation IDs against
+the original. Reading back logits and decoding are outside the timer.
+The Python report also verifies the prompt IDs and output text against
+the HTTP baseline. These engine-only runs do not qualify a server setting.
+
+The GB10 kernel trial keeps the weight formats, score precision, reduction
+order and original launch paths. In FP4 prefill it assigns a warp to each
+router row and two or four threads per 16 activation values for attention
+or FFN packing, respectively, starting at 2048 rows. Sparse attention uses
+four warps and alternates the shared value tiles. During compressed decode,
+one warp reads a BF16 weight row for all inputs (two groups of four for a
+batch of eight). Router selection uses 512 threads, including in the draft.
+
+To compare the direct engine with the pinned HTTP reference on the same
+isolated 512K test system, set `NANO_TEST_DIR`, then run:
+
+```sh
+NANO_ISOLATED_GPU=1 NANO_GB10_REFERENCE=baseline.json \
+  cargo test --release --frozen --features long-context \
+  scheduler::gpu_tests::constrained_ids_match_single_step \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+This checks the two prefill prompts and the three text prompts in six
+configurations (reference, pipeline, gb10, gb10-int4, throughput, back to reference).
+All 262144 first-token logits must match bit for bit. It also checks each
+continuation ID, the original text, proposed and accepted counts, and
+constrained outputs with and without prefix reuse. The mixed batch checks
+compare MTP acceptance for the same cache state and proposal algorithm.
+The fourth prompt requires two prefill calls on a cold cache. Without the reference
+file the test only runs the constrained and mixed batches.
+
+The standalone suffix search experiment compares the original scan with
+128 parallel blocks and a final reduction. The engine comparison is only
+available to the test binary and keeps the model, draft thresholds, prefix
+state and vocabulary unchanged. On an isolated GB10 with `NANO_TEST_DIR`
+set, run:
+
+```sh
+NANO_ISOLATED_GPU=1 cargo test --frozen --release --features long-context \
+  gpu_tests::gpu_suffix_history -- --ignored --exact --nocapture \
+  --test-threads=1 > suffix-history.log 2>&1
+python3 tests/suffix_history.py --log suffix-history.log \
+  --speed speed-baseline.json --prefix adaptive.json
+```
+
+The test reuses the 32K and 500K prompts from the two HTTP measurements.
+Each length has one cold prefill. Both modes restore that exact prefix and
+compare all 262144 logits before timing 63 decode intervals. Each series
+alternates the two modes for a warmup and five timed pairs. The first
+mode is reversed for series two. The 32K reference contains eight tokens;
+the 500K reference contains 64. Check both texts and require identical
+64-token continuations and per-step MTP counts across all runs. To check
+only the input digests, set `TEKKEN_JSON` and use the ignored test
+`gpu_tests::suffix_prompt_ids` and the analyzer's `--prompts-only` flag.
+
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
 all optimizations off, then restart with one option enabled. Use
 `--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k`,
 `native-expert` or `fused-prefill` and a new output file. `combined`
-enables these options together except for parallel masks.
+enables these options together except for parallel masks. `kernels` sets
+only `NANO_GB10_KERNELS=1`. `gb10` adds that switch to `combined`.
+Use `shared-int4` for `NANO_SHARED_INT4=1` alone and `gb10-int4` on top
+of `gb10`. The switch applies to the shared 3072 → 4096 → 3072 path.
+At 3–5 rows each 32-term integer dot is split in half and added before
+scaling. At 6–8 rows it uses a single accumulation chain. The main and
+draft classifiers, attention, dense layers, routed experts, and batches
+of one or two use their existing paths. `cuda/test_shared_int4.cu`
+checks both projections through the activation and Q8 quantization.
+Use `sparse-draft` separately with just `NANO_CONSTRAINED_MTP=1` and
+`NANO_SPARSE_DRAFT=1`. Compare this mode against `pairs` to isolate the
+effect of the smaller proposal vocabulary.
+
+`pipeline` enables only `NANO_GB10_PIPELINE=1`. For unpruned sparse prompt
+blocks ending at or below 32768 keys, it retains the scores in registers
+for three radix passes. Blocks of eight rows or fewer keep the decode path.
+Sparse query staging is limited to blocks ending at or below 4096 keys.
+The compressed decoder combines the optional squared ReLU, two MXFP8 groups
+and one Q8 scale in the same kernel. The ordinary drafter searches long
+prefixes with 128 blocks and a final reduction. Short dense graphs retain
+the original search. The target vocabulary and all sampling rules are unchanged.
+
+`throughput` adds `pipeline` to `gb10-int4`. `throughput-sparse` also sets
+`NANO_SPARSE_DRAFT=1`. Compare the two against the same 7.3.0 receipt, and
+compare the sparse proposal counters separately on the strict schema, named
+tool and concurrent streams. All switches default to off.
+
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

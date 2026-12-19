@@ -3,7 +3,7 @@ use crate::{
     access::Client,
     chat::EOS,
     engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
-    generation::{Generation, Selection},
+    generation::{Generation, Selection, SparseDraft},
     metrics::{Metrics, Outcome, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -557,7 +557,12 @@ impl Staged {
 trait Model {
     #[cfg(feature = "paged-context")]
     fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()>;
-    fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>>;
+    fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>>;
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
     fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
     fn select(
@@ -581,8 +586,13 @@ impl Model for Engine {
         self.reclaim(slot, cached)
     }
 
-    fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
-        self.stage(slots, tokens)
+    fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>> {
+        self.stage(slots, tokens, drafts)
     }
 
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()> {
@@ -968,11 +978,31 @@ impl Scheduler {
     }
 
     fn pairs(&mut self, model: &mut impl Model, slots: &[usize], tokens: &[u32]) -> Result<()> {
-        let rows = model.stage(slots, tokens)?;
+        let mut drafts = Vec::new();
+        if self.tuning.sparse_draft {
+            drafts.reserve_exact(slots.len());
+            for &slot in slots {
+                let active = self.slots[slot].active.as_mut().unwrap();
+                let draft = match active.job.request.generation.as_mut() {
+                    None => SparseDraft::EMPTY,
+                    Some(state) => match state.sparse_draft() {
+                        Ok(draft) => draft,
+                        Err(error) => {
+                            // No verifier has run yet. Other clients can retry
+                            // the same step without moving their grammar or RNG.
+                            self.fail(slot, &error);
+                            return Ok(());
+                        }
+                    },
+                };
+                drafts.push(draft);
+            }
+        }
+        let rows = model.stage(slots, tokens, &drafts)?;
         ensure!(rows.len() == slots.len(), "wrong verifier batch size");
         let mut outcomes = Vec::with_capacity(rows.len());
         let mut counts = Vec::with_capacity(rows.len());
-        for (index, (row, &slot)) in rows.into_iter().zip(slots).enumerate() {
+        for (index, (&row, &slot)) in rows.iter().zip(slots).enumerate() {
             let active = self.slots[slot].active.as_mut().unwrap();
             // Move the private parser and RNG cursor into the transaction.
             // Never consume an unverified proposal; failed rows discard the
@@ -992,8 +1022,9 @@ impl Scheduler {
         {
             self.mixed_pair |= outcomes.iter().any(|(state, _)| state.is_none())
                 && outcomes.iter().any(|(state, _)| state.is_some());
-            for (&slot, (state, result)) in slots.iter().zip(&outcomes) {
+            for ((&slot, (state, result)), row) in slots.iter().zip(&outcomes).zip(&rows) {
                 self.corrections[slot] = state.is_some()
+                    && (!self.tuning.sparse_draft || row.sparse == 1)
                     && result
                         .as_ref()
                         .is_ok_and(|ids| ids.len() == 1 && ids[0] != EOS);
@@ -1006,7 +1037,11 @@ impl Scheduler {
             .unwrap()
             .job
             .ticket
-            .speculation(slots.len(), accepted);
+            .speculation(
+                slots.len(),
+                accepted,
+                rows.iter().filter(|r| r.sparse == 1).count(),
+            );
         for (&slot, (pending, result)) in slots.iter().zip(outcomes) {
             let active = self.slots[slot].active.as_mut().unwrap();
             if active.job.cancelled() {
@@ -1070,7 +1105,7 @@ impl Scheduler {
                 ensure!(batch.len() == slots.len(), "wrong decode batch size");
                 let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
                 let first = self.slots[slots[0]].active.as_ref().unwrap();
-                first.job.ticket.speculation(proposed, accepted);
+                first.job.ticket.speculation(proposed, accepted, 0);
                 Ok(batch)
             });
         match result {
@@ -1279,6 +1314,8 @@ mod gpu_tests {
                 .parse::<usize>()
                 .unwrap()
         };
+        let sparse = value("nosia_sparse_draft_tokens_total ");
+        assert_eq!(sparse > 0, s.tuning.sparse_draft);
         Ok((
             ids,
             value("vllm:spec_decode_num_draft_tokens_total "),
@@ -1298,12 +1335,28 @@ mod gpu_tests {
         let mut cached = Tekken::load(&dir.join("tekken.json"))?;
         cached.grammar_cache = crate::grammar::GrammarCache::new(32 << 20);
         let width = crate::server_sessions(None)?.min(4);
+        let evidence = env::var_os("NANO_GB10_REFERENCE")
+            .map(|path| -> Result<serde_json::Value> {
+                let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                ensure!(
+                    data["version"] == "Nosia Nano 7.3.0"
+                        && data["settings"]["context"] == crate::CONTEXT
+                        && data["settings"]["sessions"] == width,
+                    "wrong GB10 reference"
+                );
+                Ok(data)
+            })
+            .transpose()?;
         let mut engine = Engine::load_reserved(&Plan::load(&dir)?, width)?;
+        if let Some(reference) = evidence {
+            crate::gpu_tests::compare_gb10(&mut engine, &tok, &reference)?;
+        }
         let mut corrected = false;
+        let mut sparse_corrected = false;
         for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
             for temp in [0., 0.7] {
                 let mut s = Scheduler::new(width);
-                engine.set_trials(false, false, false)?;
+                engine.set_trials(Default::default())?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
                 if n == width && temp > 0. {
                     for (fast, fused, native) in [
@@ -1312,7 +1365,12 @@ mod gpu_tests {
                         (false, false, true),
                         (true, true, true),
                     ] {
-                        engine.set_trials(fast, fused, native)?;
+                        engine.set_trials(crate::Tuning {
+                            fast_top_k: fast,
+                            fused_prefill: fused,
+                            native_expert: native,
+                            ..Default::default()
+                        })?;
                         let (ids, _, _) = run_cases(
                             &mut Scheduler::new(width),
                             &mut engine,
@@ -1326,7 +1384,7 @@ mod gpu_tests {
                             "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
                         );
                     }
-                    engine.set_trials(false, false, false)?;
+                    engine.set_trials(Default::default())?;
                     // The preceding runs replaced the physical prefix banks.
                     s = Scheduler::new(width);
                     assert_eq!(
@@ -1357,25 +1415,67 @@ mod gpu_tests {
                 if n == 1 {
                     assert!(accepted > 0);
                 }
-                // Compare native experts alone and then all switches used in
-                // the combined HTTP trial. Reuse the same physical banks only
-                // within a single configuration.
-                for combined in [false, true] {
-                    engine.set_trials(combined, combined, true)?;
-                    engine.set_partial(combined);
+                let mut sparse = Scheduler::new(width);
+                sparse.tuning.pairs = true;
+                sparse.tuning.sparse_draft = true;
+                let mut sparse_counts = [None; 2];
+                for hit in [false, true] {
+                    let (ids, draft, kept) =
+                        run_cases(&mut sparse, &mut engine, &tok, n, temp, hit)?;
+                    assert_eq!(ids, reference, "sparse width {n} T={temp} cached={hit}");
+                    assert!(draft > 0 && kept <= draft);
+                    sparse_counts[usize::from(hit)] = Some((draft, kept));
+                    if n == 4 {
+                        assert!(sparse.mixed_pair);
+                    }
+                    eprintln!("sparse width {n}, T={temp}, cached={hit}: {kept}/{draft} accepted");
+                }
+                sparse_corrected |= sparse.continued_correction;
+                // Compare proposal counts only within the same cache state:
+                // the fourth cold prompt spans two prefill calls.
+                let mut control = [None; 2];
+                for (name, shared_int4, gb10_pipeline, sparse_draft) in [
+                    ("gb10", false, false, false),
+                    ("gb10-int4", true, false, false),
+                    ("throughput", true, true, false),
+                    ("throughput-sparse", true, true, true),
+                ] {
+                    engine.set_trials(crate::Tuning {
+                        fast_top_k: true,
+                        fused_prefill: true,
+                        native_expert: true,
+                        gb10_kernels: true,
+                        shared_int4,
+                        gb10_pipeline,
+                        ..Default::default()
+                    })?;
+                    engine.set_partial(true);
                     let mut trial = Scheduler::new(width);
-                    trial.tuning.pairs = combined;
-                    let tokenizer = if combined { &cached } else { &tok };
+                    trial.tuning.pairs = true;
+                    trial.tuning.sparse_draft = sparse_draft;
                     for hit in [false, true] {
-                        let (ids, draft, _) =
-                            run_cases(&mut trial, &mut engine, tokenizer, n, temp, hit)?;
-                        assert_eq!(
-                            ids, reference,
-                            "native batch {n} T={temp} combined={combined} cached={hit}"
-                        );
-                        if combined {
-                            assert!(draft > 0);
+                        let (ids, draft, good) =
+                            run_cases(&mut trial, &mut engine, &cached, n, temp, hit)?;
+                        assert_eq!(ids, reference, "{name} width {n} T={temp} cached={hit}");
+                        assert!(draft > 0 && good <= draft);
+                        let at = usize::from(hit);
+                        if !shared_int4 {
+                            control[at] = Some((draft, good));
+                        } else {
+                            let expected = if sparse_draft {
+                                sparse_counts[at]
+                            } else {
+                                control[at]
+                            };
+                            assert_eq!(
+                                expected,
+                                Some((draft, good)),
+                                "{name} width {n} T={temp} cached={hit}"
+                            );
                         }
+                        eprintln!(
+                            "{name} width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
+                        );
                     }
                 }
                 engine.set_partial(false);
@@ -1385,6 +1485,10 @@ mod gpu_tests {
                 );
             }
         }
+        assert!(
+            sparse_corrected,
+            "missing non-EOS sparse rejection followed by another step"
+        );
         assert!(
             corrected,
             "no non-EOS correction followed by further decoding"
@@ -1725,6 +1829,7 @@ mod tests {
         #[cfg(feature = "paged-context")]
         failed_releases: usize,
         validate_grammar: bool,
+        draft_counts: Vec<usize>,
         staged: Vec<Staged>,
         committed: Vec<i32>,
         prefills: Vec<(usize, usize, bool, usize)>,
@@ -1745,7 +1850,13 @@ mod tests {
             }
             Ok(())
         }
-        fn stage(&mut self, slots: &[usize], _: &[u32]) -> Result<Vec<Staged>> {
+        fn stage(
+            &mut self,
+            slots: &[usize],
+            _: &[u32],
+            drafts: &[SparseDraft],
+        ) -> Result<Vec<Staged>> {
+            self.draft_counts = drafts.iter().map(|d| d.count).collect();
             assert_eq!(self.staged.len(), slots.len());
             Ok(std::mem::take(&mut self.staged))
         }
@@ -1828,6 +1939,52 @@ mod tests {
 
     #[test]
     #[ignore = "set TEKKEN_JSON"]
+    fn sparse_drafts_preserve_slot_order_and_target_checks() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let (q, rx) = queue();
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        s.tuning.sparse_draft = true;
+        let mut model = Mock::default();
+        let plain = q.submit(request(1300, 1, 4))?;
+        s.step(&mut model, &rx);
+        let mut req = super::gpu_tests::case(&tok, 1, 0.7)?;
+        req.prompt = prompt(vec![crate::chat::TOOL_CALL], None);
+        model.validate_grammar = true;
+        let named = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert!(plain.rx.try_recv()?.is_ok() && named.rx.try_recv()?.is_ok());
+        model.staged = vec![
+            Staged {
+                first: 1301,
+                proposal: 1301,
+                second: 1302,
+                sparse: 0,
+            },
+            Staged {
+                first: -1,
+                proposal: crate::chat::TOOL_CALL,
+                second: 1100,
+                sparse: 1,
+            },
+        ];
+        s.step(&mut model, &rx);
+        assert_eq!(model.draft_counts, [0, 1]);
+        assert!(
+            q.metrics
+                .render()
+                .contains("nosia_sparse_draft_tokens_total 1\n")
+        );
+        assert_eq!(model.committed, [2, 1]);
+        assert_eq!(plain.rx.try_recv()??.ids, [1301, 1302]);
+        assert!(named.rx.try_recv()?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
     fn staged_errors_never_publish_the_invalid_prefix() -> Result<()> {
         let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
             &std::env::var_os("TEKKEN_JSON").unwrap(),
@@ -1863,16 +2020,19 @@ mod tests {
                     first: 1000,
                     proposal: 1001,
                     second: 2000,
+                    sparse: 0,
                 },
                 Staged {
                     first: 1001,
                     proposal: 1001,
                     second: EOS as i32,
+                    sparse: 0,
                 },
                 Staged {
                     first: 1002,
                     proposal: 1007,
                     second: -1,
+                    sparse: 0,
                 },
             ];
             model.fail_decode = fail;
@@ -1898,6 +2058,7 @@ mod tests {
             proposal: 1200,
             first: 1200,
             second: 1199,
+            sparse: 0,
         };
         assert_eq!(row.resolve(|_, t| Ok(t)).unwrap(), [1200, 1199]);
         let broken = Staged { second: -2, ..row };
@@ -1951,6 +2112,7 @@ mod tests {
                 first: name as i32,
                 proposal: name,
                 second: EOS as i32,
+                sparse: 0,
             }],
             ..Mock::default()
         };

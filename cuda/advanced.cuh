@@ -132,7 +132,6 @@ __global__ void prepare(Scratch *ws, Options opt, bool filtered) {
 __global__ void draw_prefix(Scratch *ws, Options opt) {
     if (!isfinite(ws->peak))
         return;
-    constexpr int stride = blocks * 256;
     int rank = threadIdx.x;
     Candidate best{-INFINITY, VOCAB};
     if (rank < opt.top_k) {
@@ -140,12 +139,8 @@ __global__ void draw_prefix(Scratch *ws, Options opt) {
         float value = ws->filters.sorted[0][rank];
         auto cut = ws->filters.cuts[0];
         if (isfinite(value) && (value > cut.score || (value == cut.score && id <= cut.id))) {
-            uint4 counter = make_uint4(id % stride, opt.position, 0, 0);
-            uint2 key = make_uint2(uint32_t(opt.seed), uint32_t(opt.seed >> 32));
-            uint4 r = curand_Philox4x32_10(counter, key);
-            int lane = id / stride;
-            unsigned bits = lane < 2 ? (lane == 0 ? r.x : r.y) : (lane == 2 ? r.z : r.w);
-            float score = fmaf(opt.temperature, sampling::gumbel(bits), value - ws->peak);
+            float noise = sampling::gumbel_at(id, opt.position, opt.seed);
+            float score = fmaf(opt.temperature, noise, value - ws->peak);
             best = isfinite(score) ? Candidate{score, id} : Candidate{INFINITY, invalid};
         }
     }

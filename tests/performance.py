@@ -176,7 +176,19 @@ VARIANTS["combined"] = {
     if mode != "parallel"
     for key, value in flags.items()
 }
+# Protocol 2 receipts from the original 7.4 builds have these seven gauges.
 REQUIRED = set().union(*VARIANTS.values())
+VARIANTS["kernels"] = {"nosia_gb10_kernels_enabled": 1}
+VARIANTS["gb10"] = {**VARIANTS["combined"], **VARIANTS["kernels"]}
+VARIANTS["shared-int4"] = {"nosia_shared_int4_enabled": 1}
+VARIANTS["gb10-int4"] = {**VARIANTS["gb10"], **VARIANTS["shared-int4"]}
+VARIANTS["sparse-draft"] = {
+    **VARIANTS["pairs"],
+    "nosia_sparse_draft_enabled": 1,
+}
+VARIANTS["pipeline"] = {"nosia_gb10_pipeline_enabled": 1}
+VARIANTS["throughput"] = {**VARIANTS["gb10-int4"], **VARIANTS["pipeline"]}
+VARIANTS["throughput-sparse"] = {**VARIANTS["throughput"], **VARIANTS["sparse-draft"]}
 
 
 def verify_switches(version, switches, variant):
@@ -260,6 +272,9 @@ def metrics(http):
     if not switches:
         samples.setdefault(GAUGES["snapshots_per_session"], "6")
     stats = {"switches": switches}
+    if "nosia_sparse_draft_enabled" in switches:
+        stats["sparse"] = int(samples["nosia_sparse_draft_tokens_total"])
+        require(stats["sparse"] >= 0, "negative sparse proposal counter")
     for key, name in METRICS.items():
         require(name in samples, f"missing metric: {name}")
         value = (float if key in TIMERS else int)(samples[name])
@@ -396,6 +411,8 @@ def measure(http, name, spec, cold, before, clock):
         "client_elapsed_s": wall,
         "metrics": {k: after[k] - before[k] for k in METRICS},
     }
+    if "sparse" in before:
+        row["sparse_proposed"] = after["sparse"] - before["sparse"]
     row.update(validate_row(name, spec, row))
     return row, after
 
@@ -447,6 +464,11 @@ def benchmark(
         version = json.load(response)
     require(version["engine"] == "nosia-nano", "wrong engine")
     verify_switches(version["version"], before["switches"], variant)
+    if version["version"] != REFERENCE:
+        require(
+            "nosia_sparse_draft_enabled" in before["switches"],
+            "missing sparse draft switch",
+        )
     specs, cold = workloads(http, before["context"])
     settings = {
         "protocol": 2,
@@ -536,10 +558,36 @@ def validate(report, salts):
             )
             salts.add(salt)
             rates = validate_row(name, specs[name], row)
-            speculative = name != "schema" or report["variant"] in {"pairs", "combined"}
+            speculative = name != "schema" or bool(
+                report["switches"].get("nosia_constrained_mtp_enabled")
+            )
             require(
                 (row["metrics"]["proposed"] > 0) == speculative,
                 f"{name}: unexpected MTP activity",
+            )
+            metrics = row["metrics"]
+            if name == "schema" and speculative:
+                # Each call returns one target and at most one extra ID.
+                # Only a final one-token budget can bypass the pair verifier.
+                solo = metrics["intervals"] - metrics["proposed"] - metrics["accepted"]
+                require(
+                    solo == 0
+                    or (
+                        solo == 1
+                        and metrics["generated"] == options(name)["max_tokens"]
+                    ),
+                    "inconsistent paired verifier counters",
+                )
+            sparse = row.get("sparse_proposed", 0)
+            require(
+                type(sparse) is int
+                and 0 <= sparse <= metrics["proposed"]
+                and (sparse > 0)
+                == (
+                    name == "schema"
+                    and bool(report["switches"].get("nosia_sparse_draft_enabled"))
+                ),
+                f"{name}: inconsistent sparse proposal count",
             )
             require(
                 all(row[k] == value for k, value in rates.items()),
@@ -566,6 +614,11 @@ def summarize(series, name):
         "mtp_proposed": proposed,
         "mtp_accepted": accepted,
         "mtp_acceptance": accepted / proposed if proposed else None,
+        **(
+            {"sparse_proposed": sum(row["sparse_proposed"] for row in rows)}
+            if all("sparse_proposed" in row for row in rows)
+            else {}
+        ),
     }
 
 
@@ -664,6 +717,10 @@ def self_test():
         if candidate:
             stats["nosia_prefix_snapshots_per_session"] = 6
             stats["nosia_constrained_mtp_enabled"] = int(fault == "hidden pairs")
+            stats["nosia_sparse_draft_enabled"] = 0
+            stats["nosia_sparse_draft_tokens_total"] = 0
+            if fault == "missing sparse":
+                del stats["nosia_sparse_draft_enabled"]
             stats["nosia_parallel_masks_enabled"] = 0
             stats["nosia_partial_top_k_enabled"] = 0
             stats["nosia_fast_top_k_enabled"] = 0
@@ -818,6 +875,7 @@ def self_test():
         compare(dict(ref, version="Nosia Nano 7.4.0"), new)
     for fault in (
         "hidden pairs",
+        "missing sparse",
         "missing switch",
         "missing native",
         "missing MTP",
@@ -836,7 +894,70 @@ def self_test():
         compare(ref, declared, variant="pairs")
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=6, accepted=3)
+    with test.assertRaisesRegex(ValueError, "paired"):
+        compare(ref, declared, variant="pairs")
+    for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
+        batch["schema"]["metrics"].update(proposed=25, accepted=23)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
+    for mode, control, flag in (
+        ("kernels", new, "nosia_gb10_kernels_enabled"),
+        ("gb10", declared, "nosia_gb10_kernels_enabled"),
+        ("shared-int4", new, "nosia_shared_int4_enabled"),
+        ("gb10-int4", declared, "nosia_shared_int4_enabled"),
+    ):
+        candidate = deepcopy(control)
+        candidate["variant"] = mode
+        if mode.startswith("gb10"):
+            candidate["switches"].update(VARIANTS["gb10"])
+        candidate["switches"][flag] = 1
+        test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
+        for changed in (0, 32, True, None):
+            candidate["switches"][flag] = changed
+            with test.assertRaises(ValueError):
+                compare(ref, candidate, variant=mode)
+        del candidate["switches"][flag]
+        with test.assertRaises(ValueError):
+            compare(ref, candidate, variant=mode)
+    previous = deepcopy(declared)
+    del previous["switches"]["nosia_sparse_draft_enabled"]
+    test.assertEqual(compare(ref, previous, variant="pairs")["verdict"], "pass")
+    sparse = deepcopy(declared)
+    sparse["variant"] = "sparse-draft"
+    with test.assertRaises(ValueError):
+        compare(ref, sparse, variant="sparse-draft")
+    sparse["switches"]["nosia_sparse_draft_enabled"] = 1
+    with test.assertRaisesRegex(ValueError, "sparse"):
+        compare(ref, sparse, variant="sparse-draft")
+    for batch in [sparse["warmup"], *sparse["series"][0], *sparse["series"][1]]:
+        batch["schema"]["sparse_proposed"] = 24
+    test.assertEqual(compare(ref, sparse, variant="sparse-draft")["verdict"], "pass")
+    for mode, control in (
+        ("pipeline", new),
+        ("throughput", declared),
+        ("throughput-sparse", sparse),
+    ):
+        trial = deepcopy(control)
+        trial["variant"] = mode
+        if mode != "pipeline":
+            trial["switches"].update(VARIANTS["gb10-int4"])
+        trial["switches"]["nosia_gb10_pipeline_enabled"] = 1
+        test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
+        for flag, value in trial["switches"].items():
+            if value:
+                off = dict(trial, switches={**trial["switches"], flag: 0})
+                with test.assertRaises(ValueError):
+                    compare(ref, off, variant=mode)
+        trial["warmup"]["schema"]["sparse_proposed"] = int(mode != "throughput-sparse")
+        with test.assertRaisesRegex(ValueError, "sparse"):
+            compare(ref, trial, variant=mode)
+    for count in (False, 0, 26, 1.0):
+        bad = deepcopy(sparse)
+        bad["series"][1][4]["schema"]["sparse_proposed"] = count
+        with test.assertRaisesRegex(ValueError, "sparse"):
+            compare(ref, bad, variant="sparse-draft")
+    sparse["switches"]["nosia_constrained_mtp_enabled"] = 0
+    with test.assertRaises(ValueError):
+        compare(ref, sparse, variant="sparse-draft")
     for mode in ("native-expert", "combined"):
         candidate = deepcopy(declared if mode == "combined" else new)
         candidate["variant"] = mode

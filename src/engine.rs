@@ -1,4 +1,7 @@
-use crate::weights::{Layer, Plan};
+use crate::{
+    generation::SparseDraft,
+    weights::{Layer, Plan},
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,8 +21,9 @@ pub(crate) struct Staged {
     pub proposal: u32,
     pub first: i32,
     pub second: i32,
+    pub sparse: i32,
 }
-const _: () = assert!(size_of::<Staged>() == 12);
+const _: () = assert!(size_of::<Staged>() == 16);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoding {
@@ -96,6 +100,9 @@ unsafe extern "C" {
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
+        gb10_kernels: bool,
+        shared_int4: bool,
+        gb10_pipeline: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -103,7 +110,16 @@ unsafe extern "C" {
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
+        gb10_kernels: bool,
+        shared_int4: bool,
+        gb10_pipeline: bool,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
+    #[cfg(test)]
+    fn nc_suffix_trial(handle: *mut c_void, parallel: bool) -> *const c_char;
+    #[cfg(test)]
+    fn nc_prefill_logits(handle: *mut c_void, out: *mut u32, count: usize) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     #[cfg(feature = "paged-context")]
     fn nc_paged_bytes() -> usize;
@@ -195,6 +211,7 @@ unsafe extern "C" {
         count: *mut i32,
         proposed: *mut i32,
         staged: *mut Staged,
+        drafts: *const SparseDraft,
     ) -> *const c_char;
     fn nc_commit_pairs(
         handle: *mut c_void,
@@ -330,13 +347,35 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_trials(
-        &mut self,
-        fast_top_k: bool,
-        fused_prefill: bool,
-        native_expert: bool,
-    ) -> Result<()> {
-        unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill, native_expert)) }
+    pub(crate) fn set_group_trial(&mut self, variant: i32) -> Result<()> {
+        unsafe { check(nc_group_trial(self.0, variant)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_suffix_trial(&mut self, parallel: bool) -> Result<()> {
+        unsafe { check(nc_suffix_trial(self.0, parallel)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_logits(&mut self) -> Result<Vec<u32>> {
+        let mut bits = vec![0; 262144];
+        unsafe { check(nc_prefill_logits(self.0, bits.as_mut_ptr(), bits.len()))? };
+        Ok(bits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trials(&mut self, settings: crate::Tuning) -> Result<()> {
+        unsafe {
+            check(nc_trials(
+                self.0,
+                settings.fast_top_k,
+                settings.fused_prefill,
+                settings.native_expert,
+                settings.gb10_kernels,
+                settings.shared_int4,
+                settings.gb10_pipeline,
+            ))
+        }
     }
 
     #[cfg(test)]
@@ -444,6 +483,9 @@ impl Engine {
                 crate::tuning().fast_top_k,
                 crate::tuning().fused_prefill,
                 crate::tuning().native_expert,
+                crate::tuning().gb10_kernels,
+                crate::tuning().shared_int4,
+                crate::tuning().gb10_pipeline,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
@@ -532,10 +574,17 @@ impl Engine {
         Ok(self.decode_measured(slots, tokens, remaining)?.0)
     }
 
-    pub(crate) fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
+    pub(crate) fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>> {
         let n = slots.len();
         ensure!(
-            (1..=SLOTS / 2).contains(&n) && n == tokens.len(),
+            (1..=SLOTS / 2).contains(&n)
+                && n == tokens.len()
+                && (drafts.is_empty() || drafts.len() == n),
             "invalid verifier width"
         );
         let mut rows = vec![Staged::default(); n];
@@ -552,6 +601,11 @@ impl Engine {
                 [0; SLOTS].as_mut_ptr(),
                 &mut 0,
                 rows.as_mut_ptr(),
+                if drafts.is_empty() {
+                    ptr::null()
+                } else {
+                    drafts.as_ptr()
+                },
             ))?;
         }
         Ok(rows)
@@ -595,6 +649,7 @@ impl Engine {
                 counts.as_mut_ptr(),
                 &mut proposed,
                 ptr::null_mut(),
+                ptr::null(),
             ))?;
         }
         let mut groups = Vec::with_capacity(n);

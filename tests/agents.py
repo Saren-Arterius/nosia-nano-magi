@@ -12,15 +12,8 @@ from urllib.parse import urlparse
 
 from advanced import CHAT, CHAT_BODY, EXPECTED, FORMAT, SCHEMA
 from nano_http import BASE, send
+from performance import VARIANTS, verify_switches
 
-FLAGS = {
-    "partial": "nosia_partial_top_k_enabled",
-    "parallel": "nosia_parallel_masks_enabled",
-    "pairs": "nosia_constrained_mtp_enabled",
-    "fast-top-k": "nosia_fast_top_k_enabled",
-    "fused-prefill": "nosia_fused_prefill_enabled",
-    "native-expert": "nosia_native_expert_enabled",
-}
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
     "mask": "nosia_grammar_mask_seconds",
@@ -109,14 +102,24 @@ def sample(job):
     }
 
 
+def check_settings(mode, values):
+    variant = "default" if mode == "reference" else mode
+    settings = {}
+    for key, value in values.items():
+        if key.startswith("nosia_") and (
+            key.endswith("_enabled") or key == "nosia_grammar_cache_mib"
+        ):
+            assert value == int(value)
+            settings[key] = int(value)
+    verify_switches("Nosia Nano 7.4.0", settings, variant)
+    return settings
+
+
 def run(mode, repeats):
     assert urlparse(BASE).hostname in ("127.0.0.1", "localhost", "::1")
     initial = metrics()
-    cached = mode in {"cache", "combined"}
-    assert initial["nosia_grammar_cache_mib"] == (32 if cached else 0)
-    for key, name in FLAGS.items():
-        enabled = mode == key or (mode == "combined" and key != "parallel")
-        assert initial[name] == enabled, f"unexpected {key} setting"
+    settings = check_settings(mode, initial)
+    cached = settings["nosia_grammar_cache_mib"] > 0
     assert initial["nosia_sessions"] >= 4
     cases = {}
     reports = {}
@@ -139,6 +142,9 @@ def run(mode, repeats):
                     row["elapsed"] = elapsed
                 runs.append(batch)
             after = metrics()
+            assert (
+                check_settings(mode, before) == check_settings(mode, after) == settings
+            )
             delta = {key: after[key] - before[key] for key in before}
             total = width * repeats
             assert delta['nosia_requests_total{outcome="completed"}'] == total
@@ -153,7 +159,11 @@ def run(mode, repeats):
                 assert delta["nosia_grammar_cache_hits_total"] == 0
             proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
             accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
-            assert (proposed > 0) == (mode in {"pairs", "combined"})
+            assert (proposed > 0) == bool(settings["nosia_constrained_mtp_enabled"])
+            sparse = int(delta["nosia_sparse_draft_tokens_total"])
+            assert 0 <= sparse <= proposed and (sparse > 0) == bool(
+                settings["nosia_sparse_draft_enabled"]
+            )
             times = {
                 name: {
                     "ms": delta[key + "_sum"] * 1000,
@@ -171,6 +181,7 @@ def run(mode, repeats):
             reports[label] = {
                 "stages": times,
                 "proposed": proposed,
+                "sparse_proposed": sparse,
                 "accepted": accepted,
             }
     return {
@@ -193,10 +204,17 @@ def summary(runs):
 
 
 def compare(reference, candidate):
-    assert reference["mode"] == "reference" and candidate["mode"] != "reference"
+    assert (reference["mode"] == "reference" and candidate["mode"] in VARIANTS) or (
+        reference["mode"],
+        candidate["mode"],
+    ) in {("pairs", "sparse-draft"), ("throughput", "throughput-sparse")}
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
     for name, base in reference["cases"].items():
+        if VARIANTS[candidate["mode"]].get("nosia_sparse_draft_enabled"):
+            metrics = candidate["metrics"][name]
+            assert type(metrics["sparse_proposed"]) is int
+            assert 0 < metrics["sparse_proposed"] <= metrics["proposed"]
         other = candidate["cases"][name]
         for run, trial in zip(base, other, strict=True):
             for a, b in zip(run, trial, strict=True):
@@ -211,6 +229,33 @@ def compare(reference, candidate):
 
 
 def self_test():
+    from performance import REQUIRED
+
+    for mode in (
+        "kernels",
+        "gb10",
+        "combined",
+        "shared-int4",
+        "gb10-int4",
+        "pipeline",
+        "throughput",
+        "throughput-sparse",
+    ):
+        trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
+        assert check_settings(mode, trial) == trial
+        for flag in (
+            "nosia_gb10_kernels_enabled",
+            "nosia_shared_int4_enabled",
+            "nosia_gb10_pipeline_enabled",
+            "nosia_sparse_draft_enabled",
+        ):
+            for value in (1 - trial.get(flag, 0), 0.5):
+                try:
+                    check_settings(mode, {**trial, flag: value})
+                except (ValueError, AssertionError):
+                    continue
+                raise AssertionError("incorrect kernel mode accepted")
+
     def frame(delta, reason=None):
         data = {"choices": [{"delta": delta, "finish_reason": reason}]}
         return b"data: " + json.dumps(data).encode()
@@ -240,6 +285,37 @@ def self_test():
     base = {"mode": "reference", "cases": {"schema": [[record]]}}
     candidate = {**base, "mode": "partial"}
     compare(base, candidate)
+    pairs = {**base, "mode": "pairs"}
+    sparse = {
+        **base,
+        "mode": "sparse-draft",
+        "metrics": {"schema": {"sparse_proposed": 5, "proposed": 6}},
+    }
+    compare(pairs, sparse)
+    fast = {**base, "mode": "throughput"}
+    short = {**sparse, "mode": "throughput-sparse"}
+    compare(fast, short)
+    for wrong in (False, 0, 7):
+        try:
+            compare(
+                fast,
+                {
+                    **short,
+                    "metrics": {"schema": {"sparse_proposed": wrong, "proposed": 6}},
+                },
+            )
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect throughput metrics accepted")
+    for bad in (
+        candidate,
+        {**sparse, "metrics": {"schema": {"sparse_proposed": 0, "proposed": 6}}},
+    ):
+        try:
+            compare(pairs, bad)
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect sparse draft comparison accepted")
     for bad in ({**record, "hash": "different"}, {**record, "tokens": 11}):
         try:
             compare(base, {**candidate, "cases": {"schema": [[bad]]}})
@@ -258,7 +334,9 @@ if __name__ == "__main__":
     group.add_argument(
         "--compare", nargs=2, type=Path, metavar=("REFERENCE", "CANDIDATE")
     )
-    group.add_argument("--mode", choices=["reference", "cache", "combined", *FLAGS])
+    group.add_argument(
+        "--mode", choices=["reference", *sorted(VARIANTS.keys() - {"default"})]
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repeats", type=int, default=7)
     args = parser.parse_args()

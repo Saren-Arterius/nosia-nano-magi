@@ -29,8 +29,19 @@ python3 tests/sparkmodelbench.py --self-test
 python3 tests/agent_tasks.py --self-test
 python3 tests/endurance.py --self-test
 python3 tests/context.py --self-test
+python3 tests/test_grouped.py
+python3 tests/test_routing.py
+python3 tests/test_batched_bf16.py
+python3 tests/test_pack_lanes.py
+python3 tests/test_prefill_pv.py
+python3 tests/test_suffix.py
+python3 tests/test_suffix_history.py
+python3 tests/test_fused_q8.py
 python3 tests/prefix_bench.py --self-test
-for test in test_block test_q8 test_select test_long test_low test_head test_sampling test_filter test_advanced test_cache test_pairs test_panel test_expert_decode test_windows test_decode_attention; do
+for test in test_block test_q8 test_select test_long test_low test_shared_int4 test_head test_sampling \
+  test_filter test_advanced test_cache test_pairs test_sparse_draft test_panel test_expert_decode \
+  test_grouped test_windows test_decode_attention test_routing test_batched_bf16 test_pack_lanes \
+  test_prefill_pv test_suffix test_fused_q8; do
   "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" -lcublas -lcublasLt -o "target/$test"
   "target/$test"
 done

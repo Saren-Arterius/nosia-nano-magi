@@ -80,6 +80,7 @@ struct Snapshot {
     cached: u64,
     generated: u64,
     drafted: u64,
+    sparse_drafted: u64,
     accepted: u64,
     prefill_time: Duration,
     prefills: u64,
@@ -187,6 +188,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_sparse_draft_enabled",
+            u8::from(settings.sparse_draft)
+        );
+        metric!(
+            gauge,
             "nosia_parallel_masks_enabled",
             u8::from(settings.parallel)
         );
@@ -204,6 +210,21 @@ impl Metrics {
             gauge,
             "nosia_native_expert_enabled",
             u8::from(settings.native_expert)
+        );
+        metric!(
+            gauge,
+            "nosia_gb10_kernels_enabled",
+            u8::from(settings.gb10_kernels)
+        );
+        metric!(
+            gauge,
+            "nosia_shared_int4_enabled",
+            u8::from(settings.shared_int4)
+        );
+        metric!(
+            gauge,
+            "nosia_gb10_pipeline_enabled",
+            u8::from(settings.gb10_pipeline)
         );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
@@ -252,6 +273,7 @@ impl Metrics {
             "vllm:spec_decode_num_draft_tokens_total",
             s.drafted
         );
+        metric!(counter, "nosia_sparse_draft_tokens_total", s.sparse_drafted);
         metric!(
             counter,
             "vllm:spec_decode_num_accepted_tokens_total",
@@ -324,9 +346,10 @@ impl Ticket {
     }
 
     // One ticket records totals for its whole decode batch.
-    pub fn speculation(&self, proposed: usize, accepted: usize) {
+    pub fn speculation(&self, proposed: usize, accepted: usize, sparse: usize) {
         let mut s = self.metrics.counters.lock().unwrap();
         s.drafted += proposed as u64;
+        s.sparse_drafted += sparse as u64;
         s.accepted += accepted as u64;
     }
 
@@ -431,6 +454,9 @@ mod tests {
             }
         }
         assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
+        assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
+        assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
+        assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);
         assert!(text.contains("nosia_prefix_snapshot_bytes_per_session "));
         assert_eq!(
             text.contains("nosia_paged_cache_mapped_bytes "),

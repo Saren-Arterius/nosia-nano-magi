@@ -42,10 +42,14 @@ const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROM
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
     pairs: bool,
+    sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
     fused_prefill: bool,
     native_expert: bool,
+    gb10_kernels: bool,
+    shared_int4: bool,
+    gb10_pipeline: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -64,17 +68,27 @@ impl Tuning {
             Some("1") => Ok(true),
             _ => bail!("expected 0 or 1 for {name}"),
         };
+        let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
+        ensure!(
+            !sparse_draft || pairs,
+            "NANO_SPARSE_DRAFT requires NANO_CONSTRAINED_MTP=1"
+        );
         Ok(Self {
             grammar_cache_mib: tokenizer::grammar_cache_bytes(
                 read("NANO_GRAMMAR_CACHE_MIB")
                     .as_deref()
                     .map(std::ffi::OsStr::new),
             )? >> 20,
-            pairs: flag("NANO_CONSTRAINED_MTP")?,
+            pairs,
+            sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
+            gb10_kernels: flag("NANO_GB10_KERNELS")?,
+            shared_int4: flag("NANO_SHARED_INT4")?,
+            gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -606,6 +620,49 @@ mod tests {
         assert_eq!(reply.text, "é");
     }
     #[test]
+    fn pipeline_requires_an_explicit_flag() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_PIPELINE").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_pipeline: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_int4_is_independent_and_default_off() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_SHARED_INT4").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let selected = parse("1")?;
+        assert!(selected.shared_int4);
+        assert!(!selected.gb10_kernels && !selected.native_expert && !selected.pairs);
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_kernels_are_explicit_and_independent() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_KERNELS").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let changed = parse("1")?;
+        assert!(changed.gb10_kernels);
+        assert!(!changed.native_expert && !changed.fused_prefill && !changed.pairs);
+        Ok(())
+    }
+
+    #[test]
     fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
         assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
         assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
@@ -622,6 +679,9 @@ mod tests {
         assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
+        assert!(all.sparse_draft && !tuning().sparse_draft);
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());
         assert!(!tuning().native_expert);
         assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
         assert!(!tuning().fused_prefill);

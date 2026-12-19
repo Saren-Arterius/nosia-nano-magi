@@ -110,12 +110,15 @@ int main() {
             std::vector<int> ids(n);
             std::vector<float> values(n);
             sampling::Candidate cut;
-            int tail;
+            int tail, outside;
             check(cudaMemcpy(ids.data(), f.ranks[0], n * sizeof(int), cudaMemcpyDeviceToHost));
             check(cudaMemcpy(values.data(), f.sorted[0], n * sizeof(float), cudaMemcpyDeviceToHost));
             check(cudaMemcpy(&cut, f.cuts, sizeof(cut), cudaMemcpyDeviceToHost));
             check(cudaMemcpy(&tail, f.ranks[0] + VOCAB - 1, sizeof(tail), cudaMemcpyDeviceToHost));
             assert((tail == -1) == compact);
+            check(cudaMemcpy(&outside, f.ranks[0] + sampling::max_partial, sizeof(outside),
+                             cudaMemcpyDeviceToHost));
+            assert((outside == -1) == compact);
             return std::tuple{ids, values, cut.score, cut.id};
         };
         reset();
@@ -328,6 +331,31 @@ int main() {
     assert(result.ids[0] == 1024 && result.ids[1] == last);
     benchmark(scratch, scores, defaults, mask.data());
 
+    // Cover all four Philox lanes with the same counter, high IDs, repeated
+    // scores and distinct parent peaks. Exercise every compact cutoff.
+    opt = replay;
+    std::fill(mask.begin(), mask.end(), 0);
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 21; ++i) {
+            int id = j * (VOCAB / 4) + (i * 2053 + 17) % (VOCAB / 4);
+            enable(id);
+            scores[id] = float((i + j) % 5) * 0.125f;
+        }
+    for (int k = 2; k <= sampling::max_partial; ++k) {
+        opt.top_k = k;
+        opt.top_p = k % 3 == 0 ? 1 : 0.9;
+        opt.min_p = k % 2 ? 0.8f : 0.f;
+        opt.seed = 0x7f3090d0a319a173ULL + k;
+        opt.position = k * 11;
+        parity(true, mask.data());
+        // No requested logprobs: draw just the ranked prefix without
+        // overwriting the first-pass maxima with a full-vocabulary draw.
+        auto *ws = static_cast<advanced::detail::Scratch *>(scratch);
+        sampling::Candidate first;
+        check(cudaMemcpy(&first, &ws->partial[0], sizeof(first), cudaMemcpyDeviceToHost));
+        assert(first.id == 3 * (VOCAB / 4) + 17 && first.score == scores[first.id]);
+    }
+
     // Fail closed on empty masks, invalid originals and broken scores,
     // including errors outside the eligible set. Scratch remains reusable.
     opt = defaults;
@@ -348,14 +376,21 @@ int main() {
     expect_error();
     opt.top_k = 40;
     expect_error();
+    opt.top_n = -1;
+    expect_error(); // Empty support must not become a prefix draw.
+    opt.top_n = 20;
     enable(last);
     opt.original = 2;
     expect_error();
     opt.original = -1;
     scores[1] = NAN;
     expect_error();
+    opt.top_n = -1;
+    expect_error(); // A masked invalid score must still abort the compact draw.
     scores[1] = 0;
     scores[2] = INFINITY;
+    expect_error();
+    opt.top_n = 20;
     expect_error();
     scores[2] = 0;
     bias[last] = NAN;

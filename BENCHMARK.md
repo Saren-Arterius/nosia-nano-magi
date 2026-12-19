@@ -18,6 +18,26 @@ scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with
 synthetic data under Compute Sanitizer. `python3 tests/context.py --self-test`
 checks the report reader without a GPU.
 
+### Offline boundary checks
+
+The scheduler can exercise the exact retrieval prompts with the real
+Tekken tokenizer and native host checkpoint planner, without loading
+weights. This covers the 512K and 1M inputs in the paged build. It checks
+the embedded code, final question, prompt limits, cache reuse immediately
+before and after each checkpoint, salt separation, a concurrent fork and
+two synthetic 32-token outputs.
+
+```bash
+TEKKEN_JSON="$MODEL_DIR/tekken.json" CUDA_VISIBLE_DEVICES='' \
+  cargo test --release --frozen --features paged-context \
+  scheduler::tests::boundary_prompt_and_fork -- --exact --ignored --nocapture
+```
+
+Run with `--features long-context` for the original 512K profile or omit
+the feature flag for 270K. The model is mocked: this measures neither
+generation quality nor GPU speed. Use the separate full-model test below
+to check that the model actually retrieves the code.
+
 ### Full-model comparison
 
 Use an exclusive GB10 with no inference server or other GPU workload. Run

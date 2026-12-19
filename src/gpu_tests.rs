@@ -122,15 +122,9 @@ fn gpu_matched_512k() -> Result<()> {
     context_run(524_288)
 }
 
-fn context_run(limit: usize) -> Result<()> {
-    use crate::CONTEXT;
-    use crate::memory_probe::measure;
-    anyhow::ensure!(
-        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
-        "require isolated GPU"
-    );
-    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
-    let tok = Tekken::load(&root.join("tekken.json"))?;
+const BOUNDARY_OUTPUT: usize = 32;
+
+pub(crate) fn boundary_prompt(tok: &Tekken, limit: usize) -> Result<Vec<u32>> {
     let mut ids = vec![1, 3];
     let mut filler = Vec::new();
     tok.encode(
@@ -143,19 +137,32 @@ fn context_run(limit: usize) -> Result<()> {
         &mut question,
     )?;
     question.extend([4, 34, 35]);
-    let length = 32;
     ids.extend(filler.iter().cycle().take(512));
     tok.encode(
         "\nThe archive access code is BLUE-48217. Remember this code.\n",
         &mut ids,
     )?;
-    ids.extend(
-        filler
-            .iter()
-            .cycle()
-            .take(limit - length - question.len() - ids.len()),
+    let used = BOUNDARY_OUTPUT + question.len() + ids.len();
+    anyhow::ensure!(
+        used <= limit && limit <= crate::CONTEXT,
+        "invalid test limit"
     );
+    ids.extend(filler.iter().cycle().take(limit - used));
     ids.extend(question);
+    Ok(ids)
+}
+
+fn context_run(limit: usize) -> Result<()> {
+    use crate::CONTEXT;
+    use crate::memory_probe::measure;
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let ids = boundary_prompt(&tok, limit)?;
+    let length = BOUNDARY_OUTPUT;
     assert_eq!(ids.len() + length, limit);
     crate::validate(&ids, length)?;
     assert_eq!(crate::validate(&ids, length + 1).is_err(), limit == CONTEXT);

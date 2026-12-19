@@ -34,14 +34,17 @@ def parse(text, context, limit):
     record = None
     pid = None
     test = "gpu_matched_512k" if context != limit else "gpu_context_boundary"
+    done = False
     for line in lines:
+        if line.startswith("test result:"):
+            done = True
         # With one test thread, libtest may print its status prefix on
         # the same line as the first stderr sample.
         line = line.removeprefix(f"test gpu_tests::{test} ... ")
         tag, _, payload = line.partition(" ")
         if tag not in ("memory", "boundary"):
             continue
-        require(record is None, "unexpected data after boundary")
+        require(not done and record is None, "misordered boundary evidence")
         row = json.loads(payload, object_pairs_hook=unique)
         require(isinstance(row, dict), "malformed reading")
         if pid is None:
@@ -49,6 +52,7 @@ def parse(text, context, limit):
         require(
             type(row.get("pid")) is int
             and row["pid"] == pid > 0
+            and type(row.get("context")) is int
             and row.get("context") == context,
             "mixed context or process",
         )
@@ -75,14 +79,16 @@ def parse(text, context, limit):
                 f"invalid {key}",
             )
         require(
-            row["gpu_samples"] <= row["samples"]
+            row["samples"] >= 2
+            and row["gpu_samples"] <= row["samples"]
             and (phase == "load" or row["gpu_samples"] == row["samples"]),
             "incomplete memory evidence",
         )
         phases[phase] = row
     require(record is not None and tuple(phases) == PHASES, "incomplete test")
     require(
-        record.get("limit") == limit
+        all(type(record.get(k)) is int for k in ("limit", "prompt_tokens", "sessions"))
+        and record.get("limit") == limit
         and record.get("prompt_tokens") == limit - 32
         and record.get("sessions") == 2,
         "unexpected test dimensions",
@@ -91,7 +97,7 @@ def parse(text, context, limit):
     require(
         isinstance(ids, list)
         and len(ids) == 32
-        and all(type(i) is int and 0 <= i < 262144 for i in ids),
+        and all(type(i) is int and 0 <= i < 262144 and i != 2 for i in ids),
         "invalid raw tokens",
     )
     answer = record.get("answer")
@@ -112,6 +118,12 @@ def parse(text, context, limit):
     )
     return {
         "phases": phases,
+        # A unified-memory machine reports the same physical memory through
+        # several interfaces. Do not combine process and host readings.
+        "peak_process_mib": max(p["peak_process_mib"] for p in phases.values()),
+        "min_available_kib": min(p["min_available_kib"] for p in phases.values()),
+        "min_swap_free_kib": min(p["min_swap_free_kib"] for p in phases.values()),
+        "decode_intervals_per_session": len(ids) - 1,
         "prompt_tokens_s": (limit - 32) / phases["prefill"]["elapsed_s"],
         "aggregate_decode_tokens_s": 62 / phases["decode"]["elapsed_s"],
         "mtp_acceptance": accepted / drafted,
@@ -189,12 +201,37 @@ def self_test():
     test.assertEqual(result["long_512k"]["mtp_acceptance"], 0.5)
     test.assertEqual(result["matched_prefill_change_pct"], 0.0)
     test.assertEqual(result["paged_1m"]["phases"]["fork"]["peak_process_mib"], 88000)
+    test.assertEqual(result["paged_1m"]["peak_process_mib"], 88000)
+    test.assertEqual(result["paged_512k"]["min_available_kib"], 10000000)
+    test.assertEqual(result["paged_512k"]["min_swap_free_kib"], 0)
+    test.assertEqual(result["paged_512k"]["decode_intervals_per_session"], 31)
+    test.assertEqual(result["paged_512k"]["prompt_tokens_s"], 262128)
+    varied = matched.replace(
+        '"peak_process_mib": 88000', '"peak_process_mib": 89000', 1
+    )
+    varied = varied.replace(
+        '"min_available_kib": 10000000', '"min_available_kib": 1', 1
+    )
+    varied = varied.replace('"elapsed_s": 2.0', '"elapsed_s": 3.0', 3)
+    changed = compare(base, varied, full)
+    test.assertEqual(changed["paged_512k"]["peak_process_mib"], 89000)
+    test.assertEqual(changed["paged_512k"]["min_available_kib"], 1)
+    test.assertAlmostEqual(changed["matched_prefill_change_pct"], -100 / 3)
+    test.assertEqual(changed["matched_decode_change_pct"], 0)
     for bad in (
         base,
         full,
         matched.replace("1055]", "1056]"),
         matched.replace("BLUE-48217", "BLUE-482170"),
         matched.replace('"drafts": 40', '"drafts": 0'),
+        matched.replace('"sessions": 2', '"sessions": 2.0'),
+        matched.replace('"context": 1048576', '"context": 1048576.0'),
+        matched.replace('"limit": 524288', '"limit": 524288.0'),
+        matched.replace('"prompt_tokens": 524256', '"prompt_tokens": 524256.0'),
+        matched.replace('"samples": 5', '"samples": 1')
+        .replace('"gpu_samples": 5', '"gpu_samples": 1')
+        .replace('"gpu_samples": 4', '"gpu_samples": 1'),
+        "\n".join([matched.splitlines()[-1], *matched.splitlines()[:-1]]),
         matched.replace('"accepted": 20', '"accepted": 44'),
         matched.replace('"elapsed_s": 2.0', '"elapsed_s": NaN'),
         matched.replace('"min_available_kib": 10000000', '"min_available_kib": -1'),
@@ -210,6 +247,8 @@ def self_test():
     ):
         with test.assertRaises(ValueError):
             compare(base, bad, full)
+    with test.assertRaises(ValueError):
+        compare(base, matched, full.replace("1024, 1025", "2, 1025"))
     print("context comparison self-test passed")
 
 

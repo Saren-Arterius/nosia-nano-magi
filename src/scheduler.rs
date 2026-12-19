@@ -2161,6 +2161,111 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON to exercise the exact GPU test prompt without weights"]
+    fn boundary_prompt_and_fork() -> Result<()> {
+        let tok = crate::Tekken::load(&std::path::PathBuf::from(
+            std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let mut limits = vec![crate::CONTEXT];
+        if crate::CONTEXT > 524288 {
+            limits.insert(0, 524288);
+        }
+        for limit in limits {
+            let ids = crate::gpu_tests::boundary_prompt(&tok, limit)?;
+            let n = ids.len();
+            assert_eq!(n + 32, limit);
+            assert_eq!(ids[..2], [1, 3]);
+            assert_eq!(ids[n - 3..], [4, 34, 35]);
+            let mut text = Vec::new();
+            for &id in &ids[2..n - 3] {
+                assert!(id >= 1000);
+                text.extend_from_slice(tok.piece(id)?);
+            }
+            let text = std::str::from_utf8(&text)?;
+            assert_eq!(text.matches("BLUE-48217").count(), 1);
+            assert!(
+                text.contains("\nThe archive access code is BLUE-48217. Remember this code.\n")
+            );
+            assert!(text.ends_with("\nWhat is the archive access code? Reply with the code only."));
+            crate::validate(&ids, 32)?;
+            assert_eq!(crate::validate(&ids, 33).is_err(), limit == crate::CONTEXT);
+
+            let ids: Arc<[u32]> = ids.into();
+            let req = || {
+                let mut r = request(1, 0, 32);
+                r.prompt.ids = ids.clone();
+                r.prompt.cache_salt = Some("archive".into());
+                r
+            };
+            let (q, rx) = queue_for(2);
+            let mut s = Scheduler::new(2);
+            let mut model = Mock::default();
+            let first = q.submit(req())?;
+            let mut pos = 0;
+            while pos < n {
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(model.prefills.last(), Some(&(0, pos, false, 0)));
+                pos = prefill_end(pos, n);
+            }
+            let calls = model.prefills.len();
+            let saved = s.slots[0].checkpoints;
+            assert!(saved.windows(2).all(|p| p[0] < p[1]));
+            assert_eq!(saved[4], n / BLOCK * BLOCK);
+            assert_eq!(saved[5], n);
+            for boundary in saved {
+                for edit in [boundary - 1, boundary] {
+                    if edit == n {
+                        continue;
+                    }
+                    let mut r = req();
+                    Arc::make_mut(&mut r.prompt.ids)[edit] ^= 1;
+                    let expected = saved
+                        .iter()
+                        .copied()
+                        .filter(|&k| k <= edit)
+                        .max()
+                        .unwrap_or(0);
+                    assert_eq!(s.choose(&r).unwrap().cached, expected);
+                }
+            }
+            let mut separate = req();
+            separate.prompt.cache_salt = Some("different".into());
+            assert_eq!(s.choose(&separate).unwrap().cached, 0);
+            let fork = q.submit(req())?;
+            assert!(s.step(&mut model, &rx));
+            assert_eq!(model.copies, [(0, 1, n)]);
+            assert_eq!(s.slots[1].checkpoints, saved);
+            assert_eq!(model.prefills.len(), calls + 1);
+            drop(q);
+            for _ in 0..=32 {
+                if !s.step(&mut model, &rx) {
+                    break;
+                }
+            }
+            assert!(s.slots.iter().all(|slot| slot.active.is_none()));
+            for (output, cached) in [(first, 0), (fork, n)] {
+                let mut generated = 0;
+                for chunk in output.rx.try_iter() {
+                    let chunk = chunk?;
+                    if generated == 0 {
+                        assert_eq!(chunk.cached_tokens, cached);
+                    }
+                    generated += chunk.ids.len();
+                    assert_eq!(chunk.finished, generated == 32);
+                }
+                assert_eq!(generated, 32);
+            }
+            #[cfg(feature = "paged-context")]
+            assert_eq!(model.released, [(0, true), (1, true)]);
+            eprintln!(
+                "offline context={} prompt={n} prefill_calls={calls} checkpoints={saved:?} fork={n} synthetic_outputs=2x32",
+                crate::CONTEXT
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn group_adjacent_windows_without_losing_the_last_checkpoint() {
         let (queue, rx) = queue();
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());

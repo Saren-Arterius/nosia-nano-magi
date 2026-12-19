@@ -36,6 +36,15 @@ def records():
 
 
 class GroupTests(unittest.TestCase):
+    def test_exact_route_marker_does_not_change_the_historical_sweep(self):
+        baseline = "\n".join(fixture())
+        marker = "Parallel route grouping: identical W1 and W2 at 1024, 2048 and 4096 rows"
+        full = baseline + "\n" + marker
+        self.assertEqual(grouped.grids(full), grouped.grids(baseline))
+        for bad in (full[:-1], full + "\n" + marker, marker + "\n" + baseline):
+            with self.assertRaises(ValueError):
+                grouped.grids(bad)
+
     def test_select_by_slower_of_two_improvements(self):
         lines = fixture()
         self.assertEqual(grouped.grids("\n".join(lines))["selected"], 9)

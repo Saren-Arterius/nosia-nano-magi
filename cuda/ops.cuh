@@ -129,8 +129,9 @@ template <class T> __global__ void embed(const BF *table, T *streams, const uint
 
 // For routed latent vectors pass nullptr for read. Otherwise mix all three
 // independent residuals *before* taking the norm.
-template <int N, bool MX = false, class In, class Out>
-__global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) {
+template <int N, class In, class Out>
+__device__ __forceinline__ void norm_row(const In *src, const BF *read, const BF *weight, Out *dst,
+                                         bool mx) {
     src += blockIdx.x * (read ? 3 * N : N);
     dst += blockIdx.x * N;
     float x[N / 256], sum = 0;
@@ -152,8 +153,22 @@ __global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) 
     for (int j = 0; j < N / 256; j++) {
         int i = threadIdx.x + 256 * j;
         float result = bf(x[j] * inv * float(weight[i]));
-        dst[i] = Out(MX ? warp_mx(result) : result);
+        dst[i] = Out(mx ? warp_mx(result) : result);
     }
+}
+
+template <int N, bool MX = false, class In, class Out>
+__global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) {
+    norm_row<N>(src, read, weight, dst, MX);
+}
+
+// Both readers see the streams as they were before the paired mixer.
+// The shortcut always feeds full BF16 projections, even for an MXFP8 main input.
+__global__ void norm_pair(const float *src, const BF *read, const BF *weight, float *dst, bool mx,
+                          const BF *route, const BF *other, float *shortcut) {
+    bool side = blockIdx.y != 0;
+    norm_row<D>(src, side ? route : read, side ? other : weight, side ? shortcut : dst,
+                mx && !side);
 }
 
 template <class T>

@@ -1190,6 +1190,8 @@ class Workflow(Fixture):
             "nosia_gb10_kernels_enabled": 0,
             "nosia_shared_int4_enabled": 0,
             "nosia_gb10_pipeline_enabled": 0,
+            "nosia_gb10_fusion_enabled": 0,
+            "nosia_gb10_projections_enabled": 0,
             "nosia_grammar_cache_mib": 0,
         }
         self.version = "Nosia Nano 9.2.1"
@@ -1316,6 +1318,8 @@ class Workflow(Fixture):
 
     def test_original_seven_series_uses_six_switches(self):
         self.version = "Nosia Nano 7.7.0"
+        del self.metrics["nosia_gb10_fusion_enabled"]
+        del self.metrics["nosia_gb10_projections_enabled"]
         for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
             del self.metrics[f"nosia_{name}_enabled"]
         meta = dict(self.meta, version=self.version)
@@ -1332,6 +1336,12 @@ class Workflow(Fixture):
             commit="dbacc635d1ef210b4ec00511c3054a0740fff17b",
         )
         integrated = dict(initial, commit="0159ac4a9a39f047a7b70df23ca83255ded9a108")
+        current = dict(self.meta, version=self.version)
+        bench.observe(self.client, current)
+        for key in ("nosia_gb10_projections_enabled", "nosia_gb10_fusion_enabled"):
+            del self.metrics[key]
+            with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+                bench.observe(self.client, current)
         bench.observe(self.client, integrated)
         for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
             del self.metrics[f"nosia_{name}_enabled"]

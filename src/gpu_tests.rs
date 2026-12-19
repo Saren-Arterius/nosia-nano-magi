@@ -445,13 +445,17 @@ pub(crate) fn compare_gb10(
         cases.push((name, ids, options));
     }
     let mut baseline = vec![None; cases.len()];
-    for (setting, combined, shared_int4, gb10_pipeline) in [
-        ("default", false, false, false),
-        ("pipeline", false, false, true),
-        ("gb10", true, false, false),
-        ("gb10-int4", true, true, false),
-        ("throughput", true, true, true),
-        ("restored", false, false, false),
+    for (setting, combined, shared_int4, gb10_pipeline, gb10_fusion, gb10_projections) in [
+        ("default", false, false, false, false, false),
+        ("pipeline", false, false, true, false, false),
+        ("gb10", true, false, false, false, false),
+        ("gb10-int4", true, true, false, false, false),
+        ("throughput", true, true, true, false, false),
+        ("throughput-fused", true, true, true, true, false),
+        ("throughput-projected", true, true, true, true, true),
+        ("projections", false, false, false, false, true),
+        ("fusion", false, false, false, true, false),
+        ("restored", false, false, false, false, false),
     ] {
         engine.set_trials(crate::Tuning {
             fast_top_k: combined,
@@ -460,6 +464,8 @@ pub(crate) fn compare_gb10(
             gb10_kernels: combined,
             shared_int4,
             gb10_pipeline,
+            gb10_fusion,
+            gb10_projections,
             ..Default::default()
         })?;
         for (i, (name, prompt, options)) in cases.iter().enumerate() {

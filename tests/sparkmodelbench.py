@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 CHECKPOINT = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
 PAGING_ONLY = "dbacc635d1ef210b4ec00511c3054a0740fff17b"
+PIPELINE_ONLY = {
+    "0159ac4a9a39f047a7b70df23ca83255ded9a108",
+    "23f755fa0634b5f70d0e5a3605e5de101f64d708",
+}
 PROFILES = {"standard": (270336, 8), "long": (524288, 4)}
 SUITE = "ecc51d7b4747dceda20e0b0f235ba353f9bf9359"
 PINS = {
@@ -1164,9 +1168,17 @@ def check_observation(snapshot, meta):
     legacy = meta["version"].startswith("Nosia Nano 7.") or (
         meta["version"] == "Nosia Nano 8.0.0" and meta["commit"] == PAGING_ONLY
     )
-    extra = {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"}
-    if not legacy or any(f"nosia_{name}_enabled" in stats for name in extra):
-        switches.update(extra)
+    pipeline = {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"}
+    projected = {"gb10_fusion", "gb10_projections"}
+    older = legacy or (
+        meta["version"] == "Nosia Nano 8.0.0" and meta["commit"] in PIPELINE_ONLY
+    )
+    if not legacy or any(
+        f"nosia_{name}_enabled" in stats for name in pipeline | projected
+    ):
+        switches.update(pipeline)
+    if not older or any(f"nosia_{name}_enabled" in stats for name in projected):
+        switches.update(projected)
     require(
         all(f"nosia_{name}_enabled" in stats for name in switches),
         "missing acceleration switch",

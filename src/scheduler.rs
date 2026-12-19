@@ -1434,11 +1434,22 @@ mod gpu_tests {
                 // Compare proposal counts only within the same cache state:
                 // the fourth cold prompt spans two prefill calls.
                 let mut control = [None; 2];
-                for (name, shared_int4, gb10_pipeline, sparse_draft) in [
-                    ("gb10", false, false, false),
-                    ("gb10-int4", true, false, false),
-                    ("throughput", true, true, false),
-                    ("throughput-sparse", true, true, true),
+                for (
+                    name,
+                    shared_int4,
+                    gb10_pipeline,
+                    gb10_fusion,
+                    gb10_projections,
+                    sparse_draft,
+                ) in [
+                    ("gb10", false, false, false, false, false),
+                    ("gb10-int4", true, false, false, false, false),
+                    ("throughput", true, true, false, false, false),
+                    ("throughput-sparse", true, true, false, false, true),
+                    ("throughput-fused", true, true, true, false, false),
+                    ("throughput-fused-sparse", true, true, true, false, true),
+                    ("throughput-projected", true, true, true, true, false),
+                    ("throughput-projected-sparse", true, true, true, true, true),
                 ] {
                     engine.set_trials(crate::Tuning {
                         fast_top_k: true,
@@ -1447,6 +1458,8 @@ mod gpu_tests {
                         gb10_kernels: true,
                         shared_int4,
                         gb10_pipeline,
+                        gb10_fusion,
+                        gb10_projections,
                         ..Default::default()
                     })?;
                     engine.set_partial(true);

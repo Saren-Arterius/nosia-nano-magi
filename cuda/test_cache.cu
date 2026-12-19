@@ -26,9 +26,11 @@ int main() {
     constexpr int n = 5 * WINDOW + 5;
     assert(!cudaSetDevice(0));
     assert(!cudaFree(nullptr));
-    auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false, false,
-                          false, false);
-    assert(error && !std::strcmp(error, "invalid cache configuration"));
+    for (bool accelerated : {false, true}) {
+        auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false,
+                              false, false, false, accelerated, accelerated);
+        assert(error && !std::strcmp(error, "invalid cache configuration"));
+    }
     assert(e->session_limit == 2);
     static_assert(SELECT_BYTES < (1200ULL << 20));
     static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);

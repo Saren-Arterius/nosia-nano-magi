@@ -18,6 +18,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/low.cuh");
     println!("cargo:rerun-if-changed=cuda/shared_int4.cuh");
     println!("cargo:rerun-if-changed=cuda/head.cuh");
+    println!("cargo:rerun-if-changed=cuda/head_projection.cuh");
+    println!("cargo:rerun-if-changed=cuda/mixer_decode.cuh");
     println!("cargo:rerun-if-changed=cuda/sampling.cuh");
     println!("cargo:rerun-if-changed=cuda/filter.cuh");
     println!("cargo:rerun-if-changed=cuda/advanced.cuh");
@@ -30,6 +32,9 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/batched_bf16.cuh");
     println!("cargo:rerun-if-changed=cuda/routing.cuh");
     println!("cargo:rerun-if-changed=cuda/pack_lanes.cuh");
+    println!("cargo:rerun-if-changed=cuda/route_tiles.cuh");
+    println!("cargo:rerun-if-changed=cuda/gate_packing.cuh");
+    println!("cargo:rerun-if-changed=cuda/latent.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill_pv.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill_qk.cuh");
     let mut nvcc = Command::new(cuda.join("bin/nvcc"));

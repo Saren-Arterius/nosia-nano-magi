@@ -226,6 +226,16 @@ impl Metrics {
             "nosia_gb10_pipeline_enabled",
             u8::from(settings.gb10_pipeline)
         );
+        metric!(
+            gauge,
+            "nosia_gb10_fusion_enabled",
+            u8::from(settings.gb10_fusion)
+        );
+        metric!(
+            gauge,
+            "nosia_gb10_projections_enabled",
+            u8::from(settings.gb10_projections)
+        );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);
@@ -457,6 +467,11 @@ mod tests {
         assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);
+        assert_eq!(text.matches("\nnosia_gb10_fusion_enabled 0\n").count(), 1);
+        assert_eq!(
+            text.matches("\nnosia_gb10_projections_enabled 0\n").count(),
+            1
+        );
         assert!(text.contains("nosia_prefix_snapshot_bytes_per_session "));
         assert_eq!(
             text.contains("nosia_paged_cache_mapped_bytes "),

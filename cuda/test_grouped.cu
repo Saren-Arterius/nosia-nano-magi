@@ -1,6 +1,7 @@
 // Real projection dimensions. Compare every W1 packed byte (including scales)
 // and every W2 BF16 value for all ten routed experts.
 #include "prefill.cuh"
+#include "route_tiles.cuh"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -67,8 +68,11 @@ struct Test {
     }
     static constexpr int variants = std::size(prefill_trial::grid);
 
-    void launch(int n, uint8_t *y, int v) {
-        if (prefill_trial::width(v) == 16)
+    void launch(int n, uint8_t *y, int v, bool parallel = false) {
+        if (parallel)
+            route_tiles::launch(route_tiles::mode(n), n, routes, groups,
+                                reinterpret_cast<int *>(y));
+        else if (prefill_trial::width(v) == 16)
             group_routes<16><<<1, 512>>>(routes, groups, n);
         else
             group_routes<32><<<1, 512>>>(routes, groups, n);
@@ -82,6 +86,18 @@ struct Test {
         int size = n * (up + down);
         assert(!cudaMemset(ref, 0, size));
         launch(n, ref, 0);
+        if (route_tiles::mode(n)) {
+            assert(size >= int(route_tiles::words * sizeof(int)));
+            assert(!cudaMemset(dst, 255, size));
+            launch(n, dst, 0, true);
+            assert(!cudaMemset(bad, 0, sizeof(int)));
+            mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
+                                    reinterpret_cast<unsigned *>(dst), size / 4, bad, nullptr,
+                                    n * 10);
+            int different;
+            assert(!cudaMemcpy(&different, bad, sizeof(int), cudaMemcpyDeviceToHost));
+            assert(!different);
+        }
         for (int v = 1; v < variants; v++) {
             assert(!cudaMemset(dst, 255, size));
             launch(n, dst, v);
@@ -151,4 +167,5 @@ int main() {
                 }
     }
     puts("MXFP4 prefill: exact W1 bytes, scales and W2 outputs on full and partial tiles");
+    puts("Parallel route grouping: identical W1 and W2 at 1024, 2048 and 4096 rows");
 }

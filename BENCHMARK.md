@@ -15,7 +15,14 @@ these startup estimates, in bytes:
 These are calculated budgets. Physical cache mappings grow by 90 MiB per
 8,192 rows per session on the tested GB10. `NANO_TRUSTED_GB10=1 bash
 scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with
-synthetic data under Compute Sanitizer. `python3 tests/context.py --self-test`
+synthetic data under Compute Sanitizer. `test_paged_selection` checks 416 rows
+against an independent tie-breaking and attention oracle. It replays graphs
+after remapping, including the transitions at 4K, 8K, 16K and 32K and the
+last target and draft positions at 1M. The measured result on GB10 was
+851,968 matching indices and 1,703,936 matching attention values under
+memcheck, initcheck and synccheck. This checks synthetic keys and values;
+retrieval with the checkpoint requires the three runs below.
+`python3 tests/context.py --self-test`
 checks the report reader without a GPU.
 
 ### Offline boundary checks

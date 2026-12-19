@@ -7,6 +7,14 @@ GPU or credentials. `--prepare` and `--validate` are also offline.
 Add `--suite /path/to/sparkmodelbench` to `--self-test` to also exercise
 the upstream validators with synthetic data.
 
+Archive both server observations. Validation requires binary acceleration
+switches, constrained MTP for sparse proposals and zero retired sessions
+when the paged gauge is present. The original 7.7–7.9 and 8.0.0 paging
+candidate (`dbacc635d1ef210b4ec00511c3054a0740fff17b`) expose six switches.
+Accelerated builds also report sparse draft, GB10 kernels, shared INT4 and
+the GB10 pipeline. A partial set is rejected. The source checkout must still
+match the prepared commit, including for offline validation.
+
 ## Prepare one profile
 
 Use a trusted local SparkModelBench checkout at

@@ -25,6 +25,7 @@ from statistics import median
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 CHECKPOINT = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+PAGING_ONLY = "dbacc635d1ef210b4ec00511c3054a0740fff17b"
 PROFILES = {"standard": (270336, 8), "long": (524288, 4)}
 SUITE = "ecc51d7b4747dceda20e0b0f235ba353f9bf9359"
 PINS = {
@@ -1143,20 +1144,41 @@ def check_observation(snapshot, meta):
     )
     stats = snapshot["metrics"]
     for key, value in gauges(meta).items():
-        equal(stats[key], value, key)
+        equal(stats.get(key), value, key)
+    equal(stats.get("nosia_paged_cache_retired_sessions", 0), 0, "retired sessions")
     require(
-        count(stats["nosia_prefix_snapshots_per_session"]) in (2, 6),
+        count(stats.get("nosia_prefix_snapshots_per_session")) in (2, 6),
         "wrong snapshot count",
     )
-    count(stats["nosia_grammar_cache_mib"], 0, 256)
-    for name in (
+    count(stats.get("nosia_grammar_cache_mib"), 0, 256)
+    switches = {
         "constrained_mtp",
         "fused_prefill",
         "parallel_masks",
         "partial_top_k",
         "fast_top_k",
-    ):
-        count(stats[f"nosia_{name}_enabled"], 0, 1)
+        "native_expert",
+    }
+    # The original paging build and its accelerated successor both say 8.0.0.
+    # Only the former can use the original six-switch metrics format.
+    legacy = meta["version"].startswith("Nosia Nano 7.") or (
+        meta["version"] == "Nosia Nano 8.0.0" and meta["commit"] == PAGING_ONLY
+    )
+    extra = {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"}
+    if not legacy or any(f"nosia_{name}_enabled" in stats for name in extra):
+        switches.update(extra)
+    require(
+        all(f"nosia_{name}_enabled" in stats for name in switches),
+        "missing acceleration switch",
+    )
+    for key, value in stats.items():
+        if key.startswith("nosia_") and key.endswith("_enabled"):
+            count(value, 0, 1)
+    require(
+        not stats.get("nosia_sparse_draft_enabled")
+        or stats["nosia_constrained_mtp_enabled"],
+        "sparse draft requires constrained MTP",
+    )
 
 
 def observe(http, meta):
@@ -1174,7 +1196,11 @@ def observe(http, meta):
             if (
                 name in gauges(meta)
                 or name
-                in ("nosia_prefix_snapshots_per_session", "nosia_grammar_cache_mib")
+                in (
+                    "nosia_prefix_snapshots_per_session",
+                    "nosia_grammar_cache_mib",
+                    "nosia_paged_cache_retired_sessions",
+                )
                 or (name.startswith("nosia_") and name.endswith("_enabled"))
             ):
                 require(name not in stats, "duplicate metric")

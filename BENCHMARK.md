@@ -92,6 +92,11 @@ KiB from `/proc/meminfo`. The sampler waits 250 ms between reads and takes
 a final sample. Brief spikes may fall between samples. Host and GPU memory
 share the same physical pool on GB10; never add these figures. Decode
 throughput counts 31 intervals per stream, excluding the two first tokens.
+Keep stdout and stderr together as shown. The reader checks the exact test
+name, phase order, PID, field sets, maximum sample count for each interval,
+the final boundary record and the timed Rust success line. The five phase
+durations must fit inside the test duration. A synthetic log can exercise
+these checks but cannot establish GPU performance or retrieval accuracy.
 The comparison describes one retrieval case. Broader quality, endurance
 and full-model memory measurements are still pending.
 

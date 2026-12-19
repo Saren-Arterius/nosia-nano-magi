@@ -141,3 +141,107 @@ fn python_client_loopback() -> Result<()> {
         Ok(())
     })
 }
+
+fn agent_reply(tok: &Tekken, turn: usize, job: &scheduler::Job) -> Result<()> {
+    // Both APIs run lookup, invoice and recovery in order. The recovery
+    // request ends mid-argument and retries the same first eight tokens.
+    let (tool, text) = match if turn < 16 { turn % 8 } else { turn } {
+        0 | 2 | 5 | 6 => ("lookup", r#"{"order_id":"O-2923456789"}"#),
+        1 => ("", r#"{"tracking":"TR-123456789abc"}"#),
+        3 => ("quote", r#"{"sku":"S-12345678","quantity":3}"#),
+        4 => ("", r#"{"receipt":"Q-987654321def","total_cents":69}"#),
+        7 => ("", r#"{"sku":"S-12345678","quantity":3}"#),
+        16 => ("", r#"{"city":"Paris","count":3}"#),
+        17 => ("record", r#"{"city":"Paris","count":3}"#),
+        18 => ("", "def find(items, x):\n    return items.index(x)"),
+        19..=22 => ("", "The Moon's gravity raises tides."),
+        _ => bail!("unexpected fixture request"),
+    };
+    let mut ids = vec![];
+    if !tool.is_empty() {
+        ids.push(crate::chat::TOOL_CALL);
+        tok.encode(tool, &mut ids)?;
+        ids.push(crate::chat::ARGS);
+    }
+    tok.encode(text, &mut ids)?;
+    if matches!(turn, 5 | 13) {
+        ids.truncate(8);
+    } else {
+        ids.push(EOS);
+    }
+    let cached = match turn {
+        21 => job.prompt_length(),
+        22 => 18432,
+        _ => 0,
+    };
+    for (i, &id) in ids.iter().enumerate() {
+        job.fixture_chunk(&[id], cached, i + 1 == ids.len())?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TEKKEN_JSON and Python 3; synthetic agent responses"]
+fn agent_protocol_loopback() -> Result<()> {
+    let tok = Tekken::load(Path::new(
+        &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+    ))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let mut random = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let key = random.map(|b| format!("{b:02x}")).concat();
+    let access = Access::new(Ipv4Addr::LOCALHOST, Some(key.clone()))?;
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let server = scope.spawn(|| -> Result<()> {
+            let mut turns = 0;
+            let mut probes = 0;
+            for socket in listener.incoming() {
+                let socket = socket?;
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                ensure!(socket.peer_addr()?.ip().is_loopback(), "nonlocal client");
+                let (queue, rx) = scheduler::queue_for(crate::server_sessions(None)?);
+                thread::scope(|s| -> Result<()> {
+                    let tok = &tok;
+                    let access = &access;
+                    let worker = s.spawn(move || connection(tok, &queue, &socket, access));
+                    match rx.recv_timeout(Duration::from_secs(12)) {
+                        Ok(jobs) => {
+                            let [job] = jobs.as_slice() else {
+                                bail!("unexpected choices");
+                            };
+                            // Decoding::new canonicalizes greedy draws to seed zero.
+                            assert_eq!(job.seed(), 0);
+                            agent_reply(tok, turns, job)?;
+                            turns += 1;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            assert_eq!(turns, 16);
+                            probes += 1;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    worker.join().unwrap()
+                })?;
+            }
+            assert_eq!((turns, probes), (23, 1));
+            Ok(())
+        });
+        let outcome = Command::new("timeout")
+            .args(["120", "python3", "-B", "tests/agent_loopback.py"])
+            .arg(addr.port().to_string())
+            .env_clear()
+            .env("PATH", env::var_os("PATH").context("missing PATH")?)
+            .env("PYTHONNOUSERSITE", "1")
+            .env("NANO_SOCKET_FIXTURE", &key)
+            .status();
+        done.store(true, Ordering::Release);
+        drop(TcpStream::connect_timeout(&addr, Duration::from_secs(1))?);
+        server.join().unwrap()?;
+        ensure!(outcome?.success(), "Python agent checks failed");
+        Ok(())
+    })
+}

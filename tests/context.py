@@ -57,26 +57,47 @@ def parse(text, context, limit):
 
     lines = text.splitlines()
     outcomes = [line for line in lines if line.startswith("test result:")]
+    require(len(outcomes) == 1, "expected one Rust test result")
+    outcome = re.fullmatch(
+        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ([0-9]+\.[0-9]+)s",
+        outcomes[0],
+    )
     require(
-        len(outcomes) == 1
-        and outcomes[0].startswith("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "expected one successful Rust test",
+        outcome and math.isfinite(float(outcome[1])),
+        "expected one successful timed Rust test",
     )
     phases = {}
     record = None
     pid = None
     test = "gpu_matched_512k" if context != limit else "gpu_context_boundary"
+    prefix = f"test gpu_tests::{test} ... "
+    starts = [line for line in lines if line.startswith("test ") and " ... " in line]
+    require(len(starts) == 1 and starts[0].startswith(prefix), "wrong Rust test")
+    require(
+        lines.count("ok") == 1
+        and "FAILED" not in lines
+        and lines.index("ok") < lines.index(outcomes[0]),
+        "missing Rust test completion",
+    )
     done = False
+    started = False
     for line in lines:
         if line.startswith("test result:"):
             done = True
         # With one test thread, libtest may print its status prefix on
         # the same line as the first stderr sample.
-        line = line.removeprefix(f"test gpu_tests::{test} ... ")
+        if line.startswith(prefix):
+            started = True
+            line = line.removeprefix(prefix)
+            require(
+                not line or line.startswith("memory "), "unexpected Rust test prefix"
+            )
+        if line == "ok":
+            require(record is not None, "early Rust test completion")
         tag, _, payload = line.partition(" ")
         if tag not in ("memory", "boundary"):
             continue
-        require(not done and record is None, "misordered boundary evidence")
+        require(started and not done and record is None, "misordered boundary evidence")
         row = json.loads(payload, object_pairs_hook=unique)
         require(isinstance(row, dict), "malformed reading")
         if pid is None:
@@ -89,8 +110,38 @@ def parse(text, context, limit):
             "mixed context or process",
         )
         if tag == "boundary":
+            require(
+                row.keys()
+                == {
+                    "pid",
+                    "context",
+                    "limit",
+                    "prompt_tokens",
+                    "sessions",
+                    "ids",
+                    "answer",
+                    "drafts",
+                    "accepted",
+                },
+                "unexpected boundary fields",
+            )
             record = row
             continue
+        require(
+            row.keys()
+            == {
+                "pid",
+                "context",
+                "phase",
+                "elapsed_s",
+                "samples",
+                "gpu_samples",
+                "peak_process_mib",
+                "min_available_kib",
+                "min_swap_free_kib",
+            },
+            "unexpected memory fields",
+        )
         phase = row.get("phase")
         require(phase in PHASES and phase not in phases, "unexpected phase")
         seconds = row.get("elapsed_s")
@@ -112,12 +163,21 @@ def parse(text, context, limit):
             )
         require(
             row["samples"] >= 2
+            # The first and final reads are unconditional; each additional
+            # sample requires a full 250 ms wait in memory_probe::measure.
+            and (row["samples"] - 2) * 0.25 <= seconds + 0.01
             and row["gpu_samples"] <= row["samples"]
             and (phase == "load" or row["gpu_samples"] == row["samples"]),
             "incomplete memory evidence",
         )
         phases[phase] = row
     require(record is not None and tuple(phases) == PHASES, "incomplete test")
+    # Rust's test harness prints elapsed time rounded to centiseconds. All
+    # phases run sequentially within the test, with probing overhead between them.
+    require(
+        sum(p["elapsed_s"] for p in phases.values()) <= float(outcome[1]) + 0.01,
+        "phase times exceed test duration",
+    )
     require(
         all(type(record.get(k)) is int for k in ("limit", "prompt_tokens", "sessions"))
         and record.get("limit") == limit
@@ -217,10 +277,13 @@ def self_test():
             "sessions": 2,
             "answer": "BLUE-48217\n",
         }
+        name = "gpu_context_boundary" if context == limit else "gpu_matched_512k"
+        readings[0] = f"test gpu_tests::{name} ... " + readings[0]
         readings.extend(
             [
                 "boundary " + json.dumps(record),
-                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 9.18s",
+                "ok",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 15.18s",
             ]
         )
         return "\n".join(readings)
@@ -237,7 +300,7 @@ def self_test():
 
     result = checked(base, matched, full)
     test.assertEqual(
-        checked("test gpu_tests::gpu_context_boundary ... " + base, matched, full),
+        checked(base.replace(" ... memory", " ... \nmemory"), matched, full),
         result,
     )
     test.assertEqual(result["paged_1m"]["prompt_tokens_s"], 524272)
@@ -250,6 +313,19 @@ def self_test():
     test.assertEqual(result["paged_512k"]["min_swap_free_kib"], 0)
     test.assertEqual(result["paged_512k"]["decode_intervals_per_session"], 31)
     test.assertEqual(result["paged_512k"]["prompt_tokens_s"], 262128)
+    for misplaced in (
+        "ok\n" + matched.replace("\nok\n", "\n"),
+        matched.replace("\nok\n", "\n") + "\nok",
+        matched.replace("\nboundary ", "\nok\nboundary ").replace(
+            "\nok\ntest", "\ntest"
+        ),
+        matched.replace(" ... memory", " ... FAILED\nmemory"),
+        matched.replace(
+            "\nok\n", "\ntest gpu_tests::gpu_context_boundary ... ok\nok\n"
+        ),
+    ):
+        with test.assertRaisesRegex(ValueError, "Rust test"):
+            checked(base, misplaced, full)
     varied = matched.replace(
         '"peak_process_mib": 88000', '"peak_process_mib": 89000', 1
     )
@@ -265,6 +341,20 @@ def self_test():
     for bad in (
         base,
         full,
+        matched.replace("gpu_matched_512k", "gpu_context_boundary"),
+        matched.replace("test gpu_tests::gpu_matched_512k ... ", ""),
+        matched.replace("15.18s", "1.18s"),
+        matched.replace("15.18s", "15.18s FAILED"),
+        matched.replace("15.18s", "infs"),
+        matched.replace('"phase": "decode"', '"phase": "decode", "untracked": NaN'),
+        matched.replace(
+            '"min_available_kib": 10000000',
+            '"min_available_kib": 10000000, "untracked": 2',
+        ),
+        matched.replace('"sessions": 2', '"sessions": 2, "profile": "other"'),
+        matched.replace('"elapsed_s": 2.0', '"elapsed_s": 0.01'),
+        matched.replace('"samples": 5', '"samples": 999999'),
+        matched.replace("ok\ntest result:", "FAILED\ntest result:"),
         matched.replace("BLUE-48217", "BLUE-482170"),
         matched.replace('"drafts": 40', '"drafts": 0'),
         matched.replace('"sessions": 2', '"sessions": 2.0'),

@@ -798,6 +798,55 @@ class Evidence(Fixture):
     def test_complete_even_with_model_mistakes(self):
         bench.validate_raw(self.raw, self.meta)
 
+    def test_reasoning_only_stream_does_not_count_as_visible(self):
+        trial = stream(5, output="")
+        digest = hashlib.sha256(b"hidden").hexdigest()
+        trial.update(
+            reasoning_characters=6, reasoning_sha256=digest, stream_sha256=digest
+        )
+        with self.assertRaisesRegex(ValueError, "visible token without output"):
+            bench.check_stream(trial, 5)
+        trial["time_to_first_visible_seconds"] = None
+        self.assertEqual(bench.check_stream(trial, 5), 5)
+        self.assertEqual(bench.completion("code", trial)["error"], "no visible answer")
+        trial["stream_sha256"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "reasoning stream"):
+            bench.check_stream(trial, 5)
+
+    def test_malformed_structured_answer_fails_gate(self):
+        for text, reason in (("{", "invalid JSON:"), ("[]", "expected an array")):
+            row = {"output": text, "finish_reason": "stop"}
+            gate = bench.completion("structured", row)
+            self.assertFalse(gate["valid"])
+            self.assertTrue(gate["error"].startswith(reason))
+        record = {"task": "long-context-retrieval", "answer": "```json\n{bad}\n```"}
+        self.assertEqual(
+            bench.evidence_checks(record), {"json_only": False, "exact_evidence": False}
+        )
+
+    def test_truncated_needle_tail_still_requires_an_eight_digit_result(self):
+        file = self.raw / "needles.json"
+        data = load(file)
+        row = data["cases"][1]
+        row["output_tail"] = "x" * 120
+        dump(file, data)
+        bench.needles(self.raw, PLAN["needles"])
+        row["got"] = "wrong"
+        dump(file, data)
+        with self.assertRaisesRegex(ValueError, "invalid retrieval answer"):
+            bench.needles(self.raw, PLAN["needles"])
+
+    def test_invalid_tool_call_requires_error_and_diagnostic(self):
+        row = load(self.raw / task_file("go-worker-pool"))
+        row["calls"][0]["result"] = {"kind": "invalid_tool_call", "error": " "}
+        with self.assertRaisesRegex(ValueError, "missing tool error"):
+            bench.quality_trace(row, PLAN)
+        row["calls"][0]["result"]["error"] = "fixture error"
+        with self.assertRaisesRegex(ValueError, "invalid tool count"):
+            bench.quality_trace(row, PLAN)
+        row["tool_diagnostics"]["invalid_calls"] = 1
+        bench.quality_trace(row, PLAN)
+
     def test_quality_execution_requires_the_runtime_result(self):
         file = self.raw / task_file("go-worker-pool")
         for name in ("run_tests", "format_go"):
@@ -1136,6 +1185,11 @@ class Workflow(Fixture):
             "nosia_parallel_masks_enabled": 0,
             "nosia_partial_top_k_enabled": 0,
             "nosia_fused_prefill_enabled": 0,
+            "nosia_native_expert_enabled": 0,
+            "nosia_sparse_draft_enabled": 0,
+            "nosia_gb10_kernels_enabled": 0,
+            "nosia_shared_int4_enabled": 0,
+            "nosia_gb10_pipeline_enabled": 0,
             "nosia_grammar_cache_mib": 0,
         }
         self.version = "Nosia Nano 9.2.1"
@@ -1231,6 +1285,67 @@ class Workflow(Fixture):
             self.assertEqual(
                 [x.name for x in self.run_dir.iterdir()], ["appliance.json"]
             )
+
+    def test_require_accelerator_state_and_full_session_capacity(self):
+        bench.observe(self.client, self.meta)
+        toggles = [k for k in self.metrics if k.endswith("_enabled")]
+        for key in toggles:
+            with self.subTest(key=key), patch.dict(self.metrics):
+                del self.metrics[key]
+                with self.assertRaises(ValueError):
+                    bench.observe(self.client, self.meta)
+                self.metrics[key] = 2
+                with self.assertRaises(ValueError):
+                    bench.observe(self.client, self.meta)
+        with patch.dict(self.metrics, {"nosia_sparse_draft_enabled": 1}):
+            with self.assertRaises(ValueError):
+                bench.observe(self.client, self.meta)
+            self.metrics["nosia_constrained_mtp_enabled"] = 1
+            observed = bench.observe(self.client, self.meta)
+            self.assertEqual(observed["metrics"], self.metrics)
+        with (
+            patch.dict(self.metrics, {"nosia_future_enabled": 3}),
+            self.assertRaises(ValueError),
+        ):
+            bench.observe(self.client, self.meta)
+        with (
+            patch.dict(self.metrics, {"nosia_paged_cache_retired_sessions": 1}),
+            self.assertRaises(ValueError),
+        ):
+            bench.observe(self.client, self.meta)
+
+    def test_original_seven_series_uses_six_switches(self):
+        self.version = "Nosia Nano 7.7.0"
+        for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
+            del self.metrics[f"nosia_{name}_enabled"]
+        meta = dict(self.meta, version=self.version)
+        bench.observe(self.client, meta)
+        del self.metrics["nosia_native_expert_enabled"]
+        with self.assertRaises(ValueError):
+            bench.observe(self.client, meta)
+
+    def test_paging_and_integrated_builds_share_a_version_but_not_switches(self):
+        self.version = "Nosia Nano 8.0.0"
+        initial = dict(
+            self.meta,
+            version=self.version,
+            commit="dbacc635d1ef210b4ec00511c3054a0740fff17b",
+        )
+        integrated = dict(initial, commit="0159ac4a9a39f047a7b70df23ca83255ded9a108")
+        bench.observe(self.client, integrated)
+        for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
+            del self.metrics[f"nosia_{name}_enabled"]
+            with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+                bench.observe(self.client, integrated)
+        bench.observe(self.client, initial)
+        with (
+            patch.dict(self.metrics, {"nosia_shared_int4_enabled": 0}),
+            self.assertRaisesRegex(ValueError, "missing acceleration switch"),
+        ):
+            bench.observe(self.client, initial)
+        del self.metrics["nosia_native_expert_enabled"]
+        with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+            bench.observe(self.client, initial)
 
     def test_no_success_manifest_if_runner_fails_or_configuration_changes(self):
         for fault in ("runner", "server", "missing"):

@@ -1,4 +1,5 @@
-"""Evaluate streamed Nano tool turns. Offline: --self-test. Live: --live --output NEW.json.
+"""Evaluate streamed Nano tool turns. Offline: --self-test or --validate FILE.
+Live: --live --output NEW.json.
 
 The client requires one call per tool turn, letting the model select the tool
 and supply the arguments. The last turn requests JSON without enabled tools.
@@ -58,8 +59,15 @@ def decode(text, reason="malformed_stream"):
     def invalid(_):
         raise Failure(reason)
 
+    def finite(text):
+        value = float(text)
+        require(math.isfinite(value), reason)
+        return value
+
     try:
-        return json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+        return json.loads(
+            text, object_pairs_hook=unique, parse_constant=invalid, parse_float=finite
+        )
     except (ValueError, RecursionError):
         raise Failure(reason) from None
 
@@ -433,6 +441,7 @@ def evaluate(api, task, case, send):
     prompt, tools, steps, expected = scenario(task, case)
     history = [{"role": "user", "content": prompt}]
     used_calls = set()
+    responses = set()
     fragment = None
     row = {
         "api": api,
@@ -455,6 +464,8 @@ def evaluate(api, task, case, send):
             row["requests"].append(turn)
             body = request_body(api, history, tools, expected, turn)
             exchange(api, body, send, turn)
+            require(turn["id"] not in responses, "duplicate_response_id")
+            responses.add(turn["id"])
             cut = turn["finish"] in ("length", "incomplete")
             if phase == "truncate":
                 require(
@@ -565,6 +576,199 @@ def save(path, repeats, send):
     return report
 
 
+def matching_json(turn, expected):
+    """Reproduce common serializations of this known synthetic JSON object."""
+    for fields in (expected, dict(reversed(list(expected.items())))):
+        for options in ({}, {"separators": (",", ":")}, {"indent": 2}, {"indent": 4}):
+            data = json.dumps(fields, **options).encode()
+            if (
+                len(data) == turn["payload_bytes"]
+                and hashlib.sha256(data).hexdigest() == turn["payload_sha256"]
+            ):
+                return data
+    return None
+
+
+def validate(report, *, verify_payloads=False):
+    """Rebuild a successful receipt without reading credentials or running tools.
+
+    Compare length and digest to the closed tool table. Legal alternative
+    formatting may be unverifiable when raw responses have been discarded.
+    """
+
+    def equal(value, expected):
+        require(
+            json.dumps(value, sort_keys=True, allow_nan=False)
+            == json.dumps(expected, sort_keys=True, allow_nan=False),
+            "inconsistent_receipt",
+        )
+
+    def stamp(value):
+        parsed = datetime.fromisoformat(value)
+        require(parsed.tzinfo == UTC, "invalid_timestamp")
+        return parsed
+
+    def valid_time(value):
+        return type(value) in (float, int) and 0 < value < math.inf
+
+    require(
+        report.keys()
+        == SETTINGS.keys()
+        | {"started_at", "finished_at", "repeats", "summary", "tasks", "results"}
+    )
+    equal({k: report[k] for k in SETTINGS}, SETTINGS)
+    repeats = report["repeats"]
+    require(type(repeats) is int and 1 <= repeats <= 10)
+    rows = report["results"]
+    require(isinstance(rows, list) and len(rows) == len(TASKS) * len(ROUTES) * repeats)
+    last = stamp(report["started_at"])
+    orders = set()
+    groups = {}
+    matched = total = 0
+    for api in ROUTES:
+        for task in TASKS:
+            i = len(groups) * repeats
+            batch = rows[i : i + repeats]
+            for row in batch:
+                require(
+                    row.keys()
+                    == {
+                        "api",
+                        "task",
+                        "prompt",
+                        "expected",
+                        "started_at",
+                        "requests",
+                        "failure",
+                        "success",
+                        "usage",
+                        "end_to_end_ms",
+                    }
+                )
+                require(
+                    row["success"] is True and row["failure"] is None, "failed_task"
+                )
+                require((row["api"], row["task"]) == (api, task))
+                require(last <= (last := stamp(row["started_at"])))
+                match = re.match(
+                    r"Use lookup for order_id (O-[a-f0-9]{10})\. ", row["prompt"]
+                )
+                require(match and match[1] not in orders, "invalid_order")
+                orders.add(match[1])
+                turns = row["requests"]
+                require(
+                    isinstance(turns, list)
+                    and len(turns) == (2 if task == "lookup" else 3)
+                )
+                lookup = turns[1 if task == "recovery" else 0]["result"]
+                require(lookup.keys() == {"sku", "tracking", "quantity"})
+                require(
+                    re.fullmatch(r"S-[0-9a-f]{8}", lookup["sku"])
+                    and re.fullmatch(r"TR-[0-9a-f]{12}", lookup["tracking"])
+                )
+                require(
+                    type(lookup["quantity"]) is int and 2 <= lookup["quantity"] <= 6
+                )
+                quote = (
+                    turns[1]["result"]
+                    if task == "invoice"
+                    else {"receipt": "", "unit_cents": 0}
+                )
+                if task == "invoice":
+                    require(
+                        quote.keys() == {"receipt", "unit_cents"}
+                        and re.fullmatch(r"Q-[0-9a-f]{12}", quote["receipt"])
+                    )
+                    require(
+                        type(quote["unit_cents"]) is int
+                        and 10 <= quote["unit_cents"] <= 89
+                    )
+                prompt, tools, phases, expected = scenario(
+                    task, dict(order_id=match[1], **lookup, **quote)
+                )
+                require(row["prompt"] == prompt)
+                equal(row["expected"], expected)
+                for phase, t in zip(phases, turns, strict=True):
+                    fields = {
+                        "phase",
+                        "started_at",
+                        "latency_ms",
+                        "ttft_ms",
+                        "limit",
+                        "usage",
+                        "finish",
+                        "payload_sha256",
+                        "payload_bytes",
+                    }
+                    cut = phase == "truncate"
+                    if phase != "answer":
+                        fields.add("name")
+                        require(t.get("name") == ("lookup" if cut else phase))
+                        if not cut:
+                            fields.add("result")
+                    require(t.keys() == fields and t["phase"] == phase)
+                    require(last <= (last := stamp(t["started_at"])))
+                    require(
+                        valid_time(t["latency_ms"])
+                        and valid_time(t["ttft_ms"])
+                        and t["ttft_ms"] <= t["latency_ms"]
+                    )
+                    require(
+                        re.fullmatch(r"[a-f0-9]{64}", t["payload_sha256"])
+                        and type(t["payload_bytes"]) is int
+                        and 0 < t["payload_bytes"] <= 4 * 4096
+                    )
+                    equal(t["limit"], CUT if cut else LIMIT)
+                    if api == "chat":
+                        finish = (
+                            "length"
+                            if cut
+                            else "stop"
+                            if phase == "answer"
+                            else "tool_calls"
+                        )
+                    else:
+                        finish = "incomplete" if cut else "completed"
+                    require(t["finish"] == finish)
+                    used = usage(t["usage"], "responses", t["limit"])
+                    equal(t["usage"], used)
+                    require(used["output_tokens"] >= (2 if phase == "answer" else 5))
+                    if cut:
+                        require(
+                            used["output_tokens"] == CUT
+                            and used["input_tokens"]
+                            == turns[1]["usage"]["input_tokens"]
+                        )
+                        continue
+                    value = expected if phase == "answer" else tools[phase][0]
+                    shortest = json.dumps(value, separators=(",", ":")).encode()
+                    require(t["payload_bytes"] >= len(shortest))
+                    data = matching_json(t, value)
+                    total += 1
+                    matched += int(data is not None)
+                    if phase == "lookup" and task == "recovery":
+                        first = turns[0]
+                        length = first["payload_bytes"]
+                        require(length <= t["payload_bytes"])
+                        total += 1
+                        matched += int(
+                            data is not None
+                            and hashlib.sha256(data[:length]).hexdigest()
+                            == first["payload_sha256"]
+                        )
+                equal(row["usage"], total_usage(turns))
+                require(
+                    valid_time(row["end_to_end_ms"])
+                    and sum(t["latency_ms"] for t in turns) <= row["end_to_end_ms"]
+                )
+            groups[f"{api}.{task}"] = summarize(batch)
+    require(last <= stamp(report["finished_at"]))
+    equal(report["tasks"], groups)
+    equal(report["summary"], summarize(rows))
+    require(not verify_payloads or matched == total, "unverified_payload")
+    return matched, total
+
+
 def local_url(base):
     match = re.fullmatch(
         r"http://(?:127\.0\.0\.1|\[::1\]|localhost)(?::([0-9]{1,5}))?/v1", base
@@ -604,6 +808,7 @@ def fixture(api, value, name=None, cut=False):
     """Split the payload across two deltas, including a potentially executable cut."""
     pieces = [value[:2], value[2:]]
     usage = {"total_tokens": 28}
+    request_id = secrets.token_hex(8)
     if api == "chat":
 
         def chunk(delta, reason=None):
@@ -624,11 +829,13 @@ def fixture(api, value, name=None, cut=False):
         usage.update(prompt_tokens=20, completion_tokens=8)
         frames.append({"choices": [], "usage": usage})
         for frame in frames:
-            frame.update(id="cmpl", object="chat.completion.chunk", model=MODEL)
+            frame.update(
+                id="cmpl-" + request_id, object="chat.completion.chunk", model=MODEL
+            )
         return [*frames, "[DONE]"]
 
     start = {
-        "id": "resp",
+        "id": "resp-" + request_id,
         "object": "response",
         "model": MODEL,
         "status": "in_progress",
@@ -897,7 +1104,9 @@ class Offline(unittest.TestCase):
             row, _ = self.run_script(api, "recovery", valid)
             self.assertEqual(row["failure"], "missing_truncation")
             self.assertNotIn("result", row["requests"][0])
-            row, _ = self.run_script(api, "recovery", cut, cut)
+            row, _ = self.run_script(
+                api, "recovery", cut, fixture(api, self.lookup, "lookup", cut=True)
+            )
             self.assertEqual(row["failure"], "truncated")
 
     def test_schema_alone_is_insufficient(self):
@@ -968,6 +1177,8 @@ class Offline(unittest.TestCase):
             (lambda *_: io.BytesIO(b"x" * 65537), "stream_too_large"),
             (lambda *_: io.BytesIO(b"data: [DONE]\n"), "incomplete_stream"),
             (Mock(side_effect=TimeoutError("secret")), "timeout"),
+            (Mock(side_effect=OSError("secret")), "transport_error"),
+            (Mock(side_effect=HTTPException("secret")), "transport_error"),
             (Mock(side_effect=URLError(TimeoutError("secret"))), "timeout"),
             (Mock(side_effect=URLError(OSError("secret"))), "transport_error"),
             (
@@ -1010,6 +1221,116 @@ class Offline(unittest.TestCase):
         nano.send.return_value.close.assert_called_once()
         with self.assertRaisesRegex(Failure, "redirect_refused"):
             nano.CLIENT.add_handler.call_args.args[0].redirect_request()
+        with patch.dict("sys.modules", nano_http=nano):
+            nano.BASE = "http://remote.invalid/v1"
+            with self.assertRaises(ValueError):
+                live_sender()
+            nano.BASE = "http://127.0.0.1:18765/v1"
+            nano.send.return_value.headers.get_content_type.return_value = (
+                "text/event-stream"
+            )
+            self.assertIs(live_sender()("/responses", {}), nano.send.return_value)
+
+    def test_empty_incomplete_and_nonfinite_never_execute(self):
+        events = fixture("responses", self.lookup, "lookup", cut=True)
+        end = events[-1]
+        end["response"]["output"] = []
+        end["sequence_number"] = 2
+        row, _ = self.run_script("responses", "recovery", [*events[:2], end])
+        self.assertEqual(row["failure"], "missing_fragment")
+        for value in ("NaN", "1e999"):
+            with self.assertRaises(Failure):
+                decode('{"value":' + value + "}")
+
+    def test_unique_response_for_every_turn(self):
+        for api in ROUTES:
+            call = fixture(api, self.lookup, "lookup")
+            answer = fixture(api, self.answer)
+            for event in answer:
+                if api == "chat" and isinstance(event, dict):
+                    event["id"] = call[0]["id"]
+                if api == "responses" and "response" in event:
+                    event["response"]["id"] = call[0]["response"]["id"]
+            row, _ = self.run_script(api, "lookup", call, answer)
+            self.assertEqual(row["failure"], "duplicate_response_id")
+
+    def test_offline_review_rebuilds_all_six_tasks(self):
+        from copy import deepcopy
+
+        cases = [challenge() for _ in range(6)]
+        challenges = iter(cases)
+        streams = []
+        for api in ROUTES:
+            for task in TASKS:
+                case = next(challenges)
+                _, tools, phases, answer = scenario(task, case)
+                for phase in phases:
+                    if phase == "answer":
+                        frames = fixture(api, json.dumps(answer))
+                    else:
+                        name = "lookup" if phase == "truncate" else phase
+                        args = json.dumps(tools[name][0])
+                        frames = fixture(
+                            api,
+                            args[:5] if phase == "truncate" else args,
+                            name,
+                            cut=phase == "truncate",
+                        )
+                    streams.append(sse(frames))
+        with patch.dict(globals(), challenge=Mock(side_effect=cases)):
+            report = run_suite(1, Mock(side_effect=streams))
+        self.assertEqual(report["summary"]["successes"], 6)
+        self.assertEqual(validate(report), (16, 16))
+        # A digest with valid syntax can still contradict the known answer.
+        bad = deepcopy(report)
+        bad["results"][0]["requests"][1]["payload_sha256"] = "0" * 64
+        self.assertEqual(validate(bad), (15, 16))
+        with self.assertRaisesRegex(Failure, "unverified_payload"):
+            validate(bad, verify_payloads=True)
+        pretty = deepcopy(report)
+        for row in pretty["results"]:
+            raw = json.dumps(row["expected"], indent=2).encode()
+            row["requests"][-1].update(
+                payload_bytes=len(raw), payload_sha256=hashlib.sha256(raw).hexdigest()
+            )
+        self.assertEqual(validate(pretty, verify_payloads=True), (16, 16))
+        # The truncated bytes have to be a prefix of that very same retry.
+        cut = deepcopy(report)
+        fragment = b'{\n  "'
+        cut["results"][2]["requests"][0]["payload_sha256"] = hashlib.sha256(
+            fragment
+        ).hexdigest()
+        with self.assertRaisesRegex(Failure, "unverified_payload"):
+            validate(cut, verify_payloads=True)
+        for path, value in (
+            (("summary", "attempts"), 7),
+            (("tasks", "chat.lookup", "successes"), True),
+            (("results", 1, "task"), "lookup"),
+            (("results", 0, "prompt"), "different prompt"),
+            (("results", 2, "requests", 0, "result"), {}),
+            (("results", 3, "requests", 0, "payload"), "retained"),
+            (("results", 4, "requests", 1, "result", "unit_cents"), False),
+            (("results", 5, "requests", 1, "payload_sha256"), "bad"),
+            (("results", 0, "requests", 1, "payload_bytes"), 2),
+            (("results", 2, "requests", 0, "payload_bytes"), 42),
+            (("results", 5, "requests", 2, "usage", "output_tokens"), 1),
+            (("results", 3, "requests", 1, "ttft_ms"), -2),
+            (("results", 3, "success"), 1),
+            (("results", 2, "failure"), "timeout"),
+            (("results", 1, "requests", 0, "name"), "quote"),
+            (("results", 0, "requests", 1, "finish"), "length"),
+            (("results", 3, "expected", "tracking"), "TR-000000000000"),
+            (("results", 4, "requests", 1, "started_at"), "2020-01-01T00:00:00+00:00"),
+        ):
+            changed = deepcopy(report)
+            parent = changed
+            for k in path[:-1]:
+                parent = parent[k]
+            parent[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(Failure):
+                validate(changed)
+        with self.assertRaises(Failure):
+            validate(run_suite(1, Mock(side_effect=TimeoutError)))
 
     def test_receipt_counts_every_failure_and_fresh_challenge(self):
         with patch.object(secrets, "token_hex", side_effect=map(str, range(48))):
@@ -1055,16 +1376,56 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="offline fixtures only")
+    mode.add_argument(
+        "--validate", type=Path, help="check a successful receipt offline"
+    )
     mode.add_argument("--live", action="store_true", help="send requests to local Nano")
+    parser.add_argument(
+        "--verify-payloads",
+        action="store_true",
+        help="require every digest to match a known JSON serialization with --validate",
+    )
     parser.add_argument(
         "--output", type=Path, help="new JSON evidence file (required for --live)"
     )
     parser.add_argument(
-        "--repeats", type=int, default=1, help="attempts per API/task (1..10)"
+        "--repeats", type=int, help="attempts per API/task (1..10, default 1)"
     )
     args = parser.parse_args()
+    if args.verify_payloads and not args.validate:
+        parser.error("--verify-payloads requires --validate")
+    if not args.live and (args.output or args.repeats is not None):
+        parser.error("live options require --live")
     if args.self_test:
         unittest.main(argv=["agent_tasks"])
+    if args.validate:
+        try:
+            with args.validate.open("rb") as stream:
+                raw = stream.read(2**20 + 1)
+            require(len(raw) <= 2**20)
+            report = decode(raw)
+            matched, total = validate(report, verify_payloads=args.verify_payloads)
+        except Failure as error:
+            if str(error) == "unverified_payload":
+                parser.error(
+                    "unverified JSON payload: check formatting, length or digest"
+                )
+            parser.error("invalid or unsuccessful agent receipt")
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            LookupError,
+            AttributeError,
+            OverflowError,
+            RecursionError,
+        ):
+            parser.error("invalid or unsuccessful agent receipt")
+        print("Verified", len(report["results"]), "successful tasks")
+        print(f"Matched {matched}/{total} JSON payloads by length and SHA-256")
+        raise SystemExit(0)
+    if args.repeats is None:
+        args.repeats = 1
     if not args.output or not 1 <= args.repeats <= 10:
         parser.error("provide a new --output path and 1..10 repeats")
     try:

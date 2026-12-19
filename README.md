@@ -851,6 +851,7 @@ endpoint and `NANO_API_KEY_FILE` to the key file. Use a new result path:
 
 ```sh
 python3 tests/agent_tasks.py --live --repeats 5 --output agent-tasks.json
+python3 tests/agent_tasks.py --validate agent-tasks.json --verify-payloads
 ```
 
 Each repeat runs lookup, invoice and truncation recovery in sequence on
@@ -864,6 +865,28 @@ Reports include synthetic challenges, expected answers, local tool results,
 response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
 nonempty argument or answer delta. Missing usage suppresses throughput.
 The client exits 1 if any task fails. Keep failed runs for analysis.
+`--validate` accepts only successful reports. It checks all six groups,
+reconstructs the expected answers from the synthetic tool results and
+recalculates token counts and timing summaries offline. The client discards
+raw model payloads. The reader reports how many lengths and SHA-256 digests
+match the expected JSON (compact, Python's default, or two/four-space
+indentation, either field order). Truncated calls must match the corresponding
+retry prefix. `--verify-payloads` requires all these matches; other legal
+whitespace or escapes may be unverifiable. Retain an independent checksum
+of the original report to detect changes to the report itself.
+
+To check the HTTP protocol locally, set `TEKKEN_JSON` to the checkpoint's
+`tekken.json` and run the following command. Append `,long-context` or
+`,paged-context` to the feature list for the other builds.
+
+```sh
+cargo test --frozen --features sdk-tests server::sdk_tests::agent_protocol_loopback \
+    -- --ignored --exact --nocapture --test-threads=1
+```
+
+This uses a temporary key, a real loopback server and scripted tokens. It
+exercises agent tasks, endurance streams and authenticated metrics. Model
+accuracy, throughput and 24-hour stability require separate live runs.
 
 ### Four-client endurance
 
@@ -886,6 +909,9 @@ reserves 14 min 24 s beyond the first day for gaps between requests, then
 drains outstanding work. Validation requires 24 h of simultaneous requests
 in flight, measured from the intersection of the four clients' intervals.
 It checks prompt reuse and reconciles intermediate and final server counters.
+The client also checks SSE response identity, terminal usage, the end of
+each stream, MTP acceptance bounds and equal output for a cold prompt
+and its exact replay.
 
 Keep `raw.jsonl` and `report.json` together. The report includes latency
 and first-content percentiles, aggregate throughput, MTP acceptance, peak

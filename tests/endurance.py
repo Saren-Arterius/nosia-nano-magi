@@ -198,6 +198,7 @@ def check_reply(agent, row):
 def consume(stream, agent, start, clock=time.monotonic_ns):
     """Time first nonempty text/argument and [DONE]. Nano uses single-line SSE."""
     first = finish = usage = None
+    request_id = None
     named = False
     parts = []
     budget = 1 << 20
@@ -205,15 +206,33 @@ def consume(stream, agent, start, clock=time.monotonic_ns):
         line = stream.readline(65537)
         budget -= len(line)
         require(line and len(line) <= 65536 and budget >= 0, "short or oversized SSE")
-        if not line.strip():
-            continue
         arrived = clock()
         require(arrived - start <= TIMEOUT * NS, "request timeout")
-        require(line.startswith(b"data: "), "unexpected SSE field")
-        if line.strip() == b"data: [DONE]":
+        require(
+            line.startswith(b"data: ") and line.endswith(b"\n"), "unexpected SSE field"
+        )
+        require(stream.readline(2) == b"\n", "missing SSE delimiter")
+        budget -= 1
+        if line == b"data: [DONE]\n":
+            require(not stream.read(1), "trailing SSE data")
             break
         event = decode(line[6:])
-        require(not event.get("error") and event.get("model") == MODEL, "SSE error")
+        require(
+            event.get("error") is None
+            and event.get("model") == MODEL
+            and event.get("object") == "chat.completion.chunk",
+            "SSE error",
+        )
+        if request_id is None:
+            request_id = event.get("id")
+            require(
+                isinstance(request_id, str) and 0 < len(request_id) <= 128,
+                "missing request id",
+            )
+            initial = True
+        else:
+            require(event.get("id") == request_id, "mixed request ids")
+            initial = False
         require(usage is None, "event after usage")
         if event["choices"] == []:
             require(finish is not None, "early usage")
@@ -224,6 +243,17 @@ def consume(stream, agent, start, clock=time.monotonic_ns):
         require(count(choice["index"]) == 0 and finish is None, "unexpected choice")
         finish = choice["finish_reason"]
         delta = choice["delta"]
+        require(event.get("usage") is None, "usage in choice")
+        if initial:
+            require(
+                delta == {"role": "assistant"} and finish is None,
+                "missing assistant role",
+            )
+            continue
+        if finish is not None:
+            require(delta == {}, "nonempty terminal delta")
+            continue
+        require(set(delta) in ({"content"}, {"tool_calls"}), "unexpected delta")
         require(not delta.get("reasoning_content"), "unexpected reasoning")
         piece = delta.get("content", "")
         if "tool_calls" in delta:
@@ -435,6 +465,11 @@ class Resources:
         check_metrics(last["stats"], idle=True)
         delta = {key: last["stats"][key] - first["stats"][key] for key in METRICS}
         require(delta["completed"] == counts["requests"], "other requests")
+        # Prefill supplies the first token of every completed request.
+        require(
+            delta["accepted"] <= counts["completion_tokens"] - counts["requests"],
+            "too many accepted drafts",
+        )
         for key in ("prompt_tokens", "cached_tokens", "completion_tokens"):
             require(delta[key] == counts[key], f"unexpected delta: {key}")
         require(
@@ -605,6 +640,7 @@ def summarize(lines):
     timeline = Timeline(resources)
     total, groups = Totals(), defaultdict(Totals)
     first, last, indices, lengths = {}, {}, Counter(), {}
+    fresh_output = None
     header = prior = None
     for line in lines:
         require(len(line) <= 8192 and line.endswith(b"\n"), "invalid record")
@@ -635,6 +671,12 @@ def summarize(lines):
             require(resources.first, "missing initial resources")
             agent = row["agent"]
             check_request(row, indices[agent], last.get(agent))
+            if row["mode"] in ("fresh", "replay"):
+                output = (row["sha256"], row["completion_tokens"], row["finish"])
+                if row["mode"] == "fresh":
+                    fresh_output = output
+                else:
+                    require(output == fresh_output, "replay output changed")
             mode = "fresh" if row["mode"] == "replay" else row["mode"]
             tokens = row["prompt_tokens"]
             require(lengths.setdefault(mode, tokens) == tokens, "prompt length changed")
@@ -917,6 +959,8 @@ def self_test():
     def frame(delta=None, finish=None, usage=None):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
         data = {
+            "id": "chatcmpl-1-2",
+            "object": "chat.completion.chunk",
             "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
             "choices": [choice] if delta is not None else [],
             "usage": usage,
@@ -931,7 +975,7 @@ def self_test():
         "completion_tokens_details": {"reasoning_tokens": 0},
     }
     role = frame({"role": "assistant"})
-    done = frame(usage=usage) + b"data: [DONE]\n"
+    done = frame(usage=usage) + b"data: [DONE]\n\n"
     text = frame({"content": '{"city":"Paris","count":3}'})
     schema = role + frame({"content": ""}) + text + frame({}, "stop") + done
 
@@ -960,6 +1004,15 @@ def self_test():
     test.assertEqual(parse(tool, "tool")["sha256"], row["sha256"])
     test.assertNotIn("Paris", json.dumps(row))
     for bad in (
+        schema + text,
+        schema[:-1],
+        schema.replace(b"\n\n", b"\n", 1),
+        schema.replace(b"chatcmpl-1-2", b"chatcmpl-1-3", 1),
+        schema.replace(b"chat.completion.chunk", b"text_completion", 1),
+        schema.replace(role, b""),
+        schema.replace(role, role + role),
+        schema.replace(b"assistant", b"user"),
+        schema.replace(frame({}, "stop"), frame({"content": ""}, "stop")),
         schema[:-9],
         schema.replace(b"Paris", b"London"),
         schema.replace(b":3}", b":3.0}"),
@@ -1102,6 +1155,20 @@ def self_test():
         report["run"]["prompt_sha256"]["fresh"], digest(fresh["messages"][0]["content"])
     )
     test.assertEqual(report.get("max_running"), 4)
+
+    def replay_changed(event):
+        if event.get("mode") == "replay":
+            event["sha256"] = digest("different response")
+
+    def excess_accepted(event):
+        if event["type"] == "sample":
+            stats = event["stats"]
+            stats["drafted"] = stats["accepted"] = stats["completion_tokens"]
+
+    with test.assertRaisesRegex(Invalid, "replay output"):
+        summarize(fixture(480, replay_changed))
+    with test.assertRaisesRegex(Invalid, "accepted"):
+        summarize(fixture(480, excess_accepted))
     with test.assertRaisesRegex(Invalid, "unaligned"):
         summarize(fixture(480, edit_hit=39999))
 
@@ -1403,6 +1470,78 @@ def self_test():
 
     def failed(agent, *_):
         raise OSError("private")
+
+    # Exercise the live writer and failure cleanup entirely offline.
+    from tempfile import TemporaryDirectory
+    from unittest.mock import MagicMock, Mock, patch
+
+    with TemporaryDirectory() as tmp:
+        args = argparse.Namespace(
+            output=Path(tmp) / "trial", duration=480, gpu_pid=17, smoke=True
+        )
+
+        def replay(stream, duration, request, probe):
+            stream.writelines(line.decode() for line in fixture(duration))
+
+        with patch.dict(globals(), Server=Mock(), collect=replay):
+            saved = live(args)
+            test.assertEqual(saved, decode((args.output / "report.json").read_bytes()))
+            test.assertEqual(saved["status"], "smoke")
+            test.assertFalse((args.output / "report.tmp").exists())
+            with test.assertRaises(FileExistsError):
+                live(args)
+            with (args.output / "raw.jsonl").open("rb") as stream:
+                test.assertEqual(summarize(raw_lines(stream)), saved)
+        args.output = Path(tmp) / "failed"
+        with patch.dict(globals(), Server=Mock(), collect=failed):
+            test.assertEqual(
+                live(args), {"status": "incomplete", "errors": 1, "reason": "OSError"}
+            )
+            test.assertNotIn("private", (args.output / "raw.jsonl").read_text())
+
+        with patch.dict(
+            os.environ, {"NANO_BASE_URL": "http://127.0.0.1:18765/v1"}, clear=True
+        ):
+            server = Server(17, smoke=True)
+            server.client = MagicMock()
+            connection = server.client.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            raw = "".join(
+                f"{name} {before['stats'][key]}\n" for key, name in METRICS.items()
+            )
+            response.read.return_value = raw.encode()
+            with patch.object(
+                subprocess, "check_output", side_effect=["17, 89000", "45"]
+            ):
+                sample = server.probe()
+                test.assertEqual(sample["stats"], before["stats"])
+                test.assertEqual(sample["mib"], 89000)
+                test.assertEqual(sample["watts"], 45)
+            connection.close.assert_called_once()
+            with patch.object(subprocess, "check_output", side_effect=OSError):
+                sample = server.probe()
+                test.assertIsNone(sample["mib"])
+                test.assertIsNone(sample["watts"])
+            for bad in (raw + raw, "", raw.replace(" 0\n", " -1\n", 1)):
+                with test.assertRaises(Invalid):
+                    parse_metrics(bad)
+            response.status = 401
+            with test.assertRaisesRegex(Invalid, "401"):
+                server.request("code", b"{}", 0)
+            response.status = 200
+            response.headers.get_content_type.return_value = "text/plain"
+            with test.assertRaisesRegex(Invalid, "expected SSE"):
+                server.request("code", b"{}", 0)
+            response.headers.get_content_type.return_value = "text/event-stream"
+            response.readline.side_effect = BytesIO(schema).readline
+            response.read.return_value = b""
+            test.assertEqual(
+                server.request("schema", b"{}", time.monotonic_ns())["finish"], "stop"
+            )
+            os.environ["NANO_BASE_URL"] = "http://remote.invalid/v1"
+            with test.assertRaises(Invalid):
+                Server(17)
 
     with test.assertRaisesRegex(
         Invalid, r"^(code|prose|schema|tool) request 0: OSError$"

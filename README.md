@@ -635,6 +635,30 @@ continuation ID, the original text, proposed and accepted counts, and
 constrained outputs with and without prefix reuse. Without the reference
 file the test only runs the constrained and mixed batches.
 
+The standalone suffix search experiment compares the original scan with
+128 parallel blocks and a final reduction. The engine comparison is only
+available to the test binary and keeps the model, draft thresholds, prefix
+state and vocabulary unchanged. On an isolated GB10 with `NANO_TEST_DIR`
+set, run:
+
+```sh
+NANO_ISOLATED_GPU=1 cargo test --frozen --release --features long-context \
+  gpu_tests::gpu_suffix_history -- --ignored --exact --nocapture \
+  --test-threads=1 > suffix-history.log 2>&1
+python3 tests/suffix_history.py --log suffix-history.log \
+  --speed speed-baseline.json --prefix adaptive.json
+```
+
+The test reuses the 32K and 500K prompts from the two HTTP measurements.
+Each length has one cold prefill. Both modes restore that exact prefix and
+compare all 262144 logits before timing 63 decode intervals. Each series
+alternates the two modes for a warmup and five timed pairs. The first
+mode is reversed for series two. The 32K reference contains eight tokens;
+the 500K reference contains 64. Check both texts and require identical
+64-token continuations and per-step MTP counts across all runs. To check
+only the input digests, set `TEKKEN_JSON` and use the ignored test
+`gpu_tests::suffix_prompt_ids` and the analyzer's `--prompts-only` flag.
+
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
 all optimizations off, then restart with one option enabled. Use

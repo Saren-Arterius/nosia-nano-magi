@@ -1,4 +1,5 @@
 #include "mtp.cuh"
+#include "suffix.cuh"
 #include "prefill.cuh"
 #include "q8.cuh"
 #include "low.cuh"
@@ -291,6 +292,7 @@ struct Engine {
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
     bool gb10_kernels = false;
+    bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
@@ -596,7 +598,13 @@ struct Engine {
         q8::gemv<true, D, 1, true><<<GATHER / 4, 128>>>(classifier.data, classifier.peaks, s->input,
                                                         s->scales, s->logits + COMMON, GATHER, D,
                                                         s->list.ids);
-        suffix_bonus<<<1, 256>>>(s->logits, &s->list, s->step.ids + i, index);
+        // The following two argmax launches overwrite the winner scratch
+        // before reading it. Keep the dense (short-prefix) graphs unchanged.
+        static_assert(suffix::blocks <= 256);
+        if (parallel_suffix && !dense_only)
+            suffix::apply(s->logits, &s->list, s->step.ids + i, index, s->winners);
+        else
+            suffix_bonus<<<1, 256>>>(s->logits, &s->list, s->step.ids + i, index);
         constexpr int blocks = (COMMON + GATHER) / 1024;
         argmax<false><<<blocks, 256>>>(s);
         argmax<true><<<1, 256>>>(s, blocks, s->step.ids + i + 1, s->list.ids);
@@ -1057,6 +1065,25 @@ static void release_graphs(Session &seq) {
             }
 }
 extern "C" int nc_variant(Engine *e) { return e->variant; }
+// Test-only, between requests. The draft graphs capture this setting. All
+// verifier graphs and every saved prefix can be kept across the comparison.
+extern "C" const char *nc_suffix_trial(Engine *e, bool parallel) {
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    if (e->parallel_suffix != parallel) {
+        for (auto &seq : e->sessions)
+            for (auto &set : seq.graphs)
+                for (int q = DRAFT_GRAPH; q < GRAPHS; ++q)
+                    if (set[q]) {
+                        TRY(cudaGraphExecDestroy(set[q]));
+                        set[q] = nullptr;
+                    }
+        e->parallel_suffix = parallel;
+    }
+    e->bind(e->sessions[0]);
+    return solo_graphs(e, 1);
+}
 // Test-only settings between cold prompts. The prefill kernels are not
 // captured in the verifier graphs and have no persistent layout changes.
 extern "C" const char *nc_group_trial(Engine *e, int v) {

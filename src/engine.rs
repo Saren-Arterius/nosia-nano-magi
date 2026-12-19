@@ -109,6 +109,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
     #[cfg(test)]
+    fn nc_suffix_trial(handle: *mut c_void, parallel: bool) -> *const c_char;
+    #[cfg(test)]
     fn nc_prefill_logits(handle: *mut c_void, out: *mut u32, count: usize) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
@@ -285,6 +287,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_group_trial(&mut self, variant: i32) -> Result<()> {
         unsafe { check(nc_group_trial(self.0, variant)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_suffix_trial(&mut self, parallel: bool) -> Result<()> {
+        unsafe { check(nc_suffix_trial(self.0, parallel)) }
     }
 
     #[cfg(test)]

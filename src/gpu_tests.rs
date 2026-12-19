@@ -169,6 +169,110 @@ fn grouped_prompt_ids() -> Result<()> {
     Ok(())
 }
 
+fn suffix_prompts(tok: &Tekken) -> Result<[Vec<u32>; 2]> {
+    let mut filler = vec![];
+    tok.encode(
+        &"The tide rises and falls. The shore is quiet. ".repeat(128),
+        &mut filler,
+    )?;
+    let mut tail = vec![];
+    tok.encode(
+        "\nWrite a detailed explanation of the causes of tides.",
+        &mut tail,
+    )?;
+    tail.extend([4, 34, 35]);
+    let mut repeated = vec![1, 3];
+    repeated.extend(filler.iter().cycle().take(500_000 - 2 - tail.len()));
+    repeated.extend(tail);
+    let [_, varied] = tide_prompts(tok)?;
+    Ok([varied, repeated])
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON to compare the two prompt digests offline"]
+fn suffix_prompt_ids() -> Result<()> {
+    let tok = Tekken::load(&PathBuf::from(std::env::var_os("TEKKEN_JSON").unwrap()))?;
+    for (n, ids) in [32768, 500000].into_iter().zip(suffix_prompts(&tok)?) {
+        assert_eq!(ids.len(), n);
+        assert_eq!(&ids[..2], &[1, 3]);
+        assert_eq!(&ids[n - 3..], &[4, 34, 35]);
+        eprintln!("suffix_input {}", serde_json::to_string(&ids)?);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated 512K GB10 only; full checkpoint and a 500K prefill"]
+fn gpu_suffix_history() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
+    anyhow::ensure!(crate::CONTEXT == 524_288, "require 512K profile");
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let prompts = suffix_prompts(&tok)?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 1)?;
+    const LIMIT: usize = 64;
+    for prompt in prompts {
+        let length = prompt.len();
+        engine.set_suffix_trial(false)?;
+        eprintln!("suffix_input {}", serde_json::to_string(&prompt)?);
+        let cold = start(&mut engine, 0, &prompt, 0, LIMIT)?;
+        let logits = engine.prefill_logits()?;
+        assert!(logits.iter().all(|v| f32::from_bits(*v).is_finite()));
+        let mut baseline = None;
+        for series in 0..2 {
+            for run in 0..=5 {
+                for index in 0..2 {
+                    let parallel = (series + run + index) % 2 == 1;
+                    // Rebuild and upload draft graphs and restore the exact prefix
+                    // before measuring the 63 inter-token intervals.
+                    engine.set_suffix_trial(parallel)?;
+                    let first = start(&mut engine, 0, &prompt, length, LIMIT)?;
+                    assert_eq!(first, cold);
+                    assert!(engine.prefill_logits()? == logits);
+                    let mut ids = vec![first];
+                    let mut trace = vec![];
+                    let begin = Instant::now();
+                    while ids.len() < LIMIT {
+                        let (batch, proposed) = engine.decode_measured(
+                            &[0],
+                            &[*ids.last().unwrap()],
+                            &[LIMIT - ids.len()],
+                        )?;
+                        let accepted = batch[0].len() - 1;
+                        trace.push([proposed, accepted]);
+                        ids.extend_from_slice(&batch[0]);
+                    }
+                    let seconds = begin.elapsed().as_secs_f64();
+                    assert_eq!(ids.len(), LIMIT);
+                    assert!(!ids.contains(&2));
+                    if let Some((saved, history)) = &baseline {
+                        assert_eq!(&ids, saved);
+                        assert_eq!(&trace, history);
+                    } else {
+                        assert!(!parallel);
+                        baseline = Some((ids.clone(), trace.clone()));
+                    }
+                    let mut bytes = vec![];
+                    for &id in &ids {
+                        bytes.extend_from_slice(tok.piece(id)?);
+                    }
+                    eprintln!(
+                        "suffix_run {}",
+                        serde_json::json!({
+                            "length":length,"series":series,"run":run,"parallel":parallel,
+                            "ids":ids,"trace":trace,"seconds":seconds,"text":String::from_utf8(bytes)?
+                        })
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // A single checkpoint load covers the two prefill lengths, all three ordinary
 // sampling workloads, and a final return to the original graph set.
 pub(crate) fn compare_gb10(

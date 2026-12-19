@@ -1,5 +1,13 @@
 # Nosia Nano releases
 
+## Unreleased
+
+- Check a host with `./install.sh --check` and an installation with
+  `nosia-nano doctor`. Add `--profile auto` for capacity-based installation
+  and `./install.sh --update` to retain the selected model and profile.
+- Build local ARM64 images from a specific revision and use
+  `NANO_IMAGE_PREFIX` in Compose. GHCR release publishing is opt-in.
+
 ## 8.0.0 — Experimental context candidate
 
 - Add an opt-in `1m-experimental` Docker build and `paged-context` Cargo

@@ -8,8 +8,7 @@ established context profiles: 270,336 tokens with up to eight sessions for the s
 native build, or [524,288 tokens with up to four sessions](#512k-context)
 by default in Docker. The [experimental 1M profile](#experimental-1m-context)
 requires a separate build and an isolated GB10 for qualification.
-Choose a native executable or [Docker Compose](#docker-compose). Neither
-runtime requires Python, PyTorch or vLLM.
+Neither runtime requires Python, PyTorch or vLLM.
 
 Start with [native installation](#quick-start) or [Docker Compose](#docker-compose).
 Already installed? See [updates](#updates-and-diagnostics).
@@ -186,6 +185,29 @@ no systemd relay is needed. HTTP exposes the Bearer key and conversations
 in cleartext. Prefer loopback plus `ssh -N -L 18888:127.0.0.1:8888 user@spark`
 and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
 before the API. Do not expose this service directly to the Internet.
+
+### Revision-tagged Docker images
+
+From a clean Git checkout on ARM64, build both stable profiles with
+`bash scripts/docker-images.sh`, or append `270k` or `512k` for just one.
+The script uses committed sources, adds the Git revision as an OCI label
+and loads the images locally. It leaves running services alone. To start
+one of these images with your existing model and key:
+
+```bash
+export NANO_IMAGE_PREFIX="$(bash scripts/docker-images.sh --print)"
+export NANO_PROFILE=512k
+docker compose config --images
+docker compose up -d --no-build --pull never --wait --wait-timeout 240
+```
+
+For distribution, the manual **ARM64 release images** workflow can publish
+`ghcr.io/dilolabs/nosia-nano:<version>-<12-character-revision>-<profile>` from a
+matching `v<version>` tag when the operator explicitly enables publication.
+After a release is published, set `NANO_IMAGE_PREFIX` to its advertised
+repository and tag up to the revision, then run `docker compose pull nano`
+before the `--no-build` command. Keep the same prefix for subsequent starts.
+Published images still require a separately licensed local checkpoint and key.
 
 `docker compose logs -f nano` shows load time and session count. The public
 `GET /health` checks HTTP liveness after model load; it does not generate

@@ -1,5 +1,29 @@
 # Nosia Nano — DGX Spark measurements
 
+## 8.0 profile guide
+
+| Profile | Intended use | Evidence on one GB10 |
+|---|---|---|
+| 270K × 8 | More simultaneous clients | SparkModelBench protocol 2, all seven workloads, `df3d7fe` |
+| 512K × 4 | Longer interactive contexts | V8 API, streaming, tools and OpenCode smoke checks; no full V8 score for this profile |
+| 1M × 1–2 | Experimental paged storage | Synthetic boundary tests; full-model retrieval and endurance pending |
+
+On 2026-12-19 the 270K run used `throughput-attention-sparse`, the pinned
+Mistral revision, FP4 + MTP, FP8 K/V quantization and low reasoning effort.
+The median generation rates for code, prose and structured prompts were
+90.53, 84.77 and 118.19 tokens/s. Cold 32K and 256K reads reached 5,216.59
+and 3,216.04 tokens/s. Staggered C4 took 25.25 s. At eight simultaneous
+requests the aggregate was 187.09 tokens/s; all 45 concurrency streams
+across the four levels hit the 256-token cap during reasoning. Generation
+checks passed 15/15, retrieval 24/24 and Quality 10/12. `statement-redact`
+and `payment-recovery` failed. Short/long mean NLL: 1.499594/0.675491.
+
+Use the [complete protocol](tests/sparkmodelbench.md) for a new comparison.
+Reference suite `ecc51d7b4747dceda20e0b0f235ba353f9bf9359`, result SHA-256
+`25de493b8750e8ec230cb76b02439e83d4aca3e800824accf5014e40ec2ad7c7`.
+Reproduce the switches listed in that receipt. The default configuration
+and interactive 512K profile have different scheduling settings.
+
 ## 8.0 experimental context
 
 The `1m-experimental` image reads the checkpoint metadata without uploading

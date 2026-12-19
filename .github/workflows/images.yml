@@ -1,0 +1,39 @@
+name: ARM64 release images
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both images to GHCR from an existing version tag
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  images:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the image names and build the two stable profiles
+        run: |
+          bash tests/images.sh
+          bash scripts/docker-images.sh
+      - name: Publish explicitly requested tagged release
+        if: inputs.publish && github.repository == 'dilolabs/nosia-nano'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test "$GITHUB_REF" = "refs/tags/v$version"
+          prefix=$(bash scripts/docker-images.sh --print)
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for profile in 270k 512k; do
+            docker push "$prefix-$profile"
+          done

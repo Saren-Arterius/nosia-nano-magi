@@ -42,6 +42,7 @@ const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROM
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
     pairs: bool,
+    split_mtp: bool,
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
@@ -85,6 +86,7 @@ impl Tuning {
                     .map(std::ffi::OsStr::new),
             )? >> 20,
             pairs,
+            split_mtp: flag("NANO_SPLIT_MTP")?,
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
@@ -761,6 +763,7 @@ mod tests {
         assert!(all.sparse_draft && !tuning().sparse_draft);
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());
+        assert!(Tuning::parse(|k| (k == "NANO_SPLIT_MTP").then(|| "2".into())).is_err());
         assert!(!tuning().native_expert);
         assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
         assert!(!tuning().fused_prefill);

@@ -38,6 +38,7 @@ services:
       - NANO_GB10_FIRST_PAIR
       - NANO_GB10_DECODE_ATTENTION
       - NANO_CONSTRAINED_MTP
+      - NANO_SPLIT_MTP
       - NANO_SPARSE_DRAFT
       - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key

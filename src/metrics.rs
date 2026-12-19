@@ -188,6 +188,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_split_mtp_enabled",
+            u8::from(settings.split_mtp)
+        );
+        metric!(
+            gauge,
             "nosia_sparse_draft_enabled",
             u8::from(settings.sparse_draft)
         );
@@ -474,6 +479,7 @@ mod tests {
             }
         }
         assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
+        assert_eq!(text.matches("\nnosia_split_mtp_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);

@@ -36,6 +36,7 @@ const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROM
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
     pairs: bool,
+    sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
     fused_prefill: bool,
@@ -60,13 +61,20 @@ impl Tuning {
             Some("1") => Ok(true),
             _ => bail!("expected 0 or 1 for {name}"),
         };
+        let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
+        ensure!(
+            !sparse_draft || pairs,
+            "NANO_SPARSE_DRAFT requires NANO_CONSTRAINED_MTP=1"
+        );
         Ok(Self {
             grammar_cache_mib: tokenizer::grammar_cache_bytes(
                 read("NANO_GRAMMAR_CACHE_MIB")
                     .as_deref()
                     .map(std::ffi::OsStr::new),
             )? >> 20,
-            pairs: flag("NANO_CONSTRAINED_MTP")?,
+            pairs,
+            sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
@@ -594,6 +602,9 @@ mod tests {
         assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
+        assert!(all.sparse_draft && !tuning().sparse_draft);
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());
         assert!(!tuning().native_expert);
         assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
         assert!(!tuning().fused_prefill);

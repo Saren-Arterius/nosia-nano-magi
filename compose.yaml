@@ -31,6 +31,7 @@ services:
       - NANO_GB10_KERNELS
       - NANO_SHARED_INT4
       - NANO_CONSTRAINED_MTP
+      - NANO_SPARSE_DRAFT
       - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key
     ports:

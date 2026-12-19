@@ -160,6 +160,10 @@ def run(mode, repeats):
             proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
             accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
             assert (proposed > 0) == bool(settings["nosia_constrained_mtp_enabled"])
+            sparse = int(delta["nosia_sparse_draft_tokens_total"])
+            assert 0 <= sparse <= proposed and (sparse > 0) == bool(
+                settings["nosia_sparse_draft_enabled"]
+            )
             times = {
                 name: {
                     "ms": delta[key + "_sum"] * 1000,
@@ -177,6 +181,7 @@ def run(mode, repeats):
             reports[label] = {
                 "stages": times,
                 "proposed": proposed,
+                "sparse_proposed": sparse,
                 "accepted": accepted,
             }
     return {
@@ -199,10 +204,16 @@ def summary(runs):
 
 
 def compare(reference, candidate):
-    assert reference["mode"] == "reference" and candidate["mode"] != "reference"
+    assert (reference["mode"] == "reference" and candidate["mode"] != "reference") or (
+        reference["mode"] == "pairs" and candidate["mode"] == "sparse-draft"
+    )
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
     for name, base in reference["cases"].items():
+        if candidate["mode"] == "sparse-draft":
+            metrics = candidate["metrics"][name]
+            assert type(metrics["sparse_proposed"]) is int
+            assert 0 < metrics["sparse_proposed"] <= metrics["proposed"]
         other = candidate["cases"][name]
         for run, trial in zip(base, other, strict=True):
             for a, b in zip(run, trial, strict=True):
@@ -259,6 +270,22 @@ def self_test():
     base = {"mode": "reference", "cases": {"schema": [[record]]}}
     candidate = {**base, "mode": "partial"}
     compare(base, candidate)
+    pairs = {**base, "mode": "pairs"}
+    sparse = {
+        **base,
+        "mode": "sparse-draft",
+        "metrics": {"schema": {"sparse_proposed": 5, "proposed": 6}},
+    }
+    compare(pairs, sparse)
+    for bad in (
+        candidate,
+        {**sparse, "metrics": {"schema": {"sparse_proposed": 0, "proposed": 6}}},
+    ):
+        try:
+            compare(pairs, bad)
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect sparse draft comparison accepted")
     for bad in ({**record, "hash": "different"}, {**record, "tokens": 11}):
         try:
             compare(base, {**candidate, "cases": {"schema": [[bad]]}})

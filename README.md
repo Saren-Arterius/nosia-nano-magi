@@ -358,6 +358,7 @@ change at a time on the same machine before using it for inference.
 |---|---|---|
 | `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
+| `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
@@ -382,6 +383,17 @@ combinations use the reference path. The second row is sampled only after
 the first masked target matches the proposal and is not EOS. The server
 commits the chosen prefix before publishing either token. Ordinary tools
 in automatic mode continue to use normal MTP unless strict mode is requested.
+
+The sparse draft scores just the current grammar's candidates with the Q8
+draft classifier, using the target's position, seed and vocabulary IDs for
+sampling. This proposal omits the suffix bonus and probability cutoffs.
+The target applies all requested filters and checks all logits. Plain rows,
+larger masks, empty masks after the minimum-length rule, and active logit
+bias use the original proposal. The draft never consumes a grammar token.
+For mask cardinalities, use `NANO_SCHEMA_REPORT=ref.json TEKKEN_JSON=... cargo
+test --locked replay_schema_masks -- --ignored --nocapture` with a completed
+`tests/performance.py` report. The test re-encodes the JSON bytes with Tekken;
+several sequences of vocabulary IDs can represent the same bytes.
 
 ### Authentication
 
@@ -674,6 +686,9 @@ scaling. At 6–8 rows it uses a single accumulation chain. The main and
 draft classifiers, attention, dense layers, routed experts, and batches
 of one or two use their existing paths. `cuda/test_shared_int4.cu`
 checks both projections through the activation and Q8 quantization.
+Use `sparse-draft` separately with just `NANO_CONSTRAINED_MTP=1` and
+`NANO_SPARSE_DRAFT=1`. Compare this mode against `pairs` to isolate the
+effect of the smaller proposal vocabulary.
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

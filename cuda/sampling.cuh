@@ -28,6 +28,17 @@ __device__ inline float gumbel(uint32_t bits) {
     return -logf(-log_u);
 }
 
+// Compact lists are not indexed by vocabulary ID. Reconstruct the same
+// Philox counter and component used by the full four-way draw below.
+__device__ inline float gumbel_at(int id, int position, uint64_t seed) {
+    constexpr int stride = blocks * 256;
+    uint4 counter = make_uint4(id % stride, position, 0, 0);
+    uint2 key = make_uint2(uint32_t(seed), uint32_t(seed >> 32));
+    uint4 r = curand_Philox4x32_10(counter, key);
+    int lane = id / stride;
+    return gumbel(lane < 2 ? (lane == 0 ? r.x : r.y) : (lane == 2 ? r.z : r.w));
+}
+
 // Gumbel-max gives softmax(logits / temperature) without changing the scores
 // used by the draft and prefix cache. Reduce the perturbed values themselves.
 template <bool Last>

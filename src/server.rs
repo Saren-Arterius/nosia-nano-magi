@@ -1025,6 +1025,10 @@ impl Completion {
     }
 }
 
+#[cfg(all(test, feature = "sdk-tests"))]
+#[path = "sdk_tests.rs"]
+mod sdk_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

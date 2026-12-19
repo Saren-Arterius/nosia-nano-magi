@@ -191,6 +191,21 @@ impl Job {
     }
     #[cfg(test)]
     pub fn fixture(&self, ids: &[u32], cached_tokens: usize) -> Result<()> {
+        self.fixture_chunk(ids, cached_tokens, true)
+    }
+
+    #[cfg(all(test, feature = "sdk-tests"))]
+    pub fn fixture_cancelled(&self) -> bool {
+        self.state.signal.load(Ordering::Acquire) == CANCELLED
+    }
+
+    #[cfg(all(test, feature = "sdk-tests"))]
+    pub fn fixture_prompt(&self) -> &Arc<[u32]> {
+        &self.request.prompt.ids
+    }
+
+    #[cfg(test)]
+    pub fn fixture_chunk(&self, ids: &[u32], cached_tokens: usize, finished: bool) -> Result<()> {
         self.tx
             .try_send(Ok(Chunk {
                 index: self.index,
@@ -198,7 +213,7 @@ impl Job {
                 selection: None,
                 cached_tokens,
                 scores: vec![],
-                finished: true,
+                finished,
             }))
             .map_err(|_| anyhow!("fixture disconnected"))
     }

@@ -1044,10 +1044,16 @@ output directory for every run. Only `--duration` starts traffic.
 
 ```sh
 python3 tests/endurance.py --self-test
+python3 tests/endurance.py --check --gpu-pid "$GPU_PID"
 python3 tests/endurance.py --duration 120 --smoke --gpu-pid "$GPU_PID" --output short-run
 python3 tests/endurance.py --duration 86400 --gpu-pid "$GPU_PID" --output full-run
 python3 tests/endurance.py --validate full-run
 ```
+
+`--check` reads GPU process, power and memory readings and checks authenticated
+metrics for an idle four-session or larger server with adaptive checkpoints.
+It sends no inference requests. A full run checks the initial sample again
+before starting any workers. A successful preflight never qualifies a run.
 
 Four clients generate code, prose, tool calls and strict JSON. The prose
 client also submits cold, repeated and edited long prompts. The full run
@@ -1071,6 +1077,7 @@ the energy estimate is omitted.
 
 The [SparkModelBench instructions](tests/sparkmodelbench.md) cover the
 seven benchmark lanes, the pinned runner and offline receipt validation.
+For raw NLL comparisons see the [offline fidelity check](tests/fidelity_compare.md).
 Use a new directory per run. Only `--live` contacts a server and runs the
 upstream benchmark, which executes model-generated programs in containers.
 The offline self-test uses synthetic data.

@@ -5,5 +5,6 @@ unset NANO_API_KEY_FILE NANO_CLIENT_KEYS_FILE NANO_BASE_URL
 for client in agents compatibility performance prefix_bench sparkmodelbench agent_tasks endurance context; do
     python3 "tests/$client.py" --self-test
 done
+python3 -B -m unittest tests.test_fidelity_compare
 shellcheck scripts/*.sh scripts/nosia-nano install.sh check.sh tests/*.sh
 bash tests/install.sh

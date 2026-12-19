@@ -207,7 +207,13 @@ def compare(reference, candidate):
     assert (reference["mode"] == "reference" and candidate["mode"] in VARIANTS) or (
         reference["mode"],
         candidate["mode"],
-    ) in {("pairs", "sparse-draft"), ("throughput", "throughput-sparse")}
+    ) in {
+        ("pairs", "sparse-draft"),
+        ("throughput", "throughput-sparse"),
+        ("throughput-fused", "throughput-fused-sparse"),
+        ("throughput", "throughput-fused"),
+        ("throughput-sparse", "throughput-fused-sparse"),
+    }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
     for name, base in reference["cases"].items():
@@ -240,6 +246,9 @@ def self_test():
         "pipeline",
         "throughput",
         "throughput-sparse",
+        "fusion",
+        "throughput-fused",
+        "throughput-fused-sparse",
     ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
@@ -247,6 +256,7 @@ def self_test():
             "nosia_gb10_kernels_enabled",
             "nosia_shared_int4_enabled",
             "nosia_gb10_pipeline_enabled",
+            "nosia_gb10_fusion_enabled",
             "nosia_sparse_draft_enabled",
         ):
             for value in (1 - trial.get(flag, 0), 0.5):
@@ -295,6 +305,11 @@ def self_test():
     fast = {**base, "mode": "throughput"}
     short = {**sparse, "mode": "throughput-sparse"}
     compare(fast, short)
+    fused = {**base, "mode": "throughput-fused"}
+    masked = {**sparse, "mode": "throughput-fused-sparse"}
+    compare(fast, fused)
+    compare(short, masked)
+    compare(fused, masked)
     for wrong in (False, 0, 7):
         try:
             compare(

@@ -366,6 +366,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
 | `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
 | `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
+| `NANO_GB10_FUSION` | `0` | Test fused mixer gate and latent normalization, parallel expert grouping and paired shortcut reads. Exported as `nosia_gb10_fusion_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -706,6 +707,23 @@ the original search. The target vocabulary and all sampling rules are unchanged.
 `NANO_SPARSE_DRAFT=1`. Compare the two against the same 7.3.0 receipt, and
 compare the sparse proposal counters separately on the strict schema, named
 tool and concurrent streams. All switches default to off.
+
+`fusion` sets only `NANO_GB10_FUSION=1`. `throughput-fused` and
+`throughput-fused-sparse` add this switch to `throughput` and
+`throughput-sparse`, respectively. On FP4 prompt blocks of at least
+256 rows, the mixer feeds NVFP4 directly and the ten routed expert
+outputs are combined and normalized in one kernel. Blocks of at least
+1024 rows also group the routes in parallel on the original 16-row grid.
+The compressed decoder reads both residuals before a paired mixer and
+uses the same order of expert products and BF16 roundings as the reference.
+The drafter also uses the fused latent normalization.
+
+`check.sh` compares W1 bytes, W2 outputs, intermediate BF16 values,
+NVFP4 scales and replayed CUDA graphs. For isolated kernel timing use
+`NANO_BENCH_GATE=1`, `NANO_BENCH_ROUTE_TILES=1` or `NANO_BENCH_LATENT=1`
+with the matching `test_gate_packing`, `test_route_tiles` or `test_latent`
+executable. Pass each log to `python3 tests/<name>.py --log FILE`, omitting
+the `test_` prefix. Run the server trials separately.
 
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP

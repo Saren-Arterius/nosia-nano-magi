@@ -44,6 +44,7 @@ struct Tuning {
     gb10_kernels: bool,
     shared_int4: bool,
     gb10_pipeline: bool,
+    gb10_fusion: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -83,6 +84,7 @@ impl Tuning {
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
+            gb10_fusion: flag("NANO_GB10_FUSION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -561,6 +563,23 @@ mod tests {
         }
         assert_eq!(reply.text, "é");
     }
+    #[test]
+    fn gb10_fusion_defaults_off_and_rejects_non_binary_values() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_FUSION").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_fusion: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn pipeline_requires_an_explicit_flag() -> Result<()> {
         let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_PIPELINE").then(|| s.to_owned()));

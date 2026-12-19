@@ -15,6 +15,9 @@
 #include "batched_bf16.cuh"
 #include "routing.cuh"
 #include "pack_lanes.cuh"
+#include "gate_packing.cuh"
+#include "route_tiles.cuh"
+#include "latent.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -299,6 +302,7 @@ struct Engine {
     bool gb10_kernels = false;
     bool shared_int4 = false;
     bool pipeline = false;
+    bool gb10_fusion = false;
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -606,8 +610,7 @@ struct Engine {
         compressed_mv<1, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<1>(w, r, &s->errors.draft, gb10_kernels);
         expert_pair(w, r->route, r->latent, r->intermediate, r->bank, 1, true);
-        combine<<<3, 256>>>(r->bank, r->route, r->latent);
-        norm<768><<<1, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
+        decode_latent(r->bank, r->route, weight(w[13]), r->latent, 1, gb10_fusion);
         decode_expand<1>(w, r, gb10_kernels);
         add_residual<<<D / 256, 256>>>(r->streams, r->update, r->extra);
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
@@ -671,6 +674,16 @@ struct Engine {
                            s->paired_lanes);
     }
 
+    static void decode_latent(const float *bank, const Route *route, const BF *weight,
+                              float *latent, int n, bool fused) {
+        if (fused)
+            latent_norm::wide<false><<<n, 768>>>(bank, route, weight, latent, nullptr);
+        else {
+            combine<<<dim3(3, n), 256>>>(bank, route, latent);
+            norm<768><<<n, 256>>>(latent, nullptr, weight, latent);
+        }
+    }
+
     // Both the router and the down projection read the same pre-mixer
     // shortcut. Save the combined latent until the shared FFN has run.
     void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr) {
@@ -685,7 +698,12 @@ struct Engine {
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
-        group_routes<<<1, 512>>>(r->route, g, n);
+        int grouping = fast && gb10_fusion && !group_trial ? route_tiles::mode(n) : 0;
+        if (grouping)
+            // The input to W1 is packed into low only after the scatter has finished.
+            route_tiles::launch(grouping, n, r->route, g, reinterpret_cast<int *>(prompt->low));
+        else
+            group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
         if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n)) {
@@ -703,7 +721,17 @@ struct Engine {
             grouped_mv<true><<<dim3(12, group_limit(n)), 128>>>(
                 base + w[17], base + w[18], r->intermediate, g, prompt->result, 768, 4096);
         }
-        combine<<<dim3(3, n), 256>>>(prompt->result, r->route, r->latent);
+        if (fast && gb10_fusion && n >= 256) {
+            // W2 consumed the intermediate bank. It remains free through the
+            // mixer and shared FFN, unlike prompt->input and prompt->result.
+            if (n >= 2048)
+                latent_norm::wide<false>
+                    <<<n, 768>>>(prompt->result, r->route, weight(w[13]), r->intermediate, nullptr);
+            else
+                latent_norm::fused<2, false>
+                    <<<n, 128>>>(prompt->result, r->route, weight(w[13]), r->intermediate, nullptr);
+        } else
+            combine<<<dim3(3, n), 256>>>(prompt->result, r->route, r->latent);
         if (state && gdp.join())
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
     }
@@ -778,24 +806,29 @@ struct Engine {
                 else
                     norm<D, true><<<n, 256>>>(r->streams, weight(w[0]), weight(w[1]), dst);
             };
+            const auto *shortcut =
+                i + 1 < 72 && layer[i + 1].kind == 'E' ? layer[i + 1].w : nullptr;
             if constexpr (block) {
                 if (!i)
                     normalize(prompt->input);
                 width = D;
                 if (fast && (!i || !fuse))
                     gemm.quantize(D);
-            } else {
-                normalize(r->x);
-                input(r->x, D);
-            }
-            // Shortcut routing observes the streams BEFORE the paired mixer.
-            if ((!block || !i) && i + 1 < 72 && layer[i + 1].kind == 'E') {
-                const auto *next = layer[i + 1].w;
-                if constexpr (block)
-                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]),
+                if (!i && shortcut)
+                    norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
                                         prompt->shortcut);
+            } else {
+                bool paired = shortcut && compressed && gb10_fusion;
+                if (paired)
+                    norm_pair<<<dim3(n, 2), 256>>>(r->streams, weight(w[0]), weight(w[1]), r->x,
+                                                   l.kind != 'M', weight(shortcut[8]),
+                                                   weight(shortcut[9]), r->shortcut);
                 else
-                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]), r->shortcut);
+                    normalize(r->x);
+                input(r->x, D);
+                if (shortcut && !paired)
+                    norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
+                                        r->shortcut);
             }
             if (l.kind == 'M') {
                 project(11, r->beta, 72);
@@ -837,8 +870,16 @@ struct Engine {
                     } else
                         prompt_recurrent<<<dim3(8, 24), 64>>>(prompt->gdp, r->v, prompt->coeff,
                                                               state, r->mixed, n);
-                    prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
-                                                prompt->input);
+                    int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
+                    if (packing)
+                        gemm.low_input = gate_packing::launch(packing, n, r->mixed, prompt->update,
+                                                              weight(w[16]), prompt->low);
+                    else {
+                        prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
+                                                    prompt->input);
+                        if (fast)
+                            gemm.quantize(1536);
+                    }
                     width = 1536;
                 } else {
                     recurrent<<<dim3(8, 24, Multi ? Batch / Span : 1), 256>>>(
@@ -848,8 +889,6 @@ struct Engine {
                     gate_norm<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]));
                     input(r->mixed, 1536);
                 }
-                if (fast)
-                    gemm.quantize(1536);
                 project(7, r->update, D);
             } else if (l.kind == '*') {
                 const int *index = block || Multi ? nullptr : &s->step.position;
@@ -906,17 +945,22 @@ struct Engine {
                     if constexpr (block) {
                         if (layer[i - 1].kind != 'M')
                             prompt_experts(gemm, w, fast);
-                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
-                        width = 768;
-                        project(14, r->extra, D);
+                        if (fast && gb10_fusion && n >= 256)
+                            gemm.project(weight(w[14]), nullptr, D, 768, false, prompt->result,
+                                         r->intermediate);
+                        else {
+                            norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
+                            width = 768;
+                            project(14, r->extra, D);
+                        }
                     } else {
                         decode_route<Batch>(w, r, s->errors.target, gb10_kernels && compressed);
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
                         expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
-                        combine<<<dim3(3, n), 256>>>(r->bank, r->route, r->latent);
-                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
+                        decode_latent(r->bank, r->route, weight(w[13]), r->latent, n,
+                                      compressed && gb10_fusion);
                         decode_expand<Batch>(w, r, gb10_kernels && compressed);
                     }
                 }
@@ -963,7 +1007,8 @@ extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
-                               bool gb10_kernels, bool shared_int4, bool pipeline) {
+                               bool gb10_kernels, bool shared_int4, bool pipeline,
+                               bool gb10_fusion) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -982,6 +1027,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_kernels = gb10_kernels;
     e->shared_int4 = shared_int4;
     e->pipeline = e->parallel_suffix = pipeline;
+    e->gb10_fusion = gb10_fusion;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1147,7 +1193,8 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 // Offline comparison only, between complete, cold sets of requests.
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
-                                 bool gb10_kernels, bool shared_int4, bool pipeline) {
+                                 bool gb10_kernels, bool shared_int4, bool pipeline,
+                                 bool gb10_fusion) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1155,12 +1202,13 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
     e->fused_prefill = fused_prefill;
     if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
         e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
-        e->parallel_suffix != pipeline) {
+        e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
         e->shared_int4 = shared_int4;
         e->pipeline = e->parallel_suffix = pipeline;
+        e->gb10_fusion = gb10_fusion;
         return nc_configure(e, e->variant);
     }
     return nullptr;

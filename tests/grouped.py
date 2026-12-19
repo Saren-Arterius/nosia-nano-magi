@@ -16,6 +16,10 @@ EXPERIMENTS = (1, 2, 5, 6, 7, 8, 9)
 
 def grids(text):
     lines = text.splitlines()
+    if lines and lines[-1] == (
+        "Parallel route grouping: identical W1 and W2 at 1024, 2048 and 4096 rows"
+    ):
+        lines.pop()
     require(
         len(lines) == 501
         and lines[-1]

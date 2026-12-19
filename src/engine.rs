@@ -103,6 +103,7 @@ unsafe extern "C" {
         gb10_kernels: bool,
         shared_int4: bool,
         gb10_pipeline: bool,
+        gb10_fusion: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -113,6 +114,7 @@ unsafe extern "C" {
         gb10_kernels: bool,
         shared_int4: bool,
         gb10_pipeline: bool,
+        gb10_fusion: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
@@ -321,6 +323,7 @@ impl Engine {
                 settings.gb10_kernels,
                 settings.shared_int4,
                 settings.gb10_pipeline,
+                settings.gb10_fusion,
             ))
         }
     }
@@ -433,6 +436,7 @@ impl Engine {
                 crate::tuning().gb10_kernels,
                 crate::tuning().shared_int4,
                 crate::tuning().gb10_pipeline,
+                crate::tuning().gb10_fusion,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

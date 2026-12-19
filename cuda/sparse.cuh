@@ -57,17 +57,18 @@ constexpr bool stage_queries(bool enabled, int end) {
 }
 
 inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_buffer = false,
-                        bool staged = false) {
+                        bool staged = false, int offset = 0) {
     if (g.status != CUBLAS_STATUS_SUCCESS)
         return;
     auto *p = g.p;
+    const BF *query = p->result + offset * 4096;
     for (int i = 0; i < g.n; i += ATTN_TILE) {
         int count = std::min(g.n - i, ATTN_TILE);
         if (staged)
-            prefill_qk::score<<<dim3(WINDOW / 32, count), 128>>>(p->result + i * 4096, kv,
+            prefill_qk::score<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                                  selected + i * WINDOW, p->scores);
         else
-            sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(p->result + i * 4096, kv,
+            sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                          selected + i * WINDOW, p->scores);
         causal_softmax<<<count * 16, 256>>>(p->scores, p->probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
@@ -76,5 +77,16 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
         else
             sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW, out);
     }
-    cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input, g.n * 4096);
+    cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input + offset * 4096, g.n * 4096);
+}
+
+// Dense GEMM scratch starts after both query windows. The sparse suffix
+// consumes the original query rows and writes only the second output window.
+inline void first_pair_attention(Gemm &g, const BF *kv, const int *selected, bool double_buffer,
+                                 bool staged) {
+    Gemm part = g;
+    part.n = WINDOW;
+    part.attend(g.p->result, kv, g.p->input);
+    fast_attend(part, kv, selected, double_buffer, staged, WINDOW);
+    g.status = part.status;
 }

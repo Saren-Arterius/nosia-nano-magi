@@ -367,6 +367,8 @@ change at a time on the same machine before using it for inference.
 | `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
 | `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
 | `NANO_GB10_FUSION` | `0` | Test fused mixer gate and latent normalization, parallel expert grouping and paired shortcut reads. Exported as `nosia_gb10_fusion_enabled`. |
+| `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
+| `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -730,6 +732,18 @@ widths it uses the original head. The partial winners reuse the sampling
 buffer before the next draw. Prompt projections and the Q8 path are unchanged.
 The isolated kernel timings cover individual operations. Measure generation
 and HTTP throughput separately.
+
+`first-pair` sets only `NANO_GB10_FIRST_PAIR=1`. `throughput-joined` and
+`throughput-joined-sparse` add it to the corresponding projected builds.
+When a cold prompt contains an even number of complete 2048-token windows,
+the server runs the first 4096 tokens together. This saves one pass over
+the routed expert weights. Attention stays dense for the first 2048 tokens
+and uses causal DSA selection for the next 2048. The original prefix plan
+is retained: at an interior checkpoint, save the recurrent state, the
+three raw convolution taps and the last normalized hidden row. A partial
+tail, resumed prefix or prompt log-probability request keeps its original
+execution path. The scheduling interval before the first yield may double.
+Check concurrent latency as well as cold throughput before enabling it.
 
 `check.sh` compares W1 bytes, W2 outputs, intermediate BF16 values,
 NVFP4 scales and replayed CUDA graphs. For isolated kernel timing use

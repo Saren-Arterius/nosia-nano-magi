@@ -310,10 +310,13 @@ pub(crate) fn compare_gb10(
         ("throughput", true, true, true, false, false),
         ("throughput-fused", true, true, true, true, false),
         ("throughput-projected", true, true, true, true, true),
+        ("throughput-joined", true, true, true, true, true),
+        ("first-pair", false, false, false, false, false),
         ("projections", false, false, false, false, true),
         ("fusion", false, false, false, true, false),
         ("restored", false, false, false, false, false),
     ] {
+        let join = matches!(setting, "first-pair" | "throughput-joined");
         engine.set_trials(crate::Tuning {
             fast_top_k: combined,
             fused_prefill: combined,
@@ -330,12 +333,14 @@ pub(crate) fn compare_gb10(
             assert_eq!(control["usage"]["prompt_tokens"], prompt.len());
             let mut offset = 0;
             let first = loop {
+                let end = crate::scheduler::prefill_boundary(offset, prompt.len(), join, false);
                 if let Some(id) =
-                    engine.prefill_part(0, prompt, *options, offset, false, &mut [])?
+                    engine.prefill_segment(0, prompt, *options, offset..end, false, &mut [])?
                 {
+                    assert_eq!(end, prompt.len());
                     break id;
                 }
-                offset = crate::scheduler::prefill_end(offset, prompt.len());
+                offset = end;
                 assert!(offset < prompt.len());
             };
             let logits = engine.prefill_logits()?;
@@ -376,6 +381,26 @@ pub(crate) fn compare_gb10(
                     "drafted":drafted, "accepted":accepted
                 })
             );
+            if join && i < 2 {
+                let mut expected = Default::default();
+                crate::engine::plan_checkpoints(&mut expected, 0, prompt.len());
+                assert_eq!(engine.checkpoints(0)?, expected);
+                let hit = expected
+                    .into_iter()
+                    .filter(|x| *x < prompt.len())
+                    .max()
+                    .unwrap();
+                assert_eq!(hit % 4096, 2048);
+                engine.clone_prefix(0, 1, hit, prompt.len())?;
+                assert_eq!(start(engine, 1, prompt, hit, options.min_tokens)?, first);
+                engine.clone_prefix(1, 0, prompt.len(), prompt.len())?;
+                assert_eq!(
+                    start(engine, 0, prompt, prompt.len(), options.min_tokens)?,
+                    first
+                );
+                assert!(engine.prefill_logits()? == baseline[i].as_ref().unwrap().1);
+                eprintln!("midpoint {setting} {name} {hit} cloned and replayed");
+            }
         }
     }
     Ok(())

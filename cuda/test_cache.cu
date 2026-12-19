@@ -66,9 +66,13 @@ int main() {
     // Exact replay takes the normal first-token path, without any weight access.
     int out;
     ids[3] = 9;
-    assert(nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     ids[3] = 0;
-    assert(!nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    for (size_t stop : {size_t(0), size_t(n - 1), size_t(n + 1)}) {
+        auto *error = nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, stop);
+        assert(error && !std::strcmp(error, "invalid prefix boundary"));
+    }
+    assert(!nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     assert(out == 0 && dst.ready && dst.pos == n);
     assert(!nc_checkpoints(e, 1, saved, SNAPSHOTS));
     assert(!std::memcmp(src.lengths, saved, sizeof(saved)));

@@ -97,6 +97,7 @@ unsafe extern "C" {
         context: usize,
         reserved: usize,
         banks: i32,
+        tail: bool,
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
@@ -207,7 +208,13 @@ unsafe extern "C" {
         count: usize,
     ) -> *const c_char;
     #[cfg(test)]
-    fn nc_plan_checkpoints(lengths: *mut usize, count: usize, start: usize, n: usize) -> bool;
+    fn nc_plan_checkpoints(
+        lengths: *mut usize,
+        count: usize,
+        start: usize,
+        n: usize,
+        tail: bool,
+    ) -> bool;
     fn nc_decode(
         handle: *mut c_void,
         size: usize,
@@ -336,8 +343,13 @@ pub fn paged_bytes() -> usize {
 
 #[cfg(test)]
 pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
+    plan_prefix(lengths, start, n, false);
+}
+
+#[cfg(test)]
+pub(crate) fn plan_prefix(lengths: &mut Checkpoints, start: usize, n: usize, tail: bool) {
     // Same host-only policy as nc_part, without creating a GPU context.
-    assert!(unsafe { nc_plan_checkpoints(lengths.as_mut_ptr(), lengths.len(), start, n) });
+    assert!(unsafe { nc_plan_checkpoints(lengths.as_mut_ptr(), lengths.len(), start, n, tail) });
 }
 
 impl Drop for Engine {
@@ -490,6 +502,7 @@ impl Engine {
                 crate::CONTEXT,
                 reserved,
                 crate::tuning().banks() as i32,
+                crate::tuning().prefix == crate::PrefixPolicy::Tail,
                 crate::tuning().fast_top_k,
                 crate::tuning().fused_prefill,
                 crate::tuning().native_expert,

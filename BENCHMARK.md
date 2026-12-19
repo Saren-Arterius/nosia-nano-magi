@@ -1,5 +1,31 @@
 # Nosia Nano — DGX Spark measurements
 
+## 8.1–8.2 experiments
+
+Before measuring `NANO_SPLIT_MTP=1`, run the isolated 270K test on a free GB10:
+
+```bash
+NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
+  scheduler::gpu_tests::split_mtp_ids_match_reference -- --exact --ignored --nocapture
+```
+
+It compares generated IDs at widths 5–8, temperatures 0 and 0.7, cold and
+cached. Then repeat the 270K reference protocol with only that flag changed.
+Report TTFT, visible text, throughput and accepted drafts separately.
+
+For `NANO_PREFIX_POLICY=tail`, host planner tests on a 500,000-token input
+give the following reusable lengths. These are counts of matching tokens.
+No wall time or model accuracy is inferred from them.
+
+| Edit starts at | Adaptive | Tail |
+|---|---:|---:|
+| 10% | 0 | 0 |
+| 50% | 202,752 | 249,856 |
+| 90% | 403,456 | 436,224 |
+
+Use the [500K replay test](tests/prefix_bench.py) to compare identical
+prompts against cold completions on an isolated 512K server.
+
 ## 8.0 profile guide
 
 | Profile | Intended use | Evidence on one GB10 |

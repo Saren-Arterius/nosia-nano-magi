@@ -318,6 +318,7 @@ struct Engine {
     cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
+    bool tail_checkpoints = false;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
     bool gb10_kernels = false;
@@ -1134,11 +1135,11 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
 #endif
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
-                               bool fast_top_k, bool fused_prefill, bool native_expert,
+                               bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
-        (banks != 2 && banks != SNAPSHOTS))
+        (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
@@ -1150,6 +1151,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     if (!e)
         return "cannot allocate engine";
     e->bytes = bytes;
+    e->tail_checkpoints = tail_checkpoints;
 #ifdef NANO_PAGED_CONTEXT
     e->session_limit = reserved;
 #endif
@@ -1635,7 +1637,8 @@ static int replacement_bank(const size_t *lengths, size_t end) {
 // This host-only planner is also used by the scheduler's model-free tests.
 // Retain actual banks from the verified prefix; never invent snapshots for
 // windows skipped by a previous prefill or a resume.
-static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks) {
+static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks,
+                             bool tail = false) {
     if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
         (start != n && start % WINDOW))
         return false;
@@ -1650,6 +1653,19 @@ static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t
         return true;
     }
     bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * CHUNK;
+    if (tail && !keep_all) {
+        // Bias the same four intermediate banks towards edits near the end.
+        // A 4096-row pass already supports saving its middle 2048-row state.
+        // On resume only schedule positions the remaining passes will visit.
+        for (size_t d : {2, 4, 8, 16}) {
+            size_t end = (aligned / WINDOW * (d - 1) / d) * WINDOW;
+            if (end > start)
+                lengths[replacement_bank(lengths, end)] = end;
+        }
+        if (aligned > start)
+            lengths[replacement_bank(lengths, aligned)] = aligned;
+        return true;
+    }
     for (size_t pos = start; pos < aligned;) {
         size_t end = pos + prefill_span(int(pos), int(n - pos));
         // For long prompts, keep the first chunk end crossing each fifth.
@@ -1659,8 +1675,8 @@ static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t
     }
     return true;
 }
-extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n) {
-    return plan_checkpoints(lengths, count, start, n, SNAPSHOTS);
+extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, bool tail) {
+    return plan_checkpoints(lengths, count, start, n, SNAPSHOTS, tail);
 }
 
 extern "C" const char *nc_checkpoints(Engine *e, size_t slot, size_t *lengths, size_t count) {
@@ -1942,7 +1958,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             if (scores)
                 scores[0] = 0;
         }
-        if (!plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n, seq.banks))
+        if (!plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n, seq.banks, e->tail_checkpoints))
             return "invalid prefix plan";
         seq.prompt_length = int(n);
         std::copy_n(ids, n, seq.ids.get());

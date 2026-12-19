@@ -38,6 +38,14 @@ pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
 };
 const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PrefixPolicy {
+    #[default]
+    Adaptive,
+    Last,
+    Tail,
+}
+
 // Read the performance switches once, before allocating a model or starting workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
@@ -56,7 +64,7 @@ struct Tuning {
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
     parallel: bool,
-    last_only: bool,
+    prefix: PrefixPolicy,
     grammar_cache_mib: usize,
 }
 
@@ -100,16 +108,21 @@ impl Tuning {
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
-            last_only: match read("NANO_PREFIX_POLICY").as_deref() {
-                None | Some("adaptive") => false,
-                Some("last") => true,
-                _ => bail!("expected last or adaptive for NANO_PREFIX_POLICY"),
+            prefix: match read("NANO_PREFIX_POLICY").as_deref() {
+                None | Some("adaptive") => PrefixPolicy::Adaptive,
+                Some("last") => PrefixPolicy::Last,
+                Some("tail") => PrefixPolicy::Tail,
+                _ => bail!("expected last, adaptive or tail for NANO_PREFIX_POLICY"),
             },
         })
     }
 
     fn banks(self) -> usize {
-        if self.last_only { 2 } else { 6 }
+        if self.prefix == PrefixPolicy::Last {
+            2
+        } else {
+            6
+        }
     }
 }
 
@@ -757,7 +770,8 @@ mod tests {
                 .to_owned(),
             )
         })?;
-        assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
+        assert!(all.partial && all.parallel && all.pairs && all.fast_top_k);
+        assert_eq!(all.prefix, PrefixPolicy::Last);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
         assert!(all.sparse_draft && !tuning().sparse_draft);

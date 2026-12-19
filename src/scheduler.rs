@@ -2896,6 +2896,61 @@ mod tests {
     }
 
     #[test]
+    fn tail_checkpoints_reuse_late_edits_at_fixed_storage() -> Result<()> {
+        let cfg = crate::Tuning::parse(|k| (k == "NANO_PREFIX_POLICY").then(|| "tail".into()))?;
+        assert_eq!(cfg.banks(), 6);
+        let mut saved = Checkpoints::default();
+        crate::engine::plan_prefix(
+            &mut saved,
+            0,
+            500_000,
+            cfg.prefix == crate::PrefixPolicy::Tail,
+        );
+        saved.sort_unstable();
+        assert_eq!(saved, [249856, 374784, 436224, 466944, 499712, 500000]);
+        let original = prompt(vec![9; 500000], None);
+        for (edit, expected) in [
+            (50_000, 0),
+            (250_000, 249_856),
+            (450_000, 436_224),
+            (490_000, 466_944),
+        ] {
+            let mut next = request(9, 500_000, 1);
+            Arc::make_mut(&mut next.prompt.ids)[edit] = 8;
+            assert_eq!(original.hit(&next, &saved), expected);
+            next.prompt.cache_salt = Some("different".into());
+            assert_eq!(original.hit(&next, &saved), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_resumes_only_preserve_real_banks_up_to_one_million() {
+        let mut saved = Checkpoints::default();
+        let mut start = 0;
+        for blocks in 0..512 {
+            for suffix in [1, BLOCK - 1, 0] {
+                let n = blocks * BLOCK + suffix;
+                if n == 0 {
+                    continue;
+                }
+                let prev = saved;
+                crate::engine::plan_prefix(&mut saved, start, n, true);
+                for (i, &pos) in saved.iter().enumerate() {
+                    if pos == 0 {
+                        continue;
+                    }
+                    assert!(pos <= n && (pos == n || pos.is_multiple_of(BLOCK)));
+                    assert!(pos > start || prev.contains(&pos));
+                    assert!(!saved[..i].contains(&pos));
+                }
+                assert!(saved.contains(&n) && saved.contains(&(blocks * BLOCK)));
+                start = blocks * BLOCK;
+            }
+        }
+    }
+
+    #[test]
     fn short_prompts_keep_every_window_that_fits() {
         for blocks in 1..=9 {
             let len = blocks * BLOCK + 7;

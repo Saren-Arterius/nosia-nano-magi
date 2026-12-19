@@ -479,7 +479,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
-| `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
+| `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 
 The grammar cache uses the complete serialized schema as its key, including
 property order. Schemas can contain private literals; leave the cache off
@@ -967,6 +967,17 @@ For the 500K test, run `python3 tests/prefix_bench.py --policy last-only
 `python3 tests/prefix_bench.py --compare last.json adaptive.json`. This
 test performs several long cold prefills. Use `--gpu-pid` to select the
 host inference PID if other processes also have GPU allocations.
+
+For code editing near the end of long prompts, test `NANO_PREFIX_POLICY=tail`
+with `--policy tail --output tail.json`, then `--compare adaptive.json tail.json`.
+On a cold prompt with at least ten complete windows, the intermediate
+snapshots are placed at 1/2, 3/4, 7/8 and 15/16 of the aligned prefix,
+rounded down to 2,048 tokens. Earlier edits can lose reuse. Check
+`nosia_prefix_tail_enabled` to distinguish the two six-bank policies.
+For independent performance trials, `tests/performance.py` and `tests/agents.py`
+recognize `tail`, `split-mtp` and `throughput-split-sparse` (the measured V8
+switches plus split verification).
+
 Maintainers can run `./scripts/package.sh` from a clean Git checkout with
 Rust documentation, GNU tar, gzip and binutils installed. It creates both
 archives and a checksum list in `dist/`.

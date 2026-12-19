@@ -27,7 +27,7 @@ int main() {
     assert(!cudaSetDevice(0));
     assert(!cudaFree(nullptr));
     for (bool accelerated : {false, true}) {
-        auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false,
+        auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false, false,
                               false, false, false, accelerated, accelerated, accelerated);
         assert(error && !std::strcmp(error, "invalid cache configuration"));
     }
@@ -35,7 +35,7 @@ int main() {
     static_assert(SELECT_BYTES < (1200ULL << 20));
     static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
     size_t full[SNAPSHOTS]{};
-    assert(nc_plan_checkpoints(full, SNAPSHOTS, 0, CONTEXT - 1));
+    assert(nc_plan_checkpoints(full, SNAPSHOTS, 0, CONTEXT - 1, false));
     assert(full[0] == CONTEXT - 1);
     assert(*std::max_element(full + 1, full + SNAPSHOTS) == CONTEXT - WINDOW);
     for (auto *s : {&src, &dst}) {
@@ -70,7 +70,7 @@ int main() {
     std::memcpy(src.ids.get(), ids, sizeof(ids));
     src.exact = n;
     src.pos = n + 4;
-    assert(nc_plan_checkpoints(src.lengths, SNAPSHOTS, 0, n));
+    assert(nc_plan_checkpoints(src.lengths, SNAPSHOTS, 0, n, false));
     for (int i = 0; i < SNAPSHOTS; ++i)
         assert(!cudaMemset(src.saved + i, 1 + i, sizeof(Snapshot)));
     assert(nc_clone_prefix(e, 0, 1, n, n)); // unfinished

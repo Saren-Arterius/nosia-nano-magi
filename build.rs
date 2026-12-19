@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/low.cuh");
     println!("cargo:rerun-if-changed=cuda/shared_int4.cuh");
     println!("cargo:rerun-if-changed=cuda/head.cuh");
+    println!("cargo:rerun-if-changed=cuda/head_projection.cuh");
+    println!("cargo:rerun-if-changed=cuda/mixer_decode.cuh");
     println!("cargo:rerun-if-changed=cuda/sampling.cuh");
     println!("cargo:rerun-if-changed=cuda/filter.cuh");
     println!("cargo:rerun-if-changed=cuda/advanced.cuh");

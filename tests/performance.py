@@ -195,6 +195,15 @@ VARIANTS["throughput-fused-sparse"] = {
     **VARIANTS["throughput-sparse"],
     **VARIANTS["fusion"],
 }
+VARIANTS["projections"] = {"nosia_gb10_projections_enabled": 1}
+VARIANTS["throughput-projected"] = {
+    **VARIANTS["throughput-fused"],
+    **VARIANTS["projections"],
+}
+VARIANTS["throughput-projected-sparse"] = {
+    **VARIANTS["throughput-fused-sparse"],
+    **VARIANTS["projections"],
+}
 
 
 def verify_switches(version, switches, variant):
@@ -974,6 +983,21 @@ def self_test():
         test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
         for invalid in (False, 0, 32, 0.5):
             trial["switches"]["nosia_gb10_fusion_enabled"] = invalid
+            with test.assertRaises(ValueError):
+                compare(ref, trial, variant=mode)
+    for mode, control in (
+        ("projections", new),
+        ("throughput-projected", declared),
+        ("throughput-projected-sparse", sparse),
+    ):
+        trial = deepcopy(control)
+        trial["variant"] = mode
+        if mode != "projections":
+            trial["switches"].update(VARIANTS["throughput-fused"])
+        trial["switches"]["nosia_gb10_projections_enabled"] = 1
+        test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
+        for invalid in (False, 0, 32, 0.5):
+            trial["switches"]["nosia_gb10_projections_enabled"] = invalid
             with test.assertRaises(ValueError):
                 compare(ref, trial, variant=mode)
     sparse["switches"]["nosia_constrained_mtp_enabled"] = 0

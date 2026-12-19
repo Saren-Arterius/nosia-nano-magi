@@ -718,6 +718,19 @@ The compressed decoder reads both residuals before a paired mixer and
 uses the same order of expert products and BF16 roundings as the reference.
 The drafter also uses the fused latent normalization.
 
+`projections` enables `NANO_GB10_PROJECTIONS=1` alone. The flag defaults to
+off. `throughput-projected` and `throughput-projected-sparse` add it to
+`throughput-fused` and `throughput-fused-sparse`. Check
+`nosia_gb10_projections_enabled` on the authenticated metrics endpoint.
+The compressed decoder uses the [grouped mixer](tests/mixer_decode.md)
+when all four INT4 projections are enabled. It keeps the original bucket
+selection and [rescores the candidates](tests/head_projection.md) in
+groups of four at width one and two at widths two through five. At larger
+widths it uses the original head. The partial winners reuse the sampling
+buffer before the next draw. Prompt projections and the Q8 path are unchanged.
+The isolated kernel timings cover individual operations. Measure generation
+and HTTP throughput separately.
+
 `check.sh` compares W1 bytes, W2 outputs, intermediate BF16 values,
 NVFP4 scales and replayed CUDA graphs. For isolated kernel timing use
 `NANO_BENCH_GATE=1`, `NANO_BENCH_ROUTE_TILES=1` or `NANO_BENCH_LATENT=1`

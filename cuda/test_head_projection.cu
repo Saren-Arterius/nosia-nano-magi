@@ -10,6 +10,10 @@
 #endif
 
 namespace {
+static_assert(head_projection::mode(1) == 5);
+static_assert(head_projection::mode(2) == 2 && head_projection::mode(3) == 2);
+static_assert(head_projection::mode(4) == 2 && head_projection::mode(5) == 2);
+static_assert(!head_projection::mode(6) && !head_projection::mode(7) && !head_projection::mode(8));
 template <class T> T *allocate(size_t count) {
     T *d;
     assert(!cudaMalloc(&d, count * sizeof(T)));
@@ -166,7 +170,7 @@ struct Test {
     void run(bool timed) {
         for (bool special : {false, true})
             for (int n = 1; n <= 8; ++n) {
-                if (!timed && n != 1 && n != 3 && n != 8)
+                if (!timed && n != 1 && n != 2 && n != 3 && n != 5 && n != 6 && n != 8)
                     continue;
                 capture(n, special);
                 if (special)
@@ -195,5 +199,5 @@ int main() {
     t.run(timed);
     printf(
         "Rescore: %d widths, 4 lists, 3 overlaps; exact logits, ties, EOS, invalid and nonfinite\n",
-        timed ? 8 : 3);
+        timed ? 8 : 6);
 }

@@ -10,6 +10,11 @@
 #endif
 
 namespace {
+static_assert(mixer_decode::mode(1) == 3 && mixer_decode::mode(7) == 3);
+static_assert(mixer_decode::mode(2) == 4 && mixer_decode::mode(3) == 4 &&
+              mixer_decode::mode(4) == 4);
+static_assert(mixer_decode::mode(5) == 4 && mixer_decode::mode(6) == 4 &&
+              mixer_decode::mode(8) == 4);
 template <class T> T *allocate(size_t count) {
     T *d;
     assert(!cudaMalloc(&d, count * sizeof(T)));
@@ -174,7 +179,7 @@ struct Test {
 
     template <int B = 1> int run() {
         int checks = 0;
-        if (rounds > 1 || B == 1 || B == 2 || B == 8)
+        if (rounds > 1 || B == 1 || B == 2 || B == 4 || B == 7 || B == 8)
             for (int span : {0, 1, 2}) {
                 if (span && B % span)
                     continue;

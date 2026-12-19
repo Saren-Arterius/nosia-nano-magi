@@ -4,6 +4,9 @@
 #include <cassert>
 
 namespace head_projection {
+// Minimum savings across both profiles, both series and all candidate overlaps.
+constexpr int mode(int rows) { return rows == 1 ? 5 : rows >= 2 && rows <= 5 ? 2 : 0; }
+
 using sampling::Candidate;
 constexpr int groups = 256;
 constexpr int block_rows = head::count / groups;

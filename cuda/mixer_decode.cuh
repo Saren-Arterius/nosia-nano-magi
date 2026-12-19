@@ -3,6 +3,8 @@
 #include <cassert>
 
 namespace mixer_decode {
+constexpr int mode(int rows) { return rows == 1 || rows == 7 ? 3 : 4; }
+
 struct Matrices {
     low::Matrix q, k, v, gate;
 };

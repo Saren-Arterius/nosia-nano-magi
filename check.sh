@@ -35,11 +35,14 @@ python3 tests/test_fused_q8.py
 python3 tests/test_gate_packing.py
 python3 tests/test_route_tiles.py
 python3 tests/test_latent.py
+python3 tests/test_head_projection.py
+python3 tests/test_mixer_decode.py
 python3 tests/prefix_bench.py --self-test
 for test in test_block test_q8 test_select test_long test_low test_shared_int4 test_head test_sampling \
   test_filter test_advanced test_cache test_pairs test_sparse_draft test_panel test_expert_decode \
   test_grouped test_windows test_decode_attention test_routing test_batched_bf16 test_pack_lanes \
-  test_prefill_pv test_suffix test_fused_q8 test_fusion test_gate_packing test_route_tiles test_latent; do
+  test_prefill_pv test_suffix test_fused_q8 test_fusion test_gate_packing test_route_tiles test_latent \
+  test_head_projection test_mixer_decode; do
   "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" -lcublas -lcublasLt -o "target/$test"
   "target/$test"
 done

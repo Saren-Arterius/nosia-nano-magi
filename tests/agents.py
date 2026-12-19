@@ -213,6 +213,9 @@ def compare(reference, candidate):
         ("throughput-fused", "throughput-fused-sparse"),
         ("throughput", "throughput-fused"),
         ("throughput-sparse", "throughput-fused-sparse"),
+        ("throughput-fused", "throughput-projected"),
+        ("throughput-fused-sparse", "throughput-projected-sparse"),
+        ("throughput-projected", "throughput-projected-sparse"),
     }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
@@ -249,6 +252,9 @@ def self_test():
         "fusion",
         "throughput-fused",
         "throughput-fused-sparse",
+        "projections",
+        "throughput-projected",
+        "throughput-projected-sparse",
     ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
@@ -257,6 +263,7 @@ def self_test():
             "nosia_shared_int4_enabled",
             "nosia_gb10_pipeline_enabled",
             "nosia_gb10_fusion_enabled",
+            "nosia_gb10_projections_enabled",
             "nosia_sparse_draft_enabled",
         ):
             for value in (1 - trial.get(flag, 0), 0.5):
@@ -310,6 +317,11 @@ def self_test():
     compare(fast, fused)
     compare(short, masked)
     compare(fused, masked)
+    projected = {**base, "mode": "throughput-projected"}
+    projected_sparse = {**sparse, "mode": "throughput-projected-sparse"}
+    compare(fused, projected)
+    compare(masked, projected_sparse)
+    compare(projected, projected_sparse)
     for wrong in (False, 0, 7):
         try:
             compare(

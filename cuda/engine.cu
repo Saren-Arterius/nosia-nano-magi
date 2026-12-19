@@ -7,6 +7,8 @@
 #include "low.cuh"
 #include "shared_int4.cuh"
 #include "head.cuh"
+#include "head_projection.cuh"
+#include "mixer_decode.cuh"
 #include "filter.cuh"
 #include "advanced.cuh"
 #include "long.cuh"
@@ -303,6 +305,7 @@ struct Engine {
     bool shared_int4 = false;
     bool pipeline = false;
     bool gb10_fusion = false;
+    bool gb10_projections = false;
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -426,6 +429,14 @@ struct Engine {
                 ::low::gemv<true, Batch>(vocab, s->input, s->scales, s->logits, VOCAB, D);
                 ::head::select<<<dim3(::head::buckets / 128, Batch), 128>>>(
                     s->logits, s->candidates, s->errors.target);
+                // The sampling scratch is available until the subsequent draw.
+                if (gb10_projections && head_projection::mode(Batch)) {
+                    head_projection::launch(head_projection::mode(Batch), Batch, weight(top[3]),
+                                            hidden, s->logits, s->candidates, s->errors.target,
+                                            s->result.token, &s->step.position, &s->allow_eos,
+                                            Multi ? s->step.lanes : nullptr, s->draws);
+                    return;
+                }
                 ::head::rescore<<<dim3(::head::count / 8, Batch), 256>>>(weight(top[3]), hidden,
                                                                          s->logits, s->candidates);
                 ::head::choose<<<Batch, 256>>>(s->logits, s->candidates, s->errors.target,
@@ -831,8 +842,6 @@ struct Engine {
                                         r->shortcut);
             }
             if (l.kind == 'M') {
-                project(11, r->beta, 72);
-                project(12, r->dt, 24);
                 auto convolve = [&](float *x, int offset, int cols, int slot) {
                     float *h = s->history + l.slot * TAPS + offset;
                     if constexpr (block) {
@@ -857,10 +866,24 @@ struct Engine {
                             l.slot * TAPS + offset);
                     }
                 };
-                convolve(r->q, 0, Q, 4);
-                convolve(r->k, Q, K, 5);
-                convolve(r->v, Q + K, V, 6);
-                project(15, r->gate, 1536);
+                // Q/K/V use bit 4 and the gate uses bit 8. Leave partial INT4,
+                // Q8 and the prompt path on the original sequence of launches.
+                bool grouped = !block && gb10_projections && compressed && (variant & 12) == 12;
+                if (grouped) {
+                    const auto *m = compact[i];
+                    mixer_decode::launch<Batch>(
+                        mixer_decode::mode(Batch), {m[4], m[5], m[6], m[15]},
+                        {weight(w[11]), weight(w[12]), weight(w[8]), weight(w[9]), weight(w[10])},
+                        r->x, s->input, s->scales, {r->q, r->k, r->v, r->gate, r->beta, r->dt},
+                        s->history + l.slot * TAPS, lanes, Multi ? Span : n, l.slot * TAPS);
+                } else {
+                    project(11, r->beta, 72);
+                    project(12, r->dt, 24);
+                    convolve(r->q, 0, Q, 4);
+                    convolve(r->k, Q, K, 5);
+                    convolve(r->v, Q + K, V, 6);
+                    project(15, r->gate, 1536);
+                }
                 float *state = s->recurrent_state + l.slot * GDP_SIZE;
                 if constexpr (block) {
                     if (layer[i + 1].kind == 'E') {
@@ -1008,7 +1031,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline,
-                               bool gb10_fusion) {
+                               bool gb10_fusion, bool gb10_projections) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -1028,6 +1051,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->shared_int4 = shared_int4;
     e->pipeline = e->parallel_suffix = pipeline;
     e->gb10_fusion = gb10_fusion;
+    e->gb10_projections = gb10_projections;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1194,7 +1218,7 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
                                  bool gb10_kernels, bool shared_int4, bool pipeline,
-                                 bool gb10_fusion) {
+                                 bool gb10_fusion, bool gb10_projections) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1202,13 +1226,15 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
     e->fused_prefill = fused_prefill;
     if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
         e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
-        e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion) {
+        e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion ||
+        e->gb10_projections != gb10_projections) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
         e->shared_int4 = shared_int4;
         e->pipeline = e->parallel_suffix = pipeline;
         e->gb10_fusion = gb10_fusion;
+        e->gb10_projections = gb10_projections;
         return nc_configure(e, e->variant);
     }
     return nullptr;

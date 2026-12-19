@@ -1,4 +1,5 @@
 #include "mtp.cuh"
+#include "sparse_draft.cuh"
 #include "prefill.cuh"
 #include "q8.cuh"
 #include "low.cuh"
@@ -25,6 +26,7 @@ constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
 constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
 enum class Filter { Off, Partial, Full };
@@ -70,6 +72,7 @@ struct Workspace {
     DraftList list;
     sampling::Options sampling;
     sampling::Candidate draws[SLOTS * sampling::blocks];
+    SparseDraft sparse;
 };
 struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
@@ -86,7 +89,7 @@ struct Session {
     size_t lengths[SNAPSHOTS]{};
     int banks = SNAPSHOTS;
     std::unique_ptr<uint32_t[]> ids;
-    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS]{};
+    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 1]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
     bool ready = false;
     Filter filter = Filter::Off;
@@ -534,7 +537,7 @@ struct Engine {
         }
     }
 
-    void propose(int i) {
+    void propose(int i, bool sparse = false) {
         auto *r = &s->row;
         auto *index = s->step.draft_position + i;
         draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
@@ -564,6 +567,14 @@ struct Engine {
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
 
         quant_q8(s->last, s->input, s->scales, D, cudaStreamPerThread);
+        if (sparse) {
+            // Staged verification consumes a single proposal via gather_proposals.
+            // Neither draft confidence nor the ordinary suffix bonus is needed.
+            q8::gemv<true, D, 1, true><<<64, 128>>>(classifier.data, classifier.peaks, s->input,
+                                                    s->scales, s->logits, 256, D, s->sparse.ids);
+            sparse_proposal<<<1, 256>>>(&s->sparse, s->logits, &s->proposal);
+            return;
+        }
         gemv_q8<true>(classifier.data, classifier.peaks, s->input, s->scales, s->logits, COMMON, D,
                       cudaStreamPerThread);
         q8::gemv<true, D, 1, true><<<GATHER / 4, 128>>>(classifier.data, classifier.peaks, s->input,
@@ -984,7 +995,8 @@ extern "C" const char *nc_prepare(Engine *e) {
 }
 
 static const char *solo_graphs(Engine *e, int first) {
-    for (int q = first; q < GRAPHS; q++) {
+    const int end = first == SPARSE_DRAFT_GRAPH ? GRAPHS + 1 : GRAPHS;
+    for (int q = first; q < end; q++) {
         if (e->graph[q])
             continue;
         cudaGraph_t graph = nullptr;
@@ -1002,6 +1014,8 @@ static const char *solo_graphs(Engine *e, int first) {
             e->verify<5>();
         else if (q == 6)
             e->verify<6>();
+        else if (q == SPARSE_DRAFT_GRAPH)
+            e->propose(0, true);
         else
             e->propose(q - DRAFT_GRAPH);
         TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
@@ -1625,9 +1639,9 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
 
 struct Staged {
     uint32_t proposal;
-    int first, second;
+    int first, second, sparse;
 };
-static_assert(sizeof(Staged) == 12);
+static_assert(sizeof(Staged) == 16);
 
 static const char *rollback_second(Session &seq) {
     auto *ws = seq.ws;
@@ -1666,7 +1680,7 @@ extern "C" const char *nc_commit_pairs(Engine *e, size_t n, const size_t *slots,
 
 extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const uint32_t *tokens,
                                  const size_t *remaining, uint32_t *out, int *count, int *proposed,
-                                 Staged *staged) {
+                                 Staged *staged, const SparseDraft *drafts) {
     if (!n || n > SLOTS || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
@@ -1676,6 +1690,12 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
                   *std::min_element(remaining, remaining + n) >= 2;
     if (staged && !paired)
         return "invalid staged verifier batch";
+    if (drafts && !staged)
+        return "sparse proposals require staged pairs";
+    if (drafts)
+        for (size_t i = 0; i < n; ++i)
+            if (!valid_draft(drafts[i]))
+                return "invalid sparse proposal";
     *proposed = paired ? int(n) : 0;
     for (size_t i = 0; i < n; ++i) {
         size_t id = slots[i];
@@ -1727,14 +1747,21 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         for (size_t i = 0; i < n; ++i) {
             auto &seq = e->sessions[slots[i]];
             e->bind(seq, dense);
-            if (!e->graph[DRAFT_GRAPH])
-                if (auto *err = solo_graphs(e, DRAFT_GRAPH))
+            bool sparse = drafts && drafts[i].count;
+            int graph = sparse ? SPARSE_DRAFT_GRAPH : DRAFT_GRAPH;
+            if (!e->graph[graph])
+                if (auto *err = solo_graphs(e, graph))
                     return err;
+            if (sparse)
+                TRY(cudaMemcpy(&seq.ws->sparse, drafts + i, sizeof(SparseDraft),
+                               cudaMemcpyHostToDevice));
             Workspace::Step first{{tokens[i]}, seq.pos, {seq.pos - 1}};
             TRY(cudaMemcpy(&seq.ws->step, &first, offsetof(Workspace::Step, lanes),
                            cudaMemcpyHostToDevice));
             TRY(cudaMemsetAsync(&seq.ws->errors, 0, sizeof(seq.ws->errors), cudaStreamPerThread));
-            TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH], cudaStreamPerThread));
+            TRY(cudaGraphLaunch(e->graph[graph], cudaStreamPerThread));
+            if (staged)
+                staged[i].sparse = graph == SPARSE_DRAFT_GRAPH;
         }
     }
     // The primary workspace supplies scratch buffers, never the positions,
@@ -1753,7 +1780,9 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
     if (staged) {
         for (size_t i = 0; i < n; ++i) {
-            staged[i] = {result.proposals[i], result.token[2 * i], result.token[2 * i + 1]};
+            staged[i].proposal = result.proposals[i];
+            staged[i].first = result.token[2 * i];
+            staged[i].second = result.token[2 * i + 1];
             e->pending_slots[i] = slots[i];
         }
         e->pending = n;

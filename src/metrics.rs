@@ -77,6 +77,7 @@ struct Snapshot {
     cached: u64,
     generated: u64,
     drafted: u64,
+    sparse_drafted: u64,
     accepted: u64,
     prefill_time: Duration,
     prefills: u64,
@@ -155,6 +156,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_sparse_draft_enabled",
+            u8::from(settings.sparse_draft)
+        );
+        metric!(
+            gauge,
             "nosia_parallel_masks_enabled",
             u8::from(settings.parallel)
         );
@@ -214,6 +220,7 @@ impl Metrics {
             "vllm:spec_decode_num_draft_tokens_total",
             s.drafted
         );
+        metric!(counter, "nosia_sparse_draft_tokens_total", s.sparse_drafted);
         metric!(
             counter,
             "vllm:spec_decode_num_accepted_tokens_total",
@@ -277,9 +284,10 @@ pub struct Ticket {
 
 impl Ticket {
     // One ticket records totals for its whole decode batch.
-    pub fn speculation(&self, proposed: usize, accepted: usize) {
+    pub fn speculation(&self, proposed: usize, accepted: usize, sparse: usize) {
         let mut s = self.metrics.0.lock().unwrap();
         s.drafted += proposed as u64;
+        s.sparse_drafted += sparse as u64;
         s.accepted += accepted as u64;
     }
 

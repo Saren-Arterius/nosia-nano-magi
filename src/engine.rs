@@ -1,4 +1,7 @@
-use crate::weights::{Layer, Plan};
+use crate::{
+    generation::SparseDraft,
+    weights::{Layer, Plan},
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,8 +21,9 @@ pub(crate) struct Staged {
     pub proposal: u32,
     pub first: i32,
     pub second: i32,
+    pub sparse: i32,
 }
-const _: () = assert!(size_of::<Staged>() == 12);
+const _: () = assert!(size_of::<Staged>() == 16);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoding {
@@ -183,6 +187,7 @@ unsafe extern "C" {
         count: *mut i32,
         proposed: *mut i32,
         staged: *mut Staged,
+        drafts: *const SparseDraft,
     ) -> *const c_char;
     fn nc_commit_pairs(
         handle: *mut c_void,
@@ -479,10 +484,17 @@ impl Engine {
         Ok(self.decode_measured(slots, tokens, remaining)?.0)
     }
 
-    pub(crate) fn stage(&mut self, slots: &[usize], tokens: &[u32]) -> Result<Vec<Staged>> {
+    pub(crate) fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>> {
         let n = slots.len();
         ensure!(
-            (1..=SLOTS / 2).contains(&n) && n == tokens.len(),
+            (1..=SLOTS / 2).contains(&n)
+                && n == tokens.len()
+                && (drafts.is_empty() || drafts.len() == n),
             "invalid verifier width"
         );
         let mut rows = vec![Staged::default(); n];
@@ -499,6 +511,11 @@ impl Engine {
                 [0; SLOTS].as_mut_ptr(),
                 &mut 0,
                 rows.as_mut_ptr(),
+                if drafts.is_empty() {
+                    ptr::null()
+                } else {
+                    drafts.as_ptr()
+                },
             ))?;
         }
         Ok(rows)
@@ -542,6 +559,7 @@ impl Engine {
                 counts.as_mut_ptr(),
                 &mut proposed,
                 ptr::null_mut(),
+                ptr::null(),
             ))?;
         }
         let mut groups = Vec::with_capacity(n);

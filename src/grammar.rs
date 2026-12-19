@@ -648,9 +648,13 @@ impl Grammar {
         self.allowed().map(|_| ())
     }
 
-    pub fn mask(&mut self) -> Result<Vec<u32>> {
+    pub(crate) fn mask_words(&mut self) -> Result<&[u32]> {
         // TokTrie may reserve an additional word for an internal sentinel.
-        Ok(self.allowed()?.as_slice()[..VOCAB as usize / 32].to_vec())
+        Ok(&self.allowed()?.as_slice()[..VOCAB as usize / 32])
+    }
+
+    pub fn mask(&mut self) -> Result<Vec<u32>> {
+        Ok(self.mask_words()?.to_vec())
     }
 
     pub fn advance(&mut self, id: u32) -> Result<()> {
@@ -759,6 +763,40 @@ mod tests {
             );
             g.advance(id)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON and NANO_SCHEMA_REPORT for a local performance.py report"]
+    fn replay_schema_masks() -> Result<()> {
+        let Some(path) = std::env::var_os("NANO_SCHEMA_REPORT") else {
+            return Ok(());
+        };
+        let report: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let format = &report["settings"]["workloads"]["schema"]["options"]["response_format"];
+        let sample = &report["warmup"]["schema"];
+        ensure!(sample["finish_reason"] == "stop", "incomplete JSON example");
+        let text = sample["text"].as_str().context("missing schema response")?;
+        let mut tokens = ids(text);
+        tokens.push(EOS);
+        let mut grammar = Grammar::compile(&TOK, Some(format), None)?.context("missing grammar")?;
+        let mut counts = Vec::new();
+        for token in tokens {
+            let mask = grammar.mask()?;
+            assert!(allowed(&mask, token));
+            let n: u32 = mask.iter().map(|word| word.count_ones()).sum();
+            let common: u32 = mask[..12288 / 32]
+                .iter()
+                .map(|word| word.count_ones())
+                .sum();
+            counts.push((n, common, token < 12288));
+            grammar.advance(token)?;
+        }
+        ensure!(grammar.mask().is_err(), "grammar continued after EOS");
+        eprintln!(
+            "schema masks (canonical re-encoding including EOS): {}",
+            json!({"reported":sample["usage"]["completion_tokens"],"rows":counts})
+        );
         Ok(())
     }
 

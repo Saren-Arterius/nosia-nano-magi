@@ -17,6 +17,7 @@ FLAGS = {
     "partial": "nosia_partial_top_k_enabled",
     "parallel": "nosia_parallel_masks_enabled",
     "pairs": "nosia_constrained_mtp_enabled",
+    "sparse-draft": "nosia_sparse_draft_enabled",
     "fast-top-k": "nosia_fast_top_k_enabled",
     "fused-prefill": "nosia_fused_prefill_enabled",
     "native-expert": "nosia_native_expert_enabled",
@@ -115,7 +116,11 @@ def run(mode, repeats):
     cached = mode in {"cache", "combined"}
     assert initial["nosia_grammar_cache_mib"] == (32 if cached else 0)
     for key, name in FLAGS.items():
-        enabled = mode == key or (mode == "combined" and key != "parallel")
+        enabled = (
+            mode == key
+            or (mode == "combined" and key not in {"parallel", "sparse-draft"})
+            or (mode == "sparse-draft" and key == "pairs")
+        )
         assert initial[name] == enabled, f"unexpected {key} setting"
     assert initial["nosia_sessions"] >= 4
     cases = {}
@@ -153,7 +158,9 @@ def run(mode, repeats):
                 assert delta["nosia_grammar_cache_hits_total"] == 0
             proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
             accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
-            assert (proposed > 0) == (mode in {"pairs", "combined"})
+            assert (proposed > 0) == (mode in {"pairs", "combined", "sparse-draft"})
+            sparse = int(delta["nosia_sparse_draft_tokens_total"])
+            assert 0 <= sparse <= proposed and (sparse > 0) == (mode == "sparse-draft")
             times = {
                 name: {
                     "ms": delta[key + "_sum"] * 1000,
@@ -171,6 +178,7 @@ def run(mode, repeats):
             reports[label] = {
                 "stages": times,
                 "proposed": proposed,
+                "sparse_proposed": sparse,
                 "accepted": accepted,
             }
     return {
@@ -193,10 +201,16 @@ def summary(runs):
 
 
 def compare(reference, candidate):
-    assert reference["mode"] == "reference" and candidate["mode"] != "reference"
+    assert (reference["mode"] == "reference" and candidate["mode"] != "reference") or (
+        reference["mode"] == "pairs" and candidate["mode"] == "sparse-draft"
+    )
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
     for name, base in reference["cases"].items():
+        if candidate["mode"] == "sparse-draft":
+            metrics = candidate["metrics"][name]
+            assert type(metrics["sparse_proposed"]) is int
+            assert 0 < metrics["sparse_proposed"] <= metrics["proposed"]
         other = candidate["cases"][name]
         for run, trial in zip(base, other, strict=True):
             for a, b in zip(run, trial, strict=True):
@@ -240,6 +254,22 @@ def self_test():
     base = {"mode": "reference", "cases": {"schema": [[record]]}}
     candidate = {**base, "mode": "partial"}
     compare(base, candidate)
+    pairs = {**base, "mode": "pairs"}
+    sparse = {
+        **base,
+        "mode": "sparse-draft",
+        "metrics": {"schema": {"sparse_proposed": 5, "proposed": 6}},
+    }
+    compare(pairs, sparse)
+    for bad in (
+        candidate,
+        {**sparse, "metrics": {"schema": {"sparse_proposed": 0, "proposed": 6}}},
+    ):
+        try:
+            compare(pairs, bad)
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect sparse draft comparison accepted")
     for bad in ({**record, "hash": "different"}, {**record, "tokens": 11}):
         try:
             compare(base, {**candidate, "cases": {"schema": [[bad]]}})

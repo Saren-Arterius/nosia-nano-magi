@@ -98,6 +98,11 @@ the feature flag for 270K. The model is mocked: this measures neither
 generation quality nor GPU speed. Use the separate full-model test below
 to check that the model actually retrieves the code.
 
+The offline `scheduler::tests::archive_probes_cover_distinct_depths_at_the_context_limit`
+test also checks fixtures at 10%, 50%, 90% and 99% of each context. It
+uses the real tokenizer and checks each marker's exact position and the
+32-token output reservation. Each depth has a different expected code.
+
 ### Full-model comparison
 
 Use an exclusive GB10 with no inference server or other GPU workload. Run
@@ -128,7 +133,15 @@ run_context paged-context gpu_context_boundary full
 python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
     --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
     > "$out/context.json"
+run_context long-context gpu_archive_depths depths-long
+run_context paged-context gpu_archive_depths depths-full
 ```
+
+The two depth runs each perform four additional cold prefills. They require
+the answer to start with the correct code and the simultaneous prefix
+clone to produce identical IDs. On the paged engine each case also checks
+that releasing both sessions returns mapped bytes to zero. Retain the
+`archive` records separately from the matched timing comparison.
 
 The 512K tests use the same 524,256 input IDs. Both must recover the code
 near the start of the prompt and agree on all 32 generated IDs and both MTP

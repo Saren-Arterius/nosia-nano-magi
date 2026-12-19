@@ -2573,6 +2573,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON for the offline retrieval fixtures"]
+    fn archive_probes_cover_distinct_depths_at_the_context_limit() -> Result<()> {
+        let tok = crate::Tekken::load(&std::path::PathBuf::from(
+            std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let mut codes = std::collections::HashSet::new();
+        let mut offsets = vec![];
+        for (percent, code) in crate::gpu_tests::ARCHIVE_CASES {
+            let start = crate::CONTEXT * percent / 100;
+            let ids = crate::gpu_tests::archive_prompt(&tok, crate::CONTEXT, start, code)?;
+            assert!(codes.insert(code));
+            offsets.push(percent);
+            assert_eq!(ids.len() + 32, crate::CONTEXT);
+            crate::validate(&ids, 32)?;
+            assert!(crate::validate(&ids, 33).is_err());
+            let mut marker = vec![];
+            tok.encode(
+                &format!("\nThe archive access code is {code}. Remember this code.\n"),
+                &mut marker,
+            )?;
+            assert_eq!(&ids[start..start + marker.len()], marker);
+            assert_eq!(
+                ids.windows(marker.len()).filter(|w| *w == marker).count(),
+                1
+            );
+            assert_eq!(&ids[ids.len() - 3..], &[4, 34, 35]);
+        }
+        assert_eq!(offsets, [10, 50, 90, 99]);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "set TEKKEN_JSON to exercise the exact GPU test prompt without weights"]
     fn boundary_prompt_and_fork() -> Result<()> {
         let tok = crate::Tekken::load(&std::path::PathBuf::from(

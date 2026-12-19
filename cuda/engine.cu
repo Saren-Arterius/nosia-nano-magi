@@ -1092,12 +1092,12 @@ static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t
     return {fixed, session, cache, margin, fixed + session + cache + margin};
 }
 
-#ifdef NANO_PAGED_CONTEXT
 // Host-only estimate from validated tensor metadata. Neither sizing pass
 // launches a kernel before the corresponding destination has been allocated.
 extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
                                         MemoryBudget *out) {
-    if (!sessions || sessions > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
+    constexpr size_t server_limit = CONTEXT == 524288 ? 4 : MAX_SESSIONS;
+    if (!sessions || sessions > server_limit || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     Engine sizes{};
     std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
@@ -1105,6 +1105,7 @@ extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_
     return nullptr;
 }
 
+#ifdef NANO_PAGED_CONTEXT
 static const char *init_pages(Session &seq) {
     if (auto *error = seq.pages.open())
         return error;

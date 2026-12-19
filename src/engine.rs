@@ -130,7 +130,6 @@ unsafe extern "C" {
     fn nc_snapshot_bytes() -> usize;
     #[cfg(feature = "paged-context")]
     fn nc_paged_bytes() -> usize;
-    #[cfg(feature = "paged-context")]
     fn nc_memory_budget(
         bytes: u64,
         layers: *const Layer,
@@ -305,7 +304,6 @@ pub fn snapshot_bytes() -> usize {
     unsafe { nc_snapshot_bytes() }
 }
 
-#[cfg(feature = "paged-context")]
 #[repr(C)]
 #[derive(Default, Serialize)]
 pub struct MemoryBudget {
@@ -316,7 +314,6 @@ pub struct MemoryBudget {
     pub required_bytes: u64,
 }
 
-#[cfg(feature = "paged-context")]
 pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
     ensure!(
         plan.layers.len() == 74 && size_of::<Layer>() == 168,

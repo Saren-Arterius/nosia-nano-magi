@@ -8,6 +8,7 @@ case ${1:-} in
 Nosia Nano 8.0.0 — NemoChonk Nano on DGX Spark GB10
 Usage: nosia-nano COMMAND
   doctor [--verify]               Check runtime, model and memory; optionally hash all weights
+  budget [--gib]                  Full memory budget in JSON, or rounded GiB
   inspect                         Validate checkpoint headers
   encode PROMPT                   Print token IDs as JSON
   generate PROMPT [MAX_TOKENS]    Generate one response (default: 128)
@@ -29,7 +30,7 @@ EOF
             echo 'Usage: nosia-nano doctor [--verify]' >&2
             exit 2
         fi ;;
-    inspect|encode|generate|batch) ;;
+    inspect|budget|encode|generate|batch) ;;
     *) echo 'Unknown command. Run nosia-nano --help.' >&2; exit 2 ;;
 esac
 model=$(<"$dir/model-dir")
@@ -42,7 +43,7 @@ if [[ -d $cuda/lib64 ]]; then
     export LD_LIBRARY_PATH="$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 export NANO_MODE=${NANO_MODE:-fp4}
-if [[ $1 == serve || $1 == doctor ]]; then
+if [[ $1 == serve || $1 == doctor || $1 == budget ]]; then
     export NANO_SESSIONS=${NANO_SESSIONS:-$(<"$dir/sessions")}
 fi
 if [[ $1 == doctor ]]; then
@@ -65,7 +66,9 @@ if [[ $1 == inspect || $1 == doctor ]]; then
     if [[ ${2:-} == --verify ]]; then
         (cd "$model" && sha256sum --strict -c "$dir/model.sha256")
     fi
-    nano_capacity "$profile" "$NANO_SESSIONS"
+    gib=$("$dir/engine" "$model" budget --gib)
+    [[ $gib =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Invalid engine memory budget.' >&2; exit 1; }
+    nano_capacity "$profile" "$NANO_SESSIONS" "$gib"
     exit
 fi
 exec "$dir/engine" "$model" "$@"

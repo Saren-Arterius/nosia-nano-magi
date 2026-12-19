@@ -47,8 +47,10 @@ cat > bin/nosia-nano <<'EOF'
 #!/bin/bash
 set -eu
 [[ -s $1/params.json ]]
+if [[ $2 == budget && ${3:-} == --gib ]]; then echo 99; exit; fi
 printf '%s\n' "$NANO_MODE" "$@"
 if [[ $2 == inspect ]]; then echo "MTP, ${CONTEXT:-270336} positions"; fi
+if [[ $2 == budget ]]; then echo "sessions=$NANO_SESSIONS"; fi
 EOF
 chmod +x "$tmp"/mocks/* bin/nosia-nano
 sha256sum bin/nosia-nano > binary.sha256
@@ -97,7 +99,10 @@ rm "$cli"
 "${install[@]}" --offline --model-dir "$FIXTURES"
 "$cli" --version | grep -Fxq 'nosia-nano 8.0.0'
 "$cli" doctor --verify > "$tmp/report"
+"$cli" budget | grep -Fxq 'sessions=8'
+NANO_SESSIONS=3 "$cli" budget | grep -Fxq 'sessions=3'
 grep -Fq '270k' "$tmp/report"
+grep -Fq '~99 GiB' "$tmp/report"
 grep -Fq 'tekken.json' "$tmp/report"
 if grep -Fq 'not-for-disclosure' "$tmp/report"; then fail 'credential path disclosed'; fi
 reject "$cli" doctor --unknown

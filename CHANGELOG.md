@@ -7,6 +7,12 @@
   and `./install.sh --update` to retain the selected model and profile.
 - Build local ARM64 images from a specific revision and use
   `NANO_IMAGE_PREFIX` in Compose. The image workflow has read-only permissions.
+- Expose a host-only `budget` command across profiles. Test four additional
+  retrieval depths separately from the matched 512K/1M comparison.
+- Add opt-in `NANO_SPLIT_MTP=1` and `NANO_PREFIX_POLICY=tail`. The default
+  scheduling, cache policy and experimental status of 1M are unchanged.
+- Extend the local agent scenarios, compare fidelity receipts offline and
+  preflight 24-hour endurance runs before sending inference requests.
 
 ## 8.0.0 — Experimental context candidate
 

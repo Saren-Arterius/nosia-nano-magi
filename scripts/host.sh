@@ -61,6 +61,7 @@ nano_auto() {
 nano_capacity() {
     local available required
     required=$(nano_required "$1" "$2") || return 1
+    required=${3:-$required}
     available=$(nano_memory) || return 1
     echo "Profile: $1 x $2; memory: $available GiB available, ~$required GiB for full occupancy."
     if (( available < required )); then

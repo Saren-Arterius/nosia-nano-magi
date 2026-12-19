@@ -62,6 +62,7 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
 ./install.sh --check --profile auto   # preflight, no downloads or installation
 ~/.local/bin/nosia-nano doctor        # check an installed engine without loading the GPU
 ~/.local/bin/nosia-nano doctor --verify  # also read and hash all seven model files
+~/.local/bin/nosia-nano budget        # full-occupancy estimate in bytes, as JSON
 ./install.sh --update                 # from the new trusted source or binary release
 ```
 
@@ -81,7 +82,12 @@ the binary archive, it tries 270K × 8 down to × 2 (80 GiB minimum).
 `NANO_SESSIONS=8 ./install.sh --profile auto` requires eight sessions.
 Set `NANO_SESSIONS` at launch to override the stored count for that run.
 This conservative full-occupancy estimate includes lazy allocations. The
-engine checks available memory again on load.
+engine checks available memory again on load. After installation, `doctor`
+uses the native memory calculation from `budget --gib`. It includes fixed
+allocations, per-session state, full K/V and DSA storage, and a 4 GiB
+margin. The budget is an estimate based on checkpoint headers and compiled
+buffer sizes. It requires no GPU allocation and depends on `NANO_SESSIONS`
+and `NANO_PREFIX_POLICY`. The raw binary in a container accepts `/model budget`.
 
 Diagnostics return nonzero for missing prerequisites, model files or headroom.
 On an occupied Spark, a memory warning describes the capacity for **another**

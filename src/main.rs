@@ -36,7 +36,7 @@ pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
 } else {
     270_336
 };
-const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+const HELP: &str = "nosia-nano MODEL_DIR inspect | budget [--gib] | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PrefixPolicy {
@@ -141,6 +141,14 @@ fn server_sessions(value: Option<&str>) -> Result<usize> {
         "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
+}
+
+fn configured_sessions() -> Result<usize> {
+    match env::var("NANO_SESSIONS") {
+        Ok(value) => server_sessions(Some(&value)),
+        Err(env::VarError::NotPresent) => server_sessions(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn validate(ids: &[u32], max: usize) -> Result<()> {
@@ -381,6 +389,27 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let dir = PathBuf::from(args.next().context(HELP)?);
     let cmd = args.next().context(HELP)?;
+    if cmd == "budget" {
+        let arg = args.next();
+        ensure!(
+            matches!(arg.as_deref(), None | Some("--gib")) && args.next().is_none(),
+            HELP
+        );
+        let sessions = configured_sessions()?;
+        let budget = engine::memory_budget(&Plan::load(&dir)?, sessions)?;
+        if arg.is_some() {
+            println!("{}", budget.required_bytes.div_ceil(1 << 30));
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "context": CONTEXT, "sessions": sessions, "snapshots_per_session": flags.banks(),
+                    "experimental": cfg!(feature="paged-context"), "budget": budget
+                })
+            );
+        }
+        return Ok(());
+    }
     if cmd == "inspect" {
         let plan = Plan::load(&dir)?;
         println!(
@@ -406,11 +435,7 @@ fn main() -> Result<()> {
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
-        let sessions = match env::var("NANO_SESSIONS") {
-            Ok(value) => server_sessions(Some(&value))?,
-            Err(env::VarError::NotPresent) => server_sessions(None)?,
-            Err(e) => return Err(e.into()),
-        };
+        let sessions = configured_sessions()?;
         let access = access::Access::from_env()?;
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
@@ -564,7 +589,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "paged-context")]
     #[ignore = "set NANO_TEST_DIR to the local checkpoint"]
     fn model_budget_includes_physical_pages_and_margin() -> Result<()> {
         let Some(dir) = env::var_os("NANO_TEST_DIR") else {
@@ -572,10 +596,11 @@ mod tests {
         };
         let plan = Plan::load(&PathBuf::from(dir))?;
         let budget = |sessions| engine::memory_budget(&plan, sessions);
-        assert!(budget(0).is_err() && budget(3).is_err());
+        let max = server_sessions(None)?;
+        assert!(budget(0).is_err() && budget(max + 1).is_err());
         let one = budget(1)?;
         let two = budget(2)?;
-        assert_eq!(one.cache_bytes, 12079595520);
+        assert_eq!(one.cache_bytes, CONTEXT as u64 * 9 * 640 * 2);
         assert_eq!(two.cache_bytes, 2 * one.cache_bytes);
         assert_eq!(
             two.required_bytes - one.required_bytes,
@@ -587,6 +612,23 @@ mod tests {
             two.cache_bytes + two.session_bytes + two.margin_bytes + two.fixed_bytes
         );
         assert!(two.required_bytes < 120 << 30);
+        for n in 1..=max {
+            let actual = budget(n)?;
+            let estimate = 72
+                + n * if cfg!(feature = "paged-context") {
+                    12
+                } else if cfg!(feature = "long-context") {
+                    7
+                } else {
+                    4
+                };
+            assert!(
+                actual.required_bytes <= (estimate as u64) << 30,
+                "profile estimate {estimate} GiB undercounts {} bytes",
+                actual.required_bytes
+            );
+        }
+        #[cfg(feature = "paged-context")]
         assert_eq!(engine::paged_bytes(), 0);
         Ok(())
     }

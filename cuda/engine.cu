@@ -491,12 +491,25 @@ struct Engine {
             index_norm<128>
                 <<<n, 128>>>(dsa->projected, weight(w[13]), weight(w[14]), dsa->projected);
             index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
-            if (!query || !position)
+            if (!query || (!position && n <= WINDOW))
                 return;
-            g.project(weight(w[19]), nullptr, 4, D, false, dsa->weights, dsa->normed);
-            index_norm<D><<<n, 256>>>(dsa->normed, weight(w[15]), weight(w[16]), dsa->input);
-            g.project(weight(w[17]), nullptr, 512, D, false, dsa->query, dsa->input);
+            // The first window remains dense. Compute queries and the causal
+            // selection only for the subsequent rows, with their real offset.
+            int skip = position ? 0 : WINDOW;
+            n -= skip;
+            Gemm tail = g;
+            tail.n = n;
+            auto *normed = dsa->normed + skip * D;
+            tail.project(weight(w[19]), nullptr, 4, D, false, dsa->weights, normed);
+            index_norm<D><<<n, 256>>>(normed, weight(w[15]), weight(w[16]), dsa->input);
+            tail.project(weight(w[17]), nullptr, 512, D, false, dsa->query, dsa->input);
+            g.status = tail.status;
+            if (g.status != CUBLAS_STATUS_SUCCESS)
+                return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
+            select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position + skip,
+                       index, lanes, slot, pipeline);
+            return;
         } else {
             // These scratch rows are dead at attention entry. The main
             // projections still use r->x and their own Q8 scale buffer.
@@ -513,7 +526,7 @@ struct Engine {
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
         select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position, index,
-                   lanes, slot, pipeline && Capacity == CHUNK);
+                   lanes, slot);
     }
 
     cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
@@ -697,7 +710,8 @@ struct Engine {
 
     // Both the router and the down projection read the same pre-mixer
     // shortcut. Save the combined latent until the shared FFN has run.
-    void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr) {
+    void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr,
+                        float *mid = nullptr) {
         int n = gemm.n;
         auto *r = &prompt->rows;
         auto *g = &prompt->groups;
@@ -717,7 +731,7 @@ struct Engine {
             group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
-        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n)) {
+        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
@@ -749,7 +763,7 @@ struct Engine {
 
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
-                           bool predict) {
+                           bool predict, Snapshot *mid = nullptr) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -847,6 +861,9 @@ struct Engine {
                     if constexpr (block) {
                         const float *prev = position ? h + TAP_BANK : nullptr;
                         project(slot, nullptr, cols);
+                        if (mid)
+                            save_taps<<<dim3(cols / 256, 3), 256>>>(
+                                prompt->result, mid->history + l.slot * TAPS + offset, cols);
                         if (slot == 4)
                             gdp_conv<true><<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n,
                                                            r->dt, weight(w[13]), weight(w[14]),
@@ -886,13 +903,14 @@ struct Engine {
                 }
                 float *state = s->recurrent_state + l.slot * GDP_SIZE;
                 if constexpr (block) {
+                    float *saved = mid ? mid->state + l.slot * GDP_SIZE : nullptr;
                     if (layer[i + 1].kind == 'E') {
-                        prompt_experts(gemm, layer[i + 1].w, fast, state);
+                        prompt_experts(gemm, layer[i + 1].w, fast, state, saved);
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
-                    } else
-                        prompt_recurrent<<<dim3(8, 24), 64>>>(prompt->gdp, r->v, prompt->coeff,
-                                                              state, r->mixed, n);
+                    } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
+                                                  n, saved, cudaStreamPerThread))
+                        return CUBLAS_STATUS_EXECUTION_FAILED;
                     int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
                     if (packing)
                         gemm.low_input = gate_packing::launch(packing, n, r->mixed, prompt->update,
@@ -928,6 +946,8 @@ struct Engine {
                     if (position)
                         fast_attend(gemm, kv, dsa->selected, gb10_kernels,
                                     stage_queries(pipeline, position + n));
+                    else if (n == CHUNK)
+                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
@@ -1618,12 +1638,13 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 }
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
-                                bool speculative, float *logprobs, bool checkpoint) {
+                                bool speculative, float *logprobs, bool checkpoint,
+                                Snapshot *mid = nullptr) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final);
+    auto status = e->forward(r, rows, block, false, final, mid);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -1637,6 +1658,9 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     }
     if (speculative && pairs) {
         norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
+        if (mid)
+            TRY(cudaMemcpyAsync(mid->last, r->extra + (WINDOW - 1) * D, D * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
@@ -1712,13 +1736,16 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 // The prefix ID buffer belongs to its session. Only scratch space is shared
 // between calls: other prefills and decoding steps can run between chunks.
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
-                               size_t minimum, size_t offset, int resume, float *scores, int *out,
-                               float temperature, uint64_t seed, int top_k, double top_p) {
+                                size_t minimum, size_t offset, int resume, float *scores, int *out,
+                                float temperature, uint64_t seed, int top_k, double top_p,
+                                size_t stop) {
     if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
-    int start = int(offset), end = start + prefill_span(start, int(n) - start);
+    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr))
+        return "invalid prefix boundary";
+    int start = int(offset), end = int(stop);
     bool final = end == int(n);
     *out = -1;
     if (resume) {
@@ -1798,7 +1825,9 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             e->position = start;
         }
         bool save = seq.bank(end) >= 0;
-        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save))
+        int middle = end - start == CHUNK ? seq.bank(start + WINDOW) : -1;
+        Snapshot *mid = middle < 0 ? nullptr : seq.saved + middle;
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))

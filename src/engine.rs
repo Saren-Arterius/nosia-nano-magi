@@ -176,6 +176,7 @@ unsafe extern "C" {
         seed: u64,
         top_k: i32,
         top_p: f64,
+        stop: usize,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -478,12 +479,28 @@ impl Engine {
         Ok(lengths)
     }
 
+    // Reference path for GPU tests that iterate the original block plan.
+    #[cfg(test)]
     pub fn prefill_part(
         &mut self,
         slot: usize,
         ids: &[u32],
         decoding: Decoding,
         start: usize,
+        resume: bool,
+        scores: &mut [f32],
+    ) -> Result<Option<u32>> {
+        ensure!(start <= ids.len(), "invalid prefix offset");
+        let end = crate::scheduler::prefill_end(start, ids.len());
+        self.prefill_segment(slot, ids, decoding, start..end, resume, scores)
+    }
+
+    pub(crate) fn prefill_segment(
+        &mut self,
+        slot: usize,
+        ids: &[u32],
+        decoding: Decoding,
+        segment: std::ops::Range<usize>,
         resume: bool,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
@@ -502,7 +519,7 @@ impl Engine {
                 ids.as_ptr(),
                 ids.len(),
                 decoding.min_tokens,
-                start,
+                segment.start,
                 resume.into(),
                 if scores.is_empty() {
                     ptr::null_mut()
@@ -514,6 +531,7 @@ impl Engine {
                 decoding.seed,
                 decoding.top_k,
                 decoding.top_p,
+                segment.end,
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))

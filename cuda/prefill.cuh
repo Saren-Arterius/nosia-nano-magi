@@ -6,11 +6,40 @@
 #include <iterator>
 #include <type_traits>
 
-// Consecutive complete windows can share the same expert weight reads.
-// The first dense attention window and the final tail remain independent.
+// Checkpoint placement always follows the original window boundaries.
 constexpr int CHUNK = 2 * WINDOW;
 constexpr int prefill_span(int start, int left) {
     return start && left >= CHUNK ? CHUNK : std::min(left, WINDOW);
+}
+
+constexpr bool valid_prefill_end(int start, int n, int end, bool scores) {
+    return end == start + prefill_span(start, n - start) ||
+           (!start && !scores && n >= CHUNK && n / WINDOW % 2 == 0 && end == CHUNK);
+}
+
+// If an original checkpoint falls inside a joined block, take the three
+// unfiltered taps from the projection while that buffer is still live.
+__global__ void save_taps(const BF *proj, float *history, int width) {
+    int channel = blockIdx.x * 256 + threadIdx.x;
+    history[blockIdx.y * CONV + channel] = float(proj[(WINDOW - 3 + blockIdx.y) * width + channel]);
+}
+
+inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
+                                      const GdpCoefficients *coeff, float *state, float *out, int n,
+                                      float *mid, cudaStream_t stream) {
+    if (mid) {
+        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, WINDOW);
+        if (auto rc = cudaMemcpyAsync(mid, state, GDP_SIZE * sizeof(float), cudaMemcpyDeviceToDevice,
+                                      stream))
+            return rc;
+        input += WINDOW * 24;
+        coeff += WINDOW * 24;
+        v += WINDOW * V;
+        out += WINDOW * 1536;
+        n -= WINDOW;
+    }
+    prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, n);
+    return cudaSuccess;
 }
 
 // Only the recurrence runs off the main stream. It consumes the convolution
@@ -37,12 +66,13 @@ struct GdpStream {
         return cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
-                      float *state, float *out, int n) {
+                      float *state, float *out, int n, float *mid = nullptr) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, n);
+        if (auto rc = prefill_recurrence(input, v, coeff, state, out, n, mid, stream))
+            return rc;
         return cudaEventRecord(done, stream);
     }
     cudaError_t join() { return cudaStreamWaitEvent(cudaStreamPerThread, done); }

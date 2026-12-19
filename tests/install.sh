@@ -48,6 +48,7 @@ cat > bin/nosia-nano <<'EOF'
 set -eu
 [[ -s $1/params.json ]]
 printf '%s\n' "$NANO_MODE" "$@"
+if [[ $2 == inspect ]]; then echo "MTP, ${CONTEXT:-270336} positions"; fi
 EOF
 chmod +x "$tmp"/mocks/* bin/nosia-nano
 sha256sum bin/nosia-nano > binary.sha256
@@ -101,6 +102,9 @@ grep -Fq 'tekken.json' "$tmp/report"
 if grep -Fq 'not-for-disclosure' "$tmp/report"; then fail 'credential path disclosed'; fi
 reject "$cli" doctor --unknown
 reject env NANO_SESSIONS=9 "$cli" doctor
+reject env CONTEXT=524288 "$cli" doctor
+reject env CONTEXT=524288 "${install[@]}" --update --offline
+"$cli" doctor >/dev/null
 reject env MEM_KIB=10000 "$cli" doctor
 reject env GPU='Other, 8.0, 580.0' "$cli" doctor
 echo extra >> "$FIXTURES/tekken.json"
@@ -156,18 +160,34 @@ cd "$pkg"
 mv bin/nosia-nano "$tmp/mock-engine"
 rm binary.sha256
 export CUDA_HOME="$tmp/cuda"
-mkdir -p "$CUDA_HOME/bin"
-ln -s /bin/true "$CUDA_HOME/bin/nvcc"
+mkdir -p "$CUDA_HOME"/{bin,lib64,include/cccl/cub/{block,device}}
+printf '%s\n' '#!/bin/bash' 'echo "release 13.0,"' > "$CUDA_HOME/bin/nvcc"
+touch "$CUDA_HOME"/lib64/lib{cudart,cublas,cublasLt}.so \
+    "$CUDA_HOME"/include/{cuda_runtime,cuda_fp4,cublas_v2,cublasLt}.h \
+    "$CUDA_HOME"/include/cccl/cub/{block/block_{scan,reduce,radix_sort},device/device_radix_sort}.cuh
+cat > "$tmp/mocks/rustc" <<'EOF'
+#!/bin/bash
+[[ ${RUSTUP_AUTO_INSTALL:-1} == 0 && $1 == --version ]] || exit 1
+echo "rustc ${RUST_TEST_VERSION:-1.100.0} (mock)"
+EOF
 cat > "$tmp/mocks/cargo" <<'EOF'
 #!/bin/bash
 set -eu
 [[ ${RUSTUP_AUTO_INSTALL:-1} == 0 ]]
+if [[ $1 == --version ]]; then echo 'cargo 1.100.0'; exit; fi
 printf '%s\n' "$@" > "$FIXTURES/build-flags"
 target=${!#}
 mkdir -p "$target/release"
 cp "$FIXTURES/../mock-engine" "$target/release/nosia-nano"
+if [[ $target == */long ]]; then sed -i 's/270336/524288/g' "$target/release/nosia-nano"; fi
 EOF
-chmod +x "$tmp/mocks/cargo"
+chmod +x "$tmp/mocks/"{cargo,rustc} "$CUDA_HOME/bin/nvcc"
+reject "${install[@]}" --check --model-dir "$FIXTURES"
+grep -q curand_kernel "$tmp/error"
+touch "$CUDA_HOME/include/curand_kernel.h"
+reject env RUST_TEST_VERSION=1.87.0 "${install[@]}" --check --model-dir "$FIXTURES"
+RUST_TEST_VERSION=1.88.0 "${install[@]}" --check --model-dir "$FIXTURES" > /dev/null
+[[ ! -e $FIXTURES/build-flags && ! -e $FIXTURES/requests ]]
 "${install[@]}" --offline --long-context --model-dir "$FIXTURES"
 grep -Fxq -- '--offline' "$FIXTURES/build-flags"
 grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"

@@ -50,13 +50,22 @@ if [[ $1 == doctor ]]; then
     source "$dir/host.sh"
     nano_gpu
     nano_libraries "$dir/engine"
-    "$dir/engine" "$model" inspect
+fi
+if [[ $1 == inspect || $1 == doctor ]]; then
+    profile=$(<"$dir/profile")
+    report=$("$dir/engine" "$model" inspect)
+    echo "$report"
+    case "$profile:$report" in
+        270k:*' 270336 positions'|512k:*' 524288 positions') ;;
+        *) echo 'Engine context does not match the recorded profile.' >&2; exit 1 ;;
+    esac
+    if [[ $1 == inspect ]]; then exit; fi
     "$dir/engine" "$model" encode 'Hello' >/dev/null
     echo 'Runtime, headers and tokenizer: OK'
     if [[ ${2:-} == --verify ]]; then
         (cd "$model" && sha256sum --strict -c "$dir/model.sha256")
     fi
-    nano_capacity "$(<"$dir/profile")" "$NANO_SESSIONS"
+    nano_capacity "$profile" "$NANO_SESSIONS"
     exit
 fi
 exec "$dir/engine" "$model" "$@"

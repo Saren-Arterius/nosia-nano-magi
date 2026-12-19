@@ -6,7 +6,7 @@
   `nosia-nano doctor`. Add `--profile auto` for capacity-based installation
   and `./install.sh --update` to retain the selected model and profile.
 - Build local ARM64 images from a specific revision and use
-  `NANO_IMAGE_PREFIX` in Compose. GHCR release publishing is opt-in.
+  `NANO_IMAGE_PREFIX` in Compose. The image workflow has read-only permissions.
 
 ## 8.0.0 — Experimental context candidate
 

@@ -201,13 +201,10 @@ docker compose config --images
 docker compose up -d --no-build --pull never --wait --wait-timeout 240
 ```
 
-For distribution, the manual **ARM64 release images** workflow can publish
-`ghcr.io/dilolabs/nosia-nano:<version>-<12-character-revision>-<profile>` from a
-matching `v<version>` tag when the operator explicitly enables publication.
-After a release is published, set `NANO_IMAGE_PREFIX` to its advertised
-repository and tag up to the revision, then run `docker compose pull nano`
-before the `--no-build` command. Keep the same prefix for subsequent starts.
-Published images still require a separately licensed local checkpoint and key.
+Local tags follow `ghcr.io/dilolabs/nosia-nano:<version>-<12-character-revision>-<profile>`.
+Keep the same prefix for subsequent starts. The manual **ARM64 image checks**
+workflow only tests and builds images on the runner. No registry access is
+required to start a locally built image. Supply the checkpoint and key separately.
 
 `docker compose logs -f nano` shows load time and session count. The public
 `GET /health` checks HTTP liveness after model load; it does not generate

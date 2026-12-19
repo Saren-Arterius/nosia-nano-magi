@@ -164,7 +164,24 @@ if (( check )); then
     if (( binary )); then
         nano_libraries "$engine" || status=1
     else
+        export RUSTUP_AUTO_INSTALL=0
+        for tool in rustc cargo; do
+            version=$(cd "$root" && "$tool" --version) || die "No local $tool toolchain"
+            [[ $version =~ ^[^[:space:]]+[[:space:]]([0-9]+)\.([0-9]+)\. ]] ||
+                die "Cannot determine version: $version"
+            (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 88) )) ||
+                die "Rust 1.88+ required; found $version"
+            echo "$version"
+        done
         "$CUDA_HOME/bin/nvcc" --version | grep 'release 13\.' || die 'CUDA Toolkit 13 required'
+        for file in include/{cuda_runtime,cuda_fp4,cublas_v2,cublasLt,curand_kernel}.h \
+                    lib64/lib{cudart,cublas,cublasLt}.so; do
+            [[ -r $CUDA_HOME/$file ]] || die "Missing $file. Check CUDA_HOME and CUDA 13 development packages."
+        done
+        for file in cub/{block/block_{scan,reduce,radix_sort},device/device_radix_sort}.cuh; do
+            [[ -r $CUDA_HOME/include/cccl/$file || -r $CUDA_HOME/include/$file ]] ||
+                die "Missing $file. Install CUDA 13 CCCL headers."
+        done
     fi
     if [[ -z $model ]]; then
         if complete "$snapshot"; then model=$snapshot; else model=$local_model; fi

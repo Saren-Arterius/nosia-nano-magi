@@ -212,6 +212,14 @@ for suffix in ("", "-sparse"):
     }
 
 
+VARIANTS["decode-attention"] = {"nosia_gb10_decode_attention_enabled": 1}
+for suffix in ("", "-sparse"):
+    VARIANTS["throughput-attention" + suffix] = {
+        **VARIANTS["throughput-joined" + suffix],
+        **VARIANTS["decode-attention"],
+    }
+
+
 def verify_switches(version, switches, variant):
     require(variant in VARIANTS, "unknown variant")
     if version == REFERENCE:
@@ -1019,6 +1027,21 @@ def self_test():
         test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
         for invalid in (False, 0, 32, 0.5):
             trial["switches"]["nosia_gb10_first_pair_enabled"] = invalid
+            with test.assertRaises(ValueError):
+                compare(ref, trial, variant=mode)
+    for mode, control in (
+        ("decode-attention", new),
+        ("throughput-attention", declared),
+        ("throughput-attention-sparse", sparse),
+    ):
+        trial = deepcopy(control)
+        trial["variant"] = mode
+        if mode != "decode-attention":
+            trial["switches"].update(VARIANTS["throughput-joined"])
+        trial["switches"]["nosia_gb10_decode_attention_enabled"] = 1
+        test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
+        for invalid in (False, 0, 32, 0.5):
+            trial["switches"]["nosia_gb10_decode_attention_enabled"] = invalid
             with test.assertRaises(ValueError):
                 compare(ref, trial, variant=mode)
     sparse["switches"]["nosia_constrained_mtp_enabled"] = 0

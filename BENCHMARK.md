@@ -20,8 +20,11 @@ against an independent tie-breaking and attention oracle. It replays graphs
 after remapping, including the transitions at 4K, 8K, 16K and 32K and the
 last target and draft positions at 1M. The measured result on GB10 was
 851,968 matching indices and 1,703,936 matching attention values under
-memcheck, initcheck and synccheck. This checks synthetic keys and values;
-retrieval with the checkpoint requires the three runs below.
+memcheck, initcheck and synccheck. The additional decode check compares
+262,144 FP32 scores and 32,768 output values on the original and tuned
+paths. It uses distinct scores for each client and covers target layer 7
+and draft layer 8, including graph replay after remapping. The inputs are
+synthetic. Retrieval with the checkpoint requires the three runs below.
 `python3 tests/context.py --self-test`
 checks the report reader without a GPU.
 
@@ -79,7 +82,9 @@ python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
 
 The 512K tests use the same 524,256 input IDs. Both must recover the code
 near the start of the prompt and agree on all 32 generated IDs and both MTP
-counters. The reader verifies the tokenizer digest and independently decodes
+counters. With two identical streams and 31 intervals each, at most 60
+proposals are possible: the final interval alone cannot start a pair.
+The reader verifies the tokenizer digest and independently decodes
 all three streams of IDs before accepting the reported answers. The 1M
 test uses 1,048,544 input IDs. Each test checks both MTP streams against
 its own target-only run. The two boundary tests consume the last legal
@@ -132,7 +137,7 @@ experimental optimizations remain disabled by default.
 
 ### 7.4 GB10 results
 
-These are measurements of three isolated 7.4 configurations on one GB10 with the
+These are measurements of isolated 7.4 configurations on one GB10 with the
 512K × 4 profile, FP4 and MTP. The reference was 7.3.0 (`294652c`). The
 two figures in each cell are medians of five cold requests each, in tokens/s. The first two
 rows count prompt tokens over server prefill time. The remaining rows
@@ -156,6 +161,49 @@ the target IDs, all 262,144 FP32 prefill logits and MTP counts. Prefix
 copies and replay at 2,048 and 26,624 tokens retained exact logits.
 The 7.8 client completed 30/30 tasks on each sparse server in this table.
 
+**Decode attention.** The next isolated 7.4 build, `6587437`, added
+`NANO_GB10_DECODE_ATTENTION` to the joined configurations. The table
+uses the same 7.3.0 reference, workloads and two series of five requests.
+
+| Workload | Attention (tokens/s) | Gain vs 7.3.0 | Gain vs joined |
+|---|---:|---:|---:|
+| 4K prefill | 5739.81 / 5731.79 | +17.15 / +17.01% | +0.29 / +0.23% |
+| 32K prefill | 5095.41 / 5088.17 | +6.75 / +6.83% | +0.08 / +0.26% |
+| Ordinary decode | 81.04 / 80.82 | +5.76 / +6.32% | +0.20 / −0.52% |
+| Code | 85.74 / 85.82 | +7.22 / +7.61% | +0.73 / +0.68% |
+| Prose | 75.85 / 75.42 | +6.50 / +6.02% | +0.92 / +0.48% |
+| Strict JSON | 84.94 / 84.86 | +60.45 / +57.93% | +0.71 / +0.29% |
+
+`throughput-attention` cleared the six throughput thresholds against
+7.3.0. Compared with `throughput-joined`, all changes were below one
+percentage point in magnitude. The [kernel timings](tests/decode_heads.md)
+exclude projections and most of the model. The isolated server runs do
+not establish a 3% incremental benefit from the attention switch.
+Keep the switch off by default.
+
+| Workload | Attention sparse (tokens/s) | Gain vs 7.3.0 | Gain vs joined sparse |
+|---|---:|---:|---:|
+| 4K prefill | 5765.50 / 5712.26 | +17.68 / +16.61% | +1.31 / +0.70% |
+| 32K prefill | 5118.16 / 5085.97 | +7.22 / +6.79% | +0.99 / +0.69% |
+| Ordinary decode | 81.80 / 80.97 | +6.76 / +6.51% | +1.47 / +0.40% |
+| Code | 86.66 / 86.25 | +8.38 / +8.15% | +2.15 / +0.46% |
+| Prose | 76.47 / 76.06 | +7.37 / +6.91% | +1.34 / +0.88% |
+| Strict JSON | 86.93 / 86.71 | +64.20 / +61.38% | +1.54 / +0.54% |
+
+`throughput-attention-sparse` also cleared all six thresholds against
+7.3.0. Its incremental gains against `throughput-joined-sparse` ranged
+from 0.40% to 2.15%. Full HTTP time fell by 14.15 / 13.35% for 4K and
+36.39 / 35.42% for strict JSON against 7.3.0. The agent client completed
+30/30 tasks including 10 retries. On separate warm streaming workloads,
+seven repetitions gave 94.91 tokens/s for the schema, 87.19 for a named
+tool and 250.19 in aggregate for four concurrent schema requests.
+
+The direct test on `6587437` checked 70 continuations (14 configurations
+and five inputs) against the reference IDs, MTP counts and all 262,144
+FP32 prefill logits. Six cross-session prefix copies and replays matched
+at 2,048 and 26,624 tokens. The strict JSON workload was checked
+separately over HTTP.
+
 **Concurrency cost.** With the same `79afbd3` sparse image, toggling only
 `NANO_GB10_FIRST_PAIR` changed how long a second request waited. A 46-token
 code prompt arrived about 7 ms into a 4,096-token prompt. Both requested
@@ -168,10 +216,12 @@ the following median HTTP durations, including transport:
 | 4,096 tokens | 897.19 / 898.03 ms | 721.59 / 723.45 ms |
 | 46 tokens | 461.29 / 463.65 ms | 808.56 / 811.35 ms |
 
-The short request took an extra 347.27 / 347.70 ms. Leave grouping off
-when interactive latency takes priority. A job that arrives during a
-running CUDA block cannot interrupt it. Results above do not establish
-throughput or retrieval accuracy for the experimental 1M profile.
+The short request took an extra 347.27 / 347.70 ms. From `6587437` onward
+the scheduler keeps the 2,048-token boundary if it already knows about
+another active or waiting request. An arrival during a running CUDA block
+still cannot interrupt it. Leave grouping off when interactive latency
+takes priority. These results do not establish throughput or retrieval
+accuracy for the experimental 1M profile.
 
 ## 7.2.2 — Filtered sampling
 

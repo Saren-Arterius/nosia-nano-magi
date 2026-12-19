@@ -1360,6 +1360,47 @@ class Offline(unittest.TestCase):
         report = save(path, 1, Mock(side_effect=TimeoutError))
         self.assertEqual(json.loads(output.getvalue()), report)
 
+    def test_cli_writes_failed_attempts_and_never_resumes_a_run(self):
+        import sys
+        from contextlib import redirect_stderr, redirect_stdout
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attempts.json"
+            arguments = ["agent_tasks.py", "--live", "--output", str(path)]
+            output, errors = io.StringIO(), io.StringIO()
+            send = Mock(side_effect=TimeoutError)
+            with (
+                patch.object(sys, "argv", arguments),
+                patch.dict(globals(), live_sender=lambda: send),
+                redirect_stdout(output),
+                redirect_stderr(errors),
+            ):
+                with self.assertRaises(SystemExit) as exc:
+                    main()
+                self.assertEqual(exc.exception.code, 1)
+                self.assertEqual(send.call_count, 6)
+                original = path.read_bytes()
+                self.assertEqual(
+                    decode(original)["summary"]["failures"], {"timeout": 6}
+                )
+                self.assertIn("overall ", output.getvalue())
+                with self.assertRaises(SystemExit) as exc:
+                    main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("output already exists", errors.getvalue())
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(send.call_count, 6)
+                with (
+                    patch.dict(
+                        globals(), live_sender=Mock(side_effect=OSError("private"))
+                    ),
+                    self.assertRaises(SystemExit) as exc,
+                ):
+                    main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertNotIn("private", errors.getvalue())
+
     def test_local_only(self):
         self.assertTrue(local_url("http://127.0.0.1:18765/v1"))
         for url in (
@@ -1372,7 +1413,7 @@ class Offline(unittest.TestCase):
             self.assertFalse(local_url(url))
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="offline fixtures only")
@@ -1440,3 +1481,7 @@ if __name__ == "__main__":
         print(label, json.dumps(metrics))
     print("overall", json.dumps(report["summary"]))
     raise SystemExit(int(report["summary"]["accuracy"] < 1))
+
+
+if __name__ == "__main__":
+    main()

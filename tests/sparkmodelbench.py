@@ -31,6 +31,7 @@ PIPELINE_ONLY = {
     "23f755fa0634b5f70d0e5a3605e5de101f64d708",
 }
 PROJECTIONS_ONLY = "7c0dcb8e5dd9781e5803a1c2836bbaab3a6d5941"
+JOINED_ONLY = "7f34d0882ea79b101f63c04c23b11e473b9b2c76"
 PROFILES = {"standard": (270336, 8), "long": (524288, 4)}
 SUITE = "ecc51d7b4747dceda20e0b0f235ba353f9bf9359"
 PINS = {
@@ -1170,6 +1171,7 @@ def check_observation(snapshot, meta):
         {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"},
         {"gb10_fusion", "gb10_projections"},
         {"gb10_first_pair"},
+        {"gb10_decode_attention"},
     ]
     revision = meta["commit"] if meta["version"] == "Nosia Nano 8.0.0" else None
     if meta["version"].startswith("Nosia Nano 7.") or revision == PAGING_ONLY:
@@ -1178,6 +1180,8 @@ def check_observation(snapshot, meta):
         required = 1
     elif revision == PROJECTIONS_ONLY:
         required = 2
+    elif revision == JOINED_ONLY:
+        required = 3
     else:
         required = len(groups)
     for level, group in enumerate(groups, 1):

@@ -871,6 +871,15 @@ impl Scheduler {
     }
 
     fn prefill(&mut self, model: &mut impl Model, slot: usize) {
+        // A joined block cannot yield halfway to serve a competing client.
+        // Keep the earlier scheduling point for work already visible here.
+        let join = self.tuning.gb10_first_pair
+            && self.pending.is_empty()
+            && self
+                .slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| i == slot || s.active.is_none());
         let s = &mut self.slots[slot];
         let a = s.active.as_mut().unwrap();
         if a.job.cancelled() {
@@ -880,7 +889,7 @@ impl Scheduler {
         let end = prefill_boundary(
             a.start,
             a.job.request.prompt.ids.len(),
-            self.tuning.gb10_first_pair,
+            join,
             !a.scores.is_empty(),
         );
         let started = Instant::now();
@@ -1465,6 +1474,8 @@ mod gpu_tests {
                     ("throughput-fused-sparse", true, true, true, false, true),
                     ("throughput-projected", true, true, true, true, false),
                     ("throughput-projected-sparse", true, true, true, true, true),
+                    ("throughput-attention", true, true, true, true, false),
+                    ("throughput-attention-sparse", true, true, true, true, true),
                 ] {
                     engine.set_trials(crate::Tuning {
                         fast_top_k: true,
@@ -1475,11 +1486,13 @@ mod gpu_tests {
                         gb10_pipeline,
                         gb10_fusion,
                         gb10_projections,
+                        gb10_decode_attention: name.starts_with("throughput-attention"),
                         ..Default::default()
                     })?;
                     engine.set_partial(true);
                     let mut trial = Scheduler::new(width);
                     trial.tuning.pairs = true;
+                    trial.tuning.gb10_first_pair = name.starts_with("throughput-attention");
                     trial.tuning.sparse_draft = sparse_draft;
                     for hit in [false, true] {
                         let (ids, draft, good) =
@@ -2297,7 +2310,23 @@ mod tests {
         ] {
             assert!(after.lines().any(|l| l == line), "missing {line}");
         }
-        assert_eq!(after, queue.metrics.render());
+        // Other tests can compile grammars and run CUDA between scrapes.
+        // Only this queue's counters must be unchanged by rendering them.
+        fn queue_samples(report: &str) -> Vec<&str> {
+            report
+                .lines()
+                .filter(|line| {
+                    !line.starts_with("nosia_grammar_")
+                        && !line.starts_with("nosia_prefix_copy_seconds_")
+                        && !line.starts_with("nosia_cuda_upload_seconds_")
+                        && !line.starts_with("nosia_paged_cache_mapped_bytes ")
+                })
+                .collect()
+        }
+        assert_eq!(
+            queue_samples(&after),
+            queue_samples(&queue.metrics.render())
+        );
     }
 
     #[test]
@@ -2577,6 +2606,39 @@ mod tests {
             run(&mut scheduler, &mut model, request(7, hit - 1, 1)),
             99 * BLOCK
         );
+    }
+
+    #[test]
+    fn first_pair_yields_early_when_other_work_is_known() -> Result<()> {
+        for decoding in [true, false] {
+            let (q, rx) = queue();
+            let mut s = Scheduler::new(2);
+            s.tuning.gb10_first_pair = true;
+            let mut model = Mock::default();
+            let first = q.submit(request(7, 2 * BLOCK, 1))?;
+            let other = q.submit(if decoding {
+                request(8, 46, 64)
+            } else {
+                request(8, 4 * BLOCK, 1)
+            })?;
+            if decoding {
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(other.rx.try_recv()??.ids, [8]);
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(model.batches.len(), 1);
+            }
+            assert!(s.step(&mut model, &rx));
+            assert!(
+                first.rx.try_recv().is_err(),
+                "joined despite competing work"
+            );
+            let slot = usize::from(decoding);
+            assert_eq!(s.slots[slot].active.as_ref().unwrap().start, BLOCK);
+            drop(other);
+            assert!(s.step(&mut model, &rx));
+            assert!(first.rx.try_recv()??.finished);
+        }
+        Ok(())
     }
 
     #[test]

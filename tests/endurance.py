@@ -329,7 +329,7 @@ def gpu_sample(rows, power, requested=None, *, smoke=False):
     return {
         "pid": pid,
         "mib": positive(memory, int) if pid else None,
-        "watts": positive(power, float),
+        "watts": positive(power, float) if pid else None,
     }
 
 
@@ -420,9 +420,10 @@ class Resources:
         utc = count(row["utc_ns"])
         require(utc > 0, "missing UTC timestamp")
         power, pid, mib = row["watts"], row["pid"], row["mib"]
-        if power is None:
+        # Without a PID, the board reading cannot be attributed to this run.
+        if power is None or pid is None:
             self.missing.add("power")
-        else:
+        if power is not None:
             require(
                 type(power) in (float, int) and math.isfinite(power) and power > 0,
                 "invalid watts",
@@ -1028,6 +1029,7 @@ def self_test():
             parse(bad)
     for bad in (
         tool.replace(b"record", b"other"),
+        tool.replace(role, role + text),
         tool.replace(b"Paris", b"Lyon"),
         tool.replace(call("", name="record"), b""),
         tool.replace(b'"index": 0', b'"index": 1'),
@@ -1051,6 +1053,8 @@ def self_test():
     for power in ("[N/A]", "nan", "-1", "", None):
         test.assertIsNone(gpu_sample("17, [N/A]", power)["watts"])
     test.assertIsNone(gpu_sample(None, "22")["mib"])
+    for rows in (None, "", "N/A, 120", "0, 120"):
+        test.assertIsNone(gpu_sample(rows, "22", requested=17)["watts"])
     for rows in ("17, 700\n99, 123", "99, 123"):
         with test.assertRaises(ValueError):
             gpu_sample(rows, "30", 17)
@@ -1341,6 +1345,10 @@ def self_test():
     no_power = summarize(fixture(480, modify("sample", watts=None)))
     test.assertIsNone(no_power["joules_per_generated_token"])
     test.assertIn("power", no_power["missing"])
+    unidentified = summarize(fixture(480, modify("sample", pid=None, mib=None)))
+    test.assertIsNone(unidentified["energy_joules"])
+    test.assertIsNone(unidentified["joules_per_generated_token"])
+    test.assertIn("power", unidentified["missing"])
 
     def missing(event):
         if event["type"] == "sample":
@@ -1472,6 +1480,7 @@ def self_test():
         raise OSError("private")
 
     # Exercise the live writer and failure cleanup entirely offline.
+    from contextlib import redirect_stdout
     from tempfile import TemporaryDirectory
     from unittest.mock import MagicMock, Mock, patch
 
@@ -1492,6 +1501,39 @@ def self_test():
                 live(args)
             with (args.output / "raw.jsonl").open("rb") as stream:
                 test.assertEqual(summarize(raw_lines(stream)), saved)
+            with (
+                patch.object(
+                    sys, "argv", ["endurance.py", "--validate", str(args.output)]
+                ),
+                test.assertRaisesRegex(SystemExit, "incomplete or smoke run"),
+            ):
+                main()
+            # Use a private synthetic day, checking the CLI and the exact
+            # on-disk report independently of the in-memory fixture above.
+            day = Path(tmp) / "synthetic-day"
+            collect_args = [
+                "endurance.py",
+                "--duration",
+                str(DAY),
+                "--output",
+                str(day),
+            ]
+            output = StringIO()
+            with patch.object(sys, "argv", collect_args), redirect_stdout(output):
+                test.assertEqual(main(), 0)
+                with test.assertRaisesRegex(SystemExit, "cannot create fresh evidence"):
+                    main()
+            test.assertEqual(decode(output.getvalue()), report)
+            reviewed = StringIO()
+            with (
+                patch.object(sys, "argv", ["endurance.py", "--validate", str(day)]),
+                redirect_stdout(reviewed),
+            ):
+                test.assertEqual(main(), 0)
+                (day / "report.json").write_bytes(b" " * 65537)
+                with test.assertRaisesRegex(SystemExit, "oversized report"):
+                    main()
+            test.assertEqual(output.getvalue(), reviewed.getvalue())
         args.output = Path(tmp) / "failed"
         with patch.dict(globals(), Server=Mock(), collect=failed):
             test.assertEqual(
@@ -1503,6 +1545,8 @@ def self_test():
             os.environ, {"NANO_BASE_URL": "http://127.0.0.1:18765/v1"}, clear=True
         ):
             server = Server(17, smoke=True)
+            server.api_key = "inference-fixture"
+            server.metrics_key = "metrics-fixture"
             server.client = MagicMock()
             connection = server.client.return_value
             response = connection.getresponse.return_value.__enter__.return_value
@@ -1510,7 +1554,9 @@ def self_test():
             raw = "".join(
                 f"{name} {before['stats'][key]}\n" for key, name in METRICS.items()
             )
-            response.read.return_value = raw.encode()
+            response.read.return_value = (
+                b"# TYPE unrelated counter\nunrelated 1\n" + raw.encode()
+            )
             with patch.object(
                 subprocess, "check_output", side_effect=["17, 89000", "45"]
             ):
@@ -1519,6 +1565,10 @@ def self_test():
                 test.assertEqual(sample["mib"], 89000)
                 test.assertEqual(sample["watts"], 45)
             connection.close.assert_called_once()
+            test.assertEqual(
+                connection.request.call_args.args[3]["Authorization"],
+                "Bearer metrics-fixture",
+            )
             with patch.object(subprocess, "check_output", side_effect=OSError):
                 sample = server.probe()
                 test.assertIsNone(sample["mib"])
@@ -1538,6 +1588,10 @@ def self_test():
             response.read.return_value = b""
             test.assertEqual(
                 server.request("schema", b"{}", time.monotonic_ns())["finish"], "stop"
+            )
+            test.assertEqual(
+                connection.request.call_args.args[3]["Authorization"],
+                "Bearer inference-fixture",
             )
             os.environ["NANO_BASE_URL"] = "http://remote.invalid/v1"
             with test.assertRaises(Invalid):

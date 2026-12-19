@@ -202,7 +202,9 @@ def parse(text, context, limit):
     # be unpaired, if a single interval remains in each row.
     require(
         type(drafted) is type(accepted) is int
-        and drafted > 0
+        # A pair requires at least two remaining intervals, so even when
+        # every draft is rejected the last token cannot have a proposal.
+        and 0 < drafted <= 60
         and 0 <= accepted <= drafted
         and drafted % 2 == accepted % 2 == 0
         and drafted + accepted in (60, 62),
@@ -313,6 +315,31 @@ def self_test():
     test.assertEqual(result["paged_512k"]["min_swap_free_kib"], 0)
     test.assertEqual(result["paged_512k"]["decode_intervals_per_session"], 31)
     test.assertEqual(result["paged_512k"]["prompt_tokens_s"], 262128)
+    # Enumerate reachable counters for two identical sequences. A rejected
+    # draft consumes one interval. With only one left, speculation is off.
+    states = {(31, 0)}
+    possible = set()
+    while states:
+        following = set()
+        for left, accepted in states:
+            if left <= 1:
+                possible.add((2 * (31 - left) - accepted, accepted))
+            else:
+                following.add((left - 1, accepted))
+                following.add((left - 2, accepted + 2))
+        states = following
+    for drafted in range(0, 64, 2):
+        for accepted in range(0, 34, 2):
+            if drafted + accepted not in (60, 62):
+                continue
+            trial = matched.replace('"drafts": 40', f'"drafts": {drafted}').replace(
+                '"accepted": 20', f'"accepted": {accepted}'
+            )
+            if (drafted, accepted) in possible:
+                parse(trial, PAGED, LONG)
+            else:
+                with test.assertRaisesRegex(ValueError, "MTP counts"):
+                    parse(trial, PAGED, LONG)
     for misplaced in (
         "ok\n" + matched.replace("\nok\n", "\n"),
         matched.replace("\nok\n", "\n") + "\nok",

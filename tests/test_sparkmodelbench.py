@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1026,12 +1027,45 @@ class Evidence(Fixture):
             "result": {"written": "file"},
         }
         bench.check_edits(spec, {"changes": {"file": change}, "calls": [call]})
+        edit = dict(
+            call,
+            name="apply_patch",
+            arguments=json.dumps({"path": "file", "old": "old\n", "new": "new\r\n"}),
+        )
+        failed = {"result": {"kind": "invalid_tool_call", "error": "bad arguments"}}
+        bench.check_edits(spec, {"changes": {"file": change}, "calls": [failed, edit]})
         for calls in (
             [],
             [dict(call, arguments=json.dumps({"path": "file", "content": "other\n"}))],
+            [edit, edit],
+            [dict(edit, name="format_go")],
         ):
             with self.assertRaises(ValueError):
                 bench.check_edits(spec, {"changes": {"file": change}, "calls": calls})
+
+    def test_quality_formatter_requires_a_go_diff_and_honors_later_writes(self):
+        spec = {
+            "files": {"a.go": "old\n"},
+            "editable": ["a.go"],
+            "category": "document",
+        }
+        change = {
+            "diff": "--- original/a.go\n+++ candidate/a.go\n@@ -1 +1 @@\n-old\n+new\n",
+            "sha256": hashlib.sha256(b"new\n").hexdigest(),
+        }
+        format_call = {"name": "format_go", "result": {"passed": True}}
+        write = {
+            "name": "write_file",
+            "arguments": json.dumps({"path": "a.go", "content": "wrong\n"}),
+            "result": {"written": "a.go"},
+        }
+        record = {"changes": {"a.go": change}, "calls": [format_call]}
+        bench.check_edits(spec, record)
+        with patch.dict(change, sha256="0" * 64), self.assertRaises(ValueError):
+            bench.check_edits(spec, record)
+        record["calls"].append(write)
+        with self.assertRaisesRegex(ValueError, "recorded edits"):
+            bench.check_edits(spec, record)
 
     def test_unpinned_reference_rejected_before_loading(self):
         path = self.suite / "upstream/rigmark/receipt.py"
@@ -1193,6 +1227,7 @@ class Workflow(Fixture):
             "nosia_gb10_fusion_enabled": 0,
             "nosia_gb10_projections_enabled": 0,
             "nosia_gb10_first_pair_enabled": 0,
+            "nosia_gb10_decode_attention_enabled": 0,
             "nosia_grammar_cache_mib": 0,
         }
         self.version = "Nosia Nano 9.2.1"
@@ -1267,6 +1302,51 @@ class Workflow(Fixture):
         with self.assertRaises(ValueError):
             bench.validate(self.run_dir, self.suite)
 
+    def test_cli_stages_use_the_same_private_directory(self):
+        self.run_dir = self.run_dir.parent / "via cli"
+        self.raw = self.run_dir / "raw"
+        output = StringIO()
+
+        def cli(stage, *extra):
+            argv = [
+                "sparkmodelbench.py",
+                "--suite",
+                str(self.suite),
+                stage,
+                str(self.run_dir),
+                *extra,
+            ]
+            with patch.object(sys, "argv", argv), redirect_stdout(output):
+                bench.main()
+
+        cli(
+            "--prepare",
+            "--metadata",
+            str(self.metadata),
+            "--commit",
+            COMMIT,
+            "--profile",
+            "long",
+        )
+        self.assertIn("no measurements taken", output.getvalue())
+        self.meta = load(self.run_dir / "appliance.json")
+        live = bench.live
+        with (
+            patch.object(bench, "live", lambda d, s: live(d, s, self.client)),
+            patch.object(subprocess, "run", self.runner),
+        ):
+            cli("--live")
+        self.heads.clear()
+        with patch.object(bench, "live", side_effect=AssertionError):
+            cli("--validate")
+        self.assertEqual(output.getvalue().count("Verified all seven lanes"), 2)
+        self.assertNotIn(self.client.KEY, output.getvalue())
+        (self.run_dir / "manifest.json").unlink()
+        for extra in ((), ("--commit", COMMIT)):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                cli("--validate", *extra)
+            self.assertEqual(exc.exception.code, 2)
+
     def test_stops_before_runner_on_mismatch(self):
         with patch.object(subprocess, "run", side_effect=AssertionError):
             for name in (
@@ -1319,6 +1399,7 @@ class Workflow(Fixture):
 
     def test_original_seven_series_uses_six_switches(self):
         self.version = "Nosia Nano 7.7.0"
+        del self.metrics["nosia_gb10_decode_attention_enabled"]
         del self.metrics["nosia_gb10_first_pair_enabled"]
         del self.metrics["nosia_gb10_fusion_enabled"]
         del self.metrics["nosia_gb10_projections_enabled"]
@@ -1340,10 +1421,20 @@ class Workflow(Fixture):
         integrated = dict(initial, commit="0159ac4a9a39f047a7b70df23ca83255ded9a108")
         current = dict(self.meta, version=self.version)
         bench.observe(self.client, current)
+        joined = dict(initial, commit="7f34d0882ea79b101f63c04c23b11e473b9b2c76")
+        del self.metrics["nosia_gb10_decode_attention_enabled"]
+        with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+            bench.observe(self.client, current)
+        bench.observe(self.client, joined)
         projected = dict(initial, commit="7c0dcb8e5dd9781e5803a1c2836bbaab3a6d5941")
         del self.metrics["nosia_gb10_first_pair_enabled"]
         with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
-            bench.observe(self.client, current)
+            bench.observe(self.client, joined)
+        with (
+            patch.dict(self.metrics, {"nosia_gb10_decode_attention_enabled": 1}),
+            self.assertRaisesRegex(ValueError, "missing acceleration switch"),
+        ):
+            bench.observe(self.client, projected)
         bench.observe(self.client, projected)
         for key in ("nosia_gb10_projections_enabled", "nosia_gb10_fusion_enabled"):
             del self.metrics[key]

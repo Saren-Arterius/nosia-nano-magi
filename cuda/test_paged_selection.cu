@@ -4,6 +4,7 @@
 #include "pages.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
+#include "decode_heads.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -46,7 +47,8 @@ struct Extra {
     void release() { assert(!cuMemUnmap(location, bytes)); }
 };
 
-// All logits for attention itself are zero. Only the indexer's first component
+// Decode scores are uniform within each client and differ between clients.
+// The prefill query is zero. Only the indexer's first component
 // discriminates: score 2 for the recent suffix, 1 for tied old keys, and
 // 8 beyond the causal boundary. Early ties must be resolved by ascending ID.
 __global__ void prepare(BF *kv, BF *keys, int tile, int last, int recent, int client) {
@@ -57,8 +59,8 @@ __global__ void prepare(BF *kv, BF *keys, int tile, int last, int recent, int cl
         keys[row * 128] = BF(row < WINDOW ? 1.f : 0.f);
         keys[late * 128] = BF(late > last ? 8.f : late >= recent ? 2.f : 0.f);
     }
-    kv[row * 512 + col] = BF(0.f);
-    kv[late * 512 + col] = BF(0.f);
+    kv[row * 512 + col] = BF(col ? 0.f : 16.f * (client + 1));
+    kv[late * 512 + col] = BF(col ? 0.f : 16.f * (client + 1));
     kv[row * 512 + 256 + col] = BF(1.f + client);
     kv[late * 512 + 256 + col] = BF(3.f + client);
 }
@@ -127,6 +129,8 @@ int main() {
     auto scores = alloc<float>(queries * WINDOW * 16);
     auto probs = alloc<BF>(queries * WINDOW * 16);
     auto out = alloc<float>(queries * 4096);
+    auto tuned = alloc<float>(clients * 4096);
+    auto tuned_scores = alloc<float>(clients * 16 * WINDOW);
     void *scratch;
     assert(!cudaMalloc(&scratch, SELECT_BYTES));
     for (int i = 0; i < queries * 512; ++i)
@@ -134,7 +138,7 @@ int main() {
     for (int i = 0; i < queries * 4; ++i)
         weights[i] = BF(i % 4 == 0 ? 1.f : 0.f);
     for (int i = 0; i < queries * 4096; ++i) {
-        q[i] = 0.f;
+        q[i] = i % 256 == 0 ? 1.f : 0.f;
         qb[i] = BF(0.f);
     }
     for (auto &session : cache)
@@ -209,14 +213,21 @@ int main() {
                     decode_attention(q, nullptr, out, scores, clients, 0, nullptr, ids, lanes,
                                      layer);
                     assert(!cudaGetLastError());
+                    decode_heads::launch(decode_heads::mode(false, clients), false, q, nullptr,
+                                         tuned, tuned_scores, clients, nullptr, ids, lanes, layer);
+                    assert(!cudaGetLastError());
                 } else {
                     // Proposals use each client's own device-side draft position.
                     for (int i = 0; i < clients; ++i) {
                         select_dsa(query, keys[i], weights, ids + i * WINDOW, scratch, 1, 0,
                                    position + i, nullptr, 0, true);
                         assert(!cudaGetLastError());
-                        decode_attention(q, kv[i], out + i * 4096, scores, 1, 0, position + i,
-                                         ids + i * WINDOW);
+                        decode_attention(q, kv[i], out + i * 4096, scores + i * 16 * WINDOW, 1, 0,
+                                         position + i, ids + i * WINDOW);
+                        assert(!cudaGetLastError());
+                        decode_heads::launch(decode_heads::mode(false, 1), false, q, kv[i],
+                                             tuned + i * 4096, tuned_scores + i * 16 * WINDOW, 1,
+                                             position + i, ids + i * WINDOW, nullptr, 0);
                         assert(!cudaGetLastError());
                     }
                 }
@@ -231,10 +242,18 @@ int main() {
                 assert(!cudaMemset(probs, 255, queries * WINDOW * 16 * sizeof(BF)));
             };
             reset();
+            assert(!cudaMemset(tuned, 255, clients * 4096 * sizeof(float)));
+            assert(!cudaMemset(tuned_scores, 255, clients * 16 * WINDOW * sizeof(float)));
             assert(!cudaGraphLaunch(exec, cudaStreamPerThread));
             assert(!cudaDeviceSynchronize());
-            for (int i = 0; i < clients; ++i)
+            for (int i = 0; i < clients; ++i) {
                 verify(ids + i * WINDOW, out + i * 4096, last[i], recent[i], i, true);
+                verify(ids + i * WINDOW, tuned + i * 4096, last[i], recent[i], i, true);
+                for (int j = i * 16 * WINDOW; j < (i + 1) * 16 * WINDOW; ++j) {
+                    assert(scores[j] == float(i + 1));
+                    assert(tuned_scores[j] == scores[j]);
+                }
+            }
             if (layer == 7) {
                 for (int i = 0; i < clients; ++i) {
                     reset();
@@ -255,10 +274,13 @@ int main() {
         }
         assert(!cudaGraphExecDestroy(exec));
     }
-    void *buffers[] = {lanes, position, query, weights, q, qb, ids, scores, probs, out, scratch};
+    void *buffers[] = {lanes,  position, query, weights, q,     qb,          ids,
+                       scores, probs,    out,   scratch, tuned, tuned_scores};
     for (void *buf : buffers)
         assert(!cudaFree(buf));
     constexpr int rows = queries * (std::size(ends) * 2 + 4) + 8;
+    printf("Tuned decode: %d scores and %d values exact at the 1M boundary\n", 8 * 16 * WINDOW,
+           8 * 4096);
     printf("Paged DSA: %d rows, %d IDs and %d attention values exact; ties, causal bounds, "
            "remapping and graph replay through 1M OK\n",
            rows, rows * WINDOW, rows * 4096);

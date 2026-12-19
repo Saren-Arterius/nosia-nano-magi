@@ -454,12 +454,17 @@ pub(crate) fn compare_gb10(
         ("throughput-fused", true, true, true, true, false),
         ("throughput-projected", true, true, true, true, true),
         ("throughput-joined", true, true, true, true, true),
+        ("throughput-attention", true, true, true, true, true),
+        ("decode-attention", false, false, false, false, false),
         ("first-pair", false, false, false, false, false),
         ("projections", false, false, false, false, true),
         ("fusion", false, false, false, true, false),
         ("restored", false, false, false, false, false),
     ] {
-        let join = matches!(setting, "first-pair" | "throughput-joined");
+        let join = matches!(
+            setting,
+            "first-pair" | "throughput-joined" | "throughput-attention"
+        );
         engine.set_trials(crate::Tuning {
             fast_top_k: combined,
             fused_prefill: combined,
@@ -469,6 +474,7 @@ pub(crate) fn compare_gb10(
             gb10_pipeline,
             gb10_fusion,
             gb10_projections,
+            gb10_decode_attention: matches!(setting, "decode-attention" | "throughput-attention"),
             ..Default::default()
         })?;
         for (i, (name, prompt, options)) in cases.iter().enumerate() {

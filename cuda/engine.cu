@@ -8,6 +8,7 @@
 #include "shared_int4.cuh"
 #include "head.cuh"
 #include "head_projection.cuh"
+#include "decode_heads.cuh"
 #include "mixer_decode.cuh"
 #include "filter.cuh"
 #include "advanced.cuh"
@@ -324,6 +325,7 @@ struct Engine {
     bool pipeline = false;
     bool gb10_fusion = false;
     bool gb10_projections = false;
+    bool gb10_decode_attention = false;
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -638,13 +640,22 @@ struct Engine {
             matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
     }
 
+    void attend_step(const float *query, const BF *kv, float *out, int n, const int *index,
+                     const Lane *lanes = nullptr, int slot = 0) {
+        if (gb10_decode_attention && (index || lanes))
+            decode_heads::launch(decode_heads::mode(dense_only, n), dense_only, query, kv, out,
+                                 prompt->scores, n, index, dsa->selected, lanes, slot);
+        else
+            decode_attention(query, kv, out, prompt->scores, n, position + 1, index, dsa->selected,
+                             lanes, slot);
+    }
+
     void propose(int i, bool sparse = false) {
         auto *r = &s->row;
         auto *index = s->step.draft_position + i;
         draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
         compressed_mv(packed[72][4], r->x, r->q, 4096, D);
-        decode_attention(r->q, cache + kv_offset(8, capacity), r->mixed, prompt->scores, 1, 0, index,
-                         dsa->selected);
+        attend_step(r->q, cache + kv_offset(8, capacity), r->mixed, 1, index);
         compressed_mv<1, true>(packed[72][7], r->mixed, r->update, D, 4096);
 
         auto *w = layer[73].w;
@@ -981,8 +992,7 @@ struct Engine {
                         attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,
                                                           dsa->selected);
                     else
-                        decode_attention(r->q, kv, r->mixed, prompt->scores, n, position + 1, index,
-                                         dsa->selected, lanes, l.slot);
+                        attend_step(r->q, kv, r->mixed, n, index, lanes, l.slot);
                     input(r->mixed, 4096, true);
                 }
                 project(7, r->update, D);
@@ -1126,7 +1136,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections) {
+                               bool gb10_projections, bool gb10_decode_attention) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1151,6 +1161,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->pipeline = e->parallel_suffix = pipeline;
     e->gb10_fusion = gb10_fusion;
     e->gb10_projections = gb10_projections;
+    e->gb10_decode_attention = gb10_decode_attention;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1319,7 +1330,8 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
                                  bool gb10_kernels, bool shared_int4, bool pipeline,
-                                 bool gb10_fusion, bool gb10_projections) {
+                                 bool gb10_fusion, bool gb10_projections,
+                                 bool gb10_decode_attention) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1328,7 +1340,8 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
     if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
         e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
         e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion ||
-        e->gb10_projections != gb10_projections) {
+        e->gb10_projections != gb10_projections ||
+        e->gb10_decode_attention != gb10_decode_attention) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
@@ -1336,6 +1349,7 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->pipeline = e->parallel_suffix = pipeline;
         e->gb10_fusion = gb10_fusion;
         e->gb10_projections = gb10_projections;
+        e->gb10_decode_attention = gb10_decode_attention;
         return nc_configure(e, e->variant);
     }
     return nullptr;

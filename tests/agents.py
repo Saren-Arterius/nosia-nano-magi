@@ -219,6 +219,9 @@ def compare(reference, candidate):
         ("throughput-projected", "throughput-joined"),
         ("throughput-projected-sparse", "throughput-joined-sparse"),
         ("throughput-joined", "throughput-joined-sparse"),
+        ("throughput-joined", "throughput-attention"),
+        ("throughput-joined-sparse", "throughput-attention-sparse"),
+        ("throughput-attention", "throughput-attention-sparse"),
     }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
@@ -261,6 +264,9 @@ def self_test():
         "first-pair",
         "throughput-joined",
         "throughput-joined-sparse",
+        "decode-attention",
+        "throughput-attention",
+        "throughput-attention-sparse",
     ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
@@ -271,6 +277,7 @@ def self_test():
             "nosia_gb10_fusion_enabled",
             "nosia_gb10_projections_enabled",
             "nosia_gb10_first_pair_enabled",
+            "nosia_gb10_decode_attention_enabled",
             "nosia_sparse_draft_enabled",
         ):
             for value in (1 - trial.get(flag, 0), 0.5):
@@ -334,6 +341,11 @@ def self_test():
     compare(projected, joined)
     compare(projected_sparse, joined_sparse)
     compare(joined, joined_sparse)
+    attention = {**base, "mode": "throughput-attention"}
+    attention_sparse = {**sparse, "mode": "throughput-attention-sparse"}
+    compare(joined, attention)
+    compare(joined_sparse, attention_sparse)
+    compare(attention, attention_sparse)
     for wrong in (False, 0, 7):
         try:
             compare(

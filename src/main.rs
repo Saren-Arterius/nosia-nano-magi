@@ -53,6 +53,7 @@ struct Tuning {
     gb10_fusion: bool,
     gb10_projections: bool,
     gb10_first_pair: bool,
+    gb10_decode_attention: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -95,6 +96,7 @@ impl Tuning {
             gb10_fusion: flag("NANO_GB10_FUSION")?,
             gb10_projections: flag("NANO_GB10_PROJECTIONS")?,
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
+            gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -625,6 +627,24 @@ mod tests {
         }
         assert_eq!(reply.text, "é");
     }
+    #[test]
+    fn decode_attention_is_an_explicit_server_option() -> Result<()> {
+        let parse =
+            |v: &str| Tuning::parse(|k| (k == "NANO_GB10_DECODE_ATTENTION").then(|| v.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_decode_attention: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "false", "-1", " 1"] {
+            assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn first_pair_is_an_explicit_server_option() -> Result<()> {
         let parse =

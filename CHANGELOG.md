@@ -13,9 +13,16 @@
 - Carry over the optional GB10 projection, fusion and first-window prefill
   paths. Preserve the original checkpoint positions, including checkpoints
   inside a 4,096-token block. Keep all three options disabled by default.
+- Add opt-in GB10 attention kernels for target and draft decoding. Verify
+  their scores and outputs at the end of paged storage. Keep the first
+  2,048-token scheduling boundary when another request is already waiting
+  or active, even if first-window grouping is enabled.
 - Validate the acceleration metrics for each candidate revision. Recheck
   SDK streaming and request limits with the Rust HTTP handler and simulated
   model outputs on all three profiles.
+- Reject impossible proposal counts in the context comparison. Withhold
+  energy estimates if a sample lacks a GPU process ID. Test the benchmark,
+  agent and endurance command lines with isolated fixtures.
 
 ## 7.9.0 — Endurance candidate
 

@@ -10,7 +10,11 @@ NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
 ```
 
 It compares generated IDs at widths 5–8, temperatures 0 and 0.7, cold and
-cached. Then repeat the 270K reference protocol with only that flag changed.
+cached. The ordinary 64-token requests keep the batch full and change only
+the split flag. They must produce zero proposals in the unsplit run and at
+least as many proposals as initial slots in the split run. A separate mixed workload
+also enables constrained verification and sparse drafts. Then repeat the
+270K reference protocol with only the split flag changed.
 Report TTFT, visible text, throughput and accepted drafts separately.
 
 For `NANO_PREFIX_POLICY=tail`, host planner tests on a 500,000-token input

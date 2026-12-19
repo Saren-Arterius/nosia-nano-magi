@@ -1325,10 +1325,29 @@ mod gpu_tests {
         temp: f64,
         cache: bool,
     ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
+        let result = run_batch(s, engine, n, cache, |i| case(tok, i % 4, temp))?;
+        for (i, row) in result.0.iter().enumerate() {
+            if i % 4 != 2 {
+                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
+            }
+            if i % 4 == 1 {
+                assert_eq!(row[0], crate::chat::TOOL_CALL);
+            }
+        }
+        Ok(result)
+    }
+
+    fn run_batch(
+        s: &mut Scheduler,
+        model: &mut impl Model,
+        n: usize,
+        cache: bool,
+        request: impl Fn(usize) -> Result<Request>,
+    ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
         let (q, rx) = queue_for(s.slots.len());
         let mut outputs = Vec::new();
         for i in 0..n {
-            let mut req = case(tok, i % 4, temp)?;
+            let mut req = request(i)?;
             req.prompt.cache_salt = Some(format!("test{i}").into());
             let len = req.prompt.ids.len();
             outputs.push((q.submit(req)?, len));
@@ -1337,27 +1356,17 @@ mod gpu_tests {
         drop(q);
         let mut ids = vec![vec![]; n];
         let mut done = vec![false; n];
-        while s.step(engine, &rx) {
+        while s.step(model, &rx) {
             for (i, (output, len)) in outputs.iter().enumerate() {
                 for chunk in output.rx.try_iter() {
                     let chunk = chunk?;
-                    if cache {
-                        assert_eq!(chunk.cached_tokens, *len);
-                    }
+                    assert_eq!(chunk.cached_tokens, if cache { *len } else { 0 });
                     ids[i].extend(chunk.ids);
                     done[i] = chunk.finished;
                 }
             }
         }
         assert!(done.iter().all(|v| *v));
-        for (i, row) in ids.iter().enumerate() {
-            if i % 4 != 2 {
-                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
-            }
-            if i % 4 == 1 {
-                assert_eq!(row[0], crate::chat::TOOL_CALL);
-            }
-        }
         let counters = metrics.render();
         let value = |k: &str| {
             counters
@@ -1376,6 +1385,63 @@ mod gpu_tests {
         ))
     }
 
+    // Keep every row active for the whole unsplit reference. This exercises
+    // ordinary nc_decode at full width without grammar or sparse verification.
+    pub(super) fn check_plain_split(
+        model: &mut impl Model,
+        tok: &Tekken,
+        n: usize,
+        temp: f64,
+    ) -> Result<()> {
+        let request = |i: usize| {
+            let mut decoding = Decoding::new(Some(temp), Some(71 + i as i64), Some(40), Some(0.9))?;
+            decoding.min_tokens = 64;
+            Ok(Request {
+                prompt: Prompt {
+                    ids: tok
+                        .chat(&format!("Explain how to sort {i} records by date."))?
+                        .into(),
+                    cache_salt: None,
+                    client: None,
+                },
+                decoding,
+                generation: None,
+                limit: 64,
+                score: false,
+            })
+        };
+        let mut reference = None;
+        for split_mtp in [false, true] {
+            let mut s = Scheduler::new(n);
+            s.tuning = crate::Tuning {
+                split_mtp,
+                ..Default::default()
+            };
+            for cached in [false, true] {
+                let (ids, proposed, accepted) = run_batch(&mut s, model, n, cached, request)?;
+                assert!(ids.iter().all(|row| row.len() == 64 && !row.contains(&EOS)));
+                if split_mtp {
+                    assert!(proposed >= n);
+                } else {
+                    assert_eq!(proposed, 0);
+                }
+                assert!(accepted <= proposed);
+                if let Some(expected) = &reference {
+                    assert_eq!(
+                        &ids, expected,
+                        "plain split={split_mtp} width={n} T={temp} cached={cached}"
+                    );
+                } else {
+                    reference = Some(ids);
+                }
+                eprintln!(
+                    "plain split={split_mtp} width={n} T={temp} cached={cached}: {accepted}/{proposed} accepted"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
     #[ignore = "requires exclusive GB10 access; loads the entire model"]
@@ -1389,6 +1455,7 @@ mod gpu_tests {
         let mut engine = Engine::load_reserved(&Plan::load(&dir)?, SLOTS)?;
         for n in 5..=SLOTS {
             for temp in [0., 0.7] {
+                check_plain_split(&mut engine, &tok, n, temp)?;
                 let mut s = Scheduler::new(n);
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
                 let mut trial = Scheduler::new(n);
@@ -2010,15 +2077,17 @@ mod tests {
         ) -> Result<(Vec<Vec<u32>>, usize)> {
             self.batches.push(slots.to_vec());
             ensure!(!self.fail_decode, "decode failed");
-            let proposed = remaining.iter().map(|&n| n.min(VERIFY) - 1).sum();
-            Ok((
-                tokens
-                    .iter()
-                    .zip(remaining)
-                    .map(|(&id, &n)| vec![id; n.min(VERIFY)])
-                    .collect(),
-                proposed,
-            ))
+            // Mirror nc_decode with all proposals accepted. Only a singleton
+            // can use the full verifier; paired rows share SLOTS scratch rows.
+            let width = if slots.len() == 1 {
+                remaining[0].min(VERIFY)
+            } else if slots.len() <= SLOTS / 2 && remaining.iter().all(|&n| n >= 2) {
+                2
+            } else {
+                1
+            };
+            let proposed = slots.len() * (width - 1);
+            Ok((tokens.iter().map(|&id| vec![id; width]).collect(), proposed))
         }
     }
 
@@ -2335,6 +2404,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON to exercise the unconstrained GPU comparison offline"]
+    fn plain_split_probe_exercises_both_cuda_batch_shapes() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for n in 5..=SLOTS {
+            let mut model = Mock::default();
+            super::gpu_tests::check_plain_split(&mut model, &tok, n, 0.7)?;
+            // 64 tokens including prefill. The mock always accepts a
+            // proposal, so each split trial ends with a one-token tail.
+            let slots = (0..n).collect::<Vec<_>>();
+            let (left, right) = slots.split_at(n.div_ceil(2));
+            let mut rounds = model.batches.iter().map(Vec::as_slice);
+            for _ in 0..2 {
+                for _ in 0..63 {
+                    assert_eq!(rounds.next(), Some(slots.as_slice()));
+                }
+            }
+            for _ in 0..2 {
+                for _ in 0..31 {
+                    assert_eq!(rounds.next(), Some(left));
+                    assert_eq!(rounds.next(), Some(right));
+                }
+                assert_eq!(rounds.next(), Some(slots.as_slice()));
+            }
+            assert_eq!(rounds.next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn split_mtp_balances_wide_batches_and_preserves_token_order() -> Result<()> {
         for n in 5..=SLOTS {
             for enabled in [false, true] {
@@ -2356,7 +2456,23 @@ mod tests {
                     let (left, right) = slots.split_at(n.div_ceil(2));
                     assert_eq!(model.batches, [left, right]);
                 } else {
-                    assert_eq!(model.batches, [slots]);
+                    // Above CUDA's pair limit the unsplit batch advances by
+                    // one token per slot and needs another decode round.
+                    assert_eq!(model.batches, [slots.as_slice()]);
+                    assert!(
+                        s.slots[..n].iter().all(|slot| {
+                            slot.active.as_ref().is_some_and(|a| a.remaining() == 1)
+                        })
+                    );
+                    s.step(&mut model, &rx);
+                    assert_eq!(model.batches, [slots.as_slice(), slots.as_slice()]);
+                }
+                let expected = if enabled { n } else { 0 };
+                let metrics = q.metrics.render();
+                for counter in ["draft", "accepted"] {
+                    assert!(metrics.contains(&format!(
+                        "vllm:spec_decode_num_{counter}_tokens_total {expected}\n"
+                    )));
                 }
                 for (i, client) in clients.iter().enumerate() {
                     let ids = client
@@ -3197,8 +3313,14 @@ mod tests {
         assert_eq!(model.batches, vec![(0..SLOTS).collect::<Vec<_>>()]);
         let extra = queue.submit(request(50, 2, 5)).unwrap();
         scheduler.step(&mut model, &rx);
+        assert!(scheduler.slots[0].active.is_none());
         scheduler.step(&mut model, &rx);
+        assert_eq!(model.prefills.last().unwrap().0, 0);
+        assert_eq!(model.batches.len(), 2);
+        drop(queue);
+        while scheduler.step(&mut model, &rx) {}
         assert_eq!(model.batches[1], model.batches[0]);
+        assert_eq!(model.batches[2], model.batches[0]);
         for (i, output) in outputs.iter().enumerate() {
             let ids: Vec<_> = output.rx.try_iter().flat_map(|x| x.unwrap().ids).collect();
             assert_eq!(ids, vec![10 + i as u32; if i == 0 { 3 } else { 9 }]);

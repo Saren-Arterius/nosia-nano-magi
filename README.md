@@ -1017,7 +1017,8 @@ Reports include synthetic challenges, expected answers, local tool results,
 response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
 nonempty argument or answer delta. Missing usage suppresses throughput.
 The client exits 1 if any task fails. Keep failed runs for analysis.
-`--validate` accepts only successful reports. It checks all six groups,
+`--validate` accepts only successful reports. It checks all six groups
+(ten with `--extended`),
 reconstructs the expected answers from the synthetic tool results and
 recalculates token counts and timing summaries offline. The client discards
 raw model payloads. The reader reports how many lengths and SHA-256 digests

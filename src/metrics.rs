@@ -209,6 +209,11 @@ impl Metrics {
             "nosia_gb10_first_pair_enabled",
             u8::from(settings.gb10_first_pair)
         );
+        metric!(
+            gauge,
+            "nosia_gb10_decode_attention_enabled",
+            u8::from(settings.gb10_decode_attention)
+        );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);
@@ -416,6 +421,11 @@ mod tests {
         assert_eq!(text.matches("\nnosia_gb10_fusion_enabled 0\n").count(), 1);
         assert_eq!(
             text.matches("\nnosia_gb10_first_pair_enabled 0\n").count(),
+            1
+        );
+        assert_eq!(
+            text.matches("\nnosia_gb10_decode_attention_enabled 0\n")
+                .count(),
             1
         );
         assert_eq!(

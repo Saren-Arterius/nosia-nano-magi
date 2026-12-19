@@ -13,6 +13,16 @@ namespace {
 constexpr int modes = 10;
 constexpr int lengths[] = {48, 192, 512, 1024, WINDOW, 4096, 32768, 262144};
 static_assert(WINDOW == 2048 && SLOTS == 8);
+constexpr bool check_modes() {
+    constexpr int dense[] = {8, 6, 1, 1, 1, 1, 1, 1};
+    constexpr int mixed[] = {7, 7, 7, 7, 7, 1, 2, 1};
+    for (int i = 0; i < SLOTS; ++i)
+        if (decode_heads::mode(true, i + 1) != dense[i] ||
+            decode_heads::mode(false, i + 1) != mixed[i])
+            return false;
+    return true;
+}
+static_assert(check_modes());
 
 template <class T> T *allocate(size_t count) {
     T *addr;

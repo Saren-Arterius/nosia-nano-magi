@@ -29,8 +29,8 @@ inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       float *mid, cudaStream_t stream) {
     if (mid) {
         prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, WINDOW);
-        if (auto rc = cudaMemcpyAsync(mid, state, GDP_SIZE * sizeof(float), cudaMemcpyDeviceToDevice,
-                                      stream))
+        if (auto rc = cudaMemcpyAsync(mid, state, GDP_SIZE * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream))
             return rc;
         input += WINDOW * 24;
         coeff += WINDOW * 24;

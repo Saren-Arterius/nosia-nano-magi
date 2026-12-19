@@ -105,6 +105,7 @@ unsafe extern "C" {
         gb10_pipeline: bool,
         gb10_fusion: bool,
         gb10_projections: bool,
+        gb10_decode_attention: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -117,6 +118,7 @@ unsafe extern "C" {
         gb10_pipeline: bool,
         gb10_fusion: bool,
         gb10_projections: bool,
+        gb10_decode_attention: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
@@ -328,6 +330,7 @@ impl Engine {
                 settings.gb10_pipeline,
                 settings.gb10_fusion,
                 settings.gb10_projections,
+                settings.gb10_decode_attention,
             ))
         }
     }
@@ -442,6 +445,7 @@ impl Engine {
                 crate::tuning().gb10_pipeline,
                 crate::tuning().gb10_fusion,
                 crate::tuning().gb10_projections,
+                crate::tuning().gb10_decode_attention,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

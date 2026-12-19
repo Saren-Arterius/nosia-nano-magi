@@ -3,6 +3,12 @@
 #include <cassert>
 
 namespace decode_heads {
+constexpr int mode(bool dense, int rows) {
+    if (dense)
+        return rows == 1 ? 8 : rows == 2 ? 6 : 1;
+    return rows <= 5 ? 7 : rows == 7 ? 2 : 1;
+}
+
 // A graph is reused at many positions. Limit the grid at capture, then
 // advance by a whole grid if the current request has more keys.
 template <bool Dense, int Heads>

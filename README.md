@@ -369,6 +369,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_FUSION` | `0` | Test fused mixer gate and latent normalization, parallel expert grouping and paired shortcut reads. Exported as `nosia_gb10_fusion_enabled`. |
 | `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
+| `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -742,8 +743,19 @@ and uses causal DSA selection for the next 2048. The original prefix plan
 is retained: at an interior checkpoint, save the recurrent state, the
 three raw convolution taps and the last normalized hidden row. A partial
 tail, resumed prefix or prompt log-probability request keeps its original
-execution path. The scheduling interval before the first yield may double.
-Check concurrent latency as well as cold throughput before enabling it.
+execution path. The scheduler also retains the first 2048-token boundary
+when another request is already active or pending. A client arriving after
+the block starts still waits for the entire block. In a 512K test on
+`79afbd3`, a 46-token code prompt arriving during that block took about
+347 ms longer. Leave grouping off when concurrent latency takes priority.
+
+`decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
+`throughput-attention` and `throughput-attention-sparse` add it to the
+corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
+measure the scorer and mixer together. The new path uses the original
+FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
+It reuses the same dense and mixed graph sets, with live positions read
+on the GPU. Prompt attention and DSA selection are unchanged.
 
 `check.sh` compares W1 bytes, W2 outputs, intermediate BF16 values,
 NVFP4 scales and replayed CUDA graphs. For isolated kernel timing use

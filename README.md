@@ -993,6 +993,13 @@ python3 tests/agent_tasks.py --live --repeats 5 --output agent-tasks.json
 python3 tests/agent_tasks.py --validate agent-tasks.json --verify-payloads
 ```
 
+For two additional tasks per API, add `--extended` to both commands and
+choose a new report path. `redact` checks exact preservation of spaces,
+tabs and mixed line endings around two replacements. `settlement` requires
+a status lookup after an ambiguous timeout and the confirmed amount as
+integer cents. Both use randomized local fixtures. These are independent
+regressions; they have no effect on SparkModelBench Quality scores.
+
 Each repeat runs lookup, invoice and truncation recovery in sequence on
 both Chat and Responses, with greedy decoding and fresh synthetic data.
 Tools return local fixture data only after a complete call matches the

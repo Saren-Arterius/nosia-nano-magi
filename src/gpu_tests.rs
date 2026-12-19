@@ -195,8 +195,10 @@ fn gpu_archive_depths() -> Result<()> {
         assert_eq!(ids.len() + length, crate::CONTEXT);
         let first = start(&mut engine, 0, &ids, 0, length)?;
         engine.clone_prefix(0, 1, ids.len(), ids.len())?;
-        assert_eq!(start(&mut engine, 1, &ids, ids.len(), length)?, first);
+        let replay = start(&mut engine, 1, &ids, ids.len(), length)?;
+        assert_eq!(replay, first);
         let mut tokens = vec![first];
+        let mut replay_ids = vec![replay];
         while tokens.len() < length {
             let batch = engine.decode_batch(
                 &[0, 1],
@@ -205,7 +207,10 @@ fn gpu_archive_depths() -> Result<()> {
             )?;
             assert_eq!(batch[0], batch[1], "replay at {depth}%");
             tokens.extend_from_slice(&batch[0]);
+            replay_ids.extend_from_slice(&batch[1]);
         }
+        assert_eq!(tokens.len(), length);
+        assert!(!tokens.contains(&2));
         let mut reply = crate::Reply::after(&ids);
         for &id in &tokens {
             reply.push(id, tok.piece(id)?);
@@ -214,8 +219,9 @@ fn gpu_archive_depths() -> Result<()> {
         hits += usize::from(hit);
         eprintln!(
             "archive {}",
-            serde_json::json!({"context":crate::CONTEXT,
-            "depth_pct":depth,"position":pos,"expected":code,"ids":tokens,"answer":reply.text,"hit":hit})
+            serde_json::json!({"context":crate::CONTEXT, "pid":std::process::id(),
+            "depth_pct":depth,"position":pos,"expected":code,"ids":tokens,"replay_ids":replay_ids,
+            "answer":reply.text,"hit":hit})
         );
         #[cfg(feature = "paged-context")]
         {

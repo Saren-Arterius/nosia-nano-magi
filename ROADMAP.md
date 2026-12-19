@@ -4,11 +4,12 @@ The target remains one DGX Spark GB10. Each milestone must keep the standard
 270,336-token and long 524,288-token profiles usable. The dates and thresholds
 for future releases depend on measurements on that hardware.
 
-## After 8.0
+## 9.0 candidate and remaining qualification
 
 The [8.0 benchmark](BENCHMARK.md#80-profile-guide) is the comparison point.
-The following items are development work. Versions are milestones, and the
-numbers below are targets for repeatable measurements on one isolated GB10.
+The 9.0 candidate keeps the 270K and 512K profiles. Split MTP, the tail
+policy and the 1M build remain opt-in experiments. The numbers below are
+targets for repeatable measurements on one isolated GB10.
 
 | Priority | Candidate or check | Remaining hardware gate |
 |---|---|---|

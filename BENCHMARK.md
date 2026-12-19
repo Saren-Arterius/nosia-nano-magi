@@ -139,13 +139,17 @@ python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
     > "$out/context.json"
 run_context long-context gpu_archive_depths depths-long
 run_context paged-context gpu_archive_depths depths-full
+python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
+    --depths "$out/depths-long.log" "$out/depths-full.log" > "$out/depths.json"
 ```
 
 The two depth runs each perform four additional cold prefills. They require
 the answer to start with the correct code and the simultaneous prefix
 clone to produce identical IDs. On the paged engine each case also checks
 that releasing both sessions returns mapped bytes to zero. Retain the
-`archive` records separately from the matched timing comparison.
+`archive` records separately from the matched timing comparison. The reader
+requires all four positions per build in order, compares both raw token
+streams and decodes each answer independently with the pinned tokenizer.
 
 The 512K tests use the same 524,256 input IDs. Both must recover the code
 near the start of the prompt and agree on all 32 generated IDs and both MTP

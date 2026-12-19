@@ -1,6 +1,6 @@
 # Nosia Nano releases
 
-## Unreleased
+## 9.0.0 — 270K and 512K candidate
 
 - Check a host with `./install.sh --check` and an installation with
   `nosia-nano doctor`. Add `--profile auto` for capacity-based installation
@@ -13,6 +13,9 @@
   scheduling, cache policy and experimental status of 1M are unchanged.
 - Extend the local agent scenarios, compare fidelity receipts offline and
   preflight 24-hour endurance runs before sending inference requests.
+- Require the split MTP and tail policy metrics in 9.0 benchmark receipts.
+  Verify all four archive positions, original and replayed token IDs and
+  independently decoded answers for the experimental context comparison.
 
 ## 8.0.0 — Experimental context candidate
 

@@ -67,8 +67,10 @@ For an intermediate check without weights, use a real SDK against the Rust
 connection handler on an ephemeral loopback port. The handler uses Tekken,
 the request queue and the normal HTTP and SSE encoders. A test worker supplies
 token IDs, exercises interrupted streaming, and completes multiple choices
-in reverse order. A fresh key is generated for the test. This checks the
-protocol and cancellation; it does not measure inference or schema quality.
+in reverse order. A fresh key is generated for the test. The final requests
+use a shared array of `CONTEXT - 2` Tekken IDs, reserve two tokens per choice,
+then exercise the length and vocabulary limits. This checks the protocol,
+admission and cancellation; it does not measure inference or schema quality.
 
 ```sh
 export TEKKEN_JSON="$MODEL_DIR/tekken.json"

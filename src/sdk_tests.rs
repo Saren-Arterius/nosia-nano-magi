@@ -4,6 +4,23 @@ use super::*;
 use std::{env, net::Ipv4Addr, path::Path, process::Command, sync::atomic::AtomicBool};
 
 fn reply(tok: &Tekken, number: usize, jobs: &[scheduler::Job]) -> Result<()> {
+    let limit = crate::server_sessions(None)?.min(4);
+    if number == 12 + 4 * (limit - 1) {
+        assert_eq!(jobs.len(), limit);
+        let input = jobs[0].fixture_prompt();
+        assert_eq!(input.len(), CONTEXT - 2);
+        assert_eq!(input[0], 1);
+        assert_eq!(input[CONTEXT - 3], 262143);
+        assert!(input[1..CONTEXT - 3].iter().all(|&id| id == 1200));
+        let mut ids = vec![];
+        tok.encode("abc", &mut ids)?;
+        ids.push(EOS);
+        for job in jobs.iter().rev() {
+            assert!(Arc::ptr_eq(input, job.fixture_prompt()));
+            job.fixture(&ids, 0)?;
+        }
+        return Ok(());
+    }
     if number >= 12 {
         // The SDK requests both endpoints, buffered and streamed, in that order.
         assert_eq!(jobs.len(), 2 + (number - 12) / 4);
@@ -103,12 +120,12 @@ fn python_client_loopback() -> Result<()> {
                     Ok(())
                 })?;
             }
-            assert_eq!(count, 22 + 4 * (limit - 1));
-            assert_eq!(accepted, 12 + 4 * (limit - 1));
+            assert_eq!(count, 25 + 4 * (limit - 1));
+            assert_eq!(accepted, 13 + 4 * (limit - 1));
             Ok(())
         });
         let outcome = Command::new("timeout")
-            .args(["45", "python3", "-B", "tests/sdk_loopback.py"])
+            .args(["120", "python3", "-B", "tests/sdk_loopback.py"])
             .arg(addr.port().to_string())
             .arg(CONTEXT.to_string())
             .arg(limit.to_string())

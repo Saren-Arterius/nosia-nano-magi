@@ -199,6 +199,11 @@ impl Job {
         self.state.signal.load(Ordering::Acquire) == CANCELLED
     }
 
+    #[cfg(all(test, feature = "sdk-tests"))]
+    pub fn fixture_prompt(&self) -> &Arc<[u32]> {
+        &self.request.prompt.ids
+    }
+
     #[cfg(test)]
     pub fn fixture_chunk(&self, ids: &[u32], cached_tokens: usize, finished: bool) -> Result<()> {
         self.tx

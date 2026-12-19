@@ -68,6 +68,41 @@ def choices(client, model, n, chat, stream):
     assert usage.prompt_tokens_details.cached_tokens == 0
 
 
+def check_boundary(client, model, context, limit):
+    # Reserve two tokens per choice. All choices share the same input IDs.
+    prompt = [1] + [1200] * (context - 4) + [262143]
+    create = client.completions.create
+    response = create(model=model, prompt=prompt, max_tokens=2, n=limit)
+    assert [choice.index for choice in response.choices] == list(range(limit))
+    assert all(
+        choice.text == "abc" and choice.finish_reason == "stop"
+        for choice in response.choices
+    )
+    assert response.usage.prompt_tokens == context - 2
+    assert response.usage.completion_tokens == 2 * limit
+    assert response.usage.total_tokens == context - 2 + 2 * limit
+    reject(
+        create,
+        f"expected a nonempty prompt, min_tokens <= max_tokens and total tokens <= {context}",
+        model=model,
+        prompt=prompt,
+        max_tokens=3,
+        n=limit,
+    )
+    prompt[-1] += 1
+    reject(
+        create,
+        "unknown Tekken token 262144",
+        model=model,
+        prompt=prompt,
+        max_tokens=2,
+        n=limit,
+    )
+    print(
+        f"Boundary: {context - 2} prompt IDs plus two tokens per choice, overflow and last ID checked"
+    )
+
+
 def main():
     if not __debug__:
         raise SystemExit("SDK tests require assertions")
@@ -118,7 +153,8 @@ def main():
             for chat in (False, True):
                 for stream in (False, True):
                     choices(client, model.id, n, chat, stream)
-    assert total == 22 + 4 * (limit - 1)
+        check_boundary(client, model.id, context, limit)
+    assert total == 25 + 4 * (limit - 1)
     print(
         f"SDK {openai.__version__}: {total} HTTP requests, context={context}, n=1..{limit}, simulated tokens OK"
     )

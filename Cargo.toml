@@ -10,6 +10,7 @@ publish = false
 [features]
 long-context = []
 paged-context = []
+sdk-tests = []
 
 [dependencies]
 anyhow = "1"

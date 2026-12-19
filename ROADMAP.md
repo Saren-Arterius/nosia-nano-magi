@@ -63,6 +63,22 @@ tests/compatibility.py --live --suite "$NANO_SCHEMA_SUITE"` for an isolated
 server. Generation probes cover a subset of schemas. Live SDK and OpenCode
 tests remain separate from the CPU checks. No response persistence is enabled.
 
+For an intermediate check without weights, use a real SDK against the Rust
+connection handler on an ephemeral loopback port. The handler uses Tekken,
+the request queue and the normal HTTP and SSE encoders. A test worker supplies
+token IDs, exercises interrupted streaming, and completes multiple choices
+in reverse order. A fresh key is generated for the test. This checks the
+protocol and cancellation; it does not measure inference or schema quality.
+
+```sh
+export TEKKEN_JSON="$MODEL_DIR/tekken.json"
+for features in sdk-tests sdk-tests,long-context sdk-tests,paged-context; do
+  CUDA_VISIBLE_DEVICES='' uv run --no-project --with 'openai==2.54.0' \
+    cargo test --frozen --features "$features" server::sdk_tests::python_client_loopback \
+    -- --exact --ignored --nocapture || exit 1
+done
+```
+
 - Support multiple choices (`n > 1`) with independent seeds, SSE indices,
   usage accounting and explicit admission limits.
 - Extend JSON Schema coverage against the upstream conformance suite.

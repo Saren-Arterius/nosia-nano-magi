@@ -22,6 +22,12 @@ and keeps the 7.3 algorithms by default. Qualification requires fixed-seed
 equivalence and repeated performance gains on an idle GB10. The isolated
 HTTP comparisons and raw-token tests are described in the README.
 
+On the 512K × 4 test server, the projected sparse configuration and the
+joined configuration both cleared the throughput thresholds on all six
+workloads. See [the measurements and concurrency limits](BENCHMARK.md#74-gb10-results).
+These measurements apply to the specified 7.4 builds. Repeat the comparisons
+on the eventual release candidate before changing any defaults.
+
 - Measure grammar compilation time, mask computation, CUDA transfers and
   time to first token separately. Cache immutable compiled grammars within
   a memory budget. Keep parser state private to each request.
@@ -99,6 +105,9 @@ profile is still required before comparing scores.
 
 7.8 adds [streaming agent tasks](README.md#agent-tasks) and offline fixtures.
 Run both protocols against the candidate before reporting model accuracy.
+The 7.8 client also completed all 30 scenarios on each of the isolated
+7.4 builds `cc1f5c8`, `c7a9731` and `79afbd3`, including ten recovery cases per build.
+These runs exercise the test client on earlier server code.
 
 7.9 adds [four-client endurance](README.md#four-client-endurance).
 The hardware gate requires a validated 24-hour trace. Offline fixtures and

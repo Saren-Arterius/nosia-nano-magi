@@ -1192,6 +1192,7 @@ class Workflow(Fixture):
             "nosia_gb10_pipeline_enabled": 0,
             "nosia_gb10_fusion_enabled": 0,
             "nosia_gb10_projections_enabled": 0,
+            "nosia_gb10_first_pair_enabled": 0,
             "nosia_grammar_cache_mib": 0,
         }
         self.version = "Nosia Nano 9.2.1"
@@ -1318,6 +1319,7 @@ class Workflow(Fixture):
 
     def test_original_seven_series_uses_six_switches(self):
         self.version = "Nosia Nano 7.7.0"
+        del self.metrics["nosia_gb10_first_pair_enabled"]
         del self.metrics["nosia_gb10_fusion_enabled"]
         del self.metrics["nosia_gb10_projections_enabled"]
         for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
@@ -1338,11 +1340,21 @@ class Workflow(Fixture):
         integrated = dict(initial, commit="0159ac4a9a39f047a7b70df23ca83255ded9a108")
         current = dict(self.meta, version=self.version)
         bench.observe(self.client, current)
+        projected = dict(initial, commit="7c0dcb8e5dd9781e5803a1c2836bbaab3a6d5941")
+        del self.metrics["nosia_gb10_first_pair_enabled"]
+        with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+            bench.observe(self.client, current)
+        bench.observe(self.client, projected)
         for key in ("nosia_gb10_projections_enabled", "nosia_gb10_fusion_enabled"):
             del self.metrics[key]
             with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
-                bench.observe(self.client, current)
+                bench.observe(self.client, projected)
         bench.observe(self.client, integrated)
+        with (
+            patch.dict(self.metrics, {"nosia_gb10_first_pair_enabled": 0}),
+            self.assertRaisesRegex(ValueError, "missing acceleration switch"),
+        ):
+            bench.observe(self.client, integrated)
         for name in ("sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"):
             del self.metrics[f"nosia_{name}_enabled"]
             with self.assertRaisesRegex(ValueError, "missing acceleration switch"):

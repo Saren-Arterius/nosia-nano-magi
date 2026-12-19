@@ -12,10 +12,12 @@ switches, constrained MTP for sparse proposals and zero retired sessions
 when the paged gauge is present. The original 7.7–7.9 and 8.0.0 paging
 candidate (`dbacc635d1ef210b4ec00511c3054a0740fff17b`) expose six switches.
 The pipeline builds (`0159ac4` and `23f755f`) also report sparse draft,
-GB10 kernels, shared INT4 and the GB10 pipeline. Current builds also
-report GB10 fusion and grouped projections. Partial sets are rejected.
-The source checkout must still
-match the prepared commit, including for offline validation.
+GB10 kernels, shared INT4 and the GB10 pipeline. The projected build
+(`7c0dcb8`) adds GB10 fusion and grouped projections. Current builds also
+report `nosia_gb10_first_pair_enabled`, for a total of thirteen binary
+switches. Partial sets are rejected, including a newer field without the
+preceding group. The source checkout must still match the prepared commit,
+including for offline validation.
 
 ## Prepare one profile
 

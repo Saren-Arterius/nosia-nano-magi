@@ -94,9 +94,13 @@ int main() {
     // Exact replay takes the normal first-token path, without any weight access.
     int out;
     ids[3] = 9;
-    assert(nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     ids[3] = 0;
-    assert(!nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    for (size_t stop : {size_t(0), size_t(n - 1), size_t(n + 1)}) {
+        auto *error = nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, stop);
+        assert(error && !std::strcmp(error, "invalid prefix boundary"));
+    }
+    assert(!nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     assert(out == 0 && dst.ready && dst.pos == n);
     assert(!nc_checkpoints(e, 1, saved, SNAPSHOTS));
     assert(!std::memcmp(src.lengths, saved, sizeof(saved)));
@@ -114,21 +118,21 @@ int main() {
     check_byte(dst.ws->last, 1 + src.bank(WINDOW));
 #ifdef NANO_PAGED_CONTEXT
     assert(nc_clone_prefix(e, 0, 2, n, n));
-    assert(nc_part(e, 2, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 2, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     auto *old = src.data;
     assert(!reserve(src, 2 * src.pages.tile() + 1, n));
     assert(src.data == old && src.pages.mapped() == 3 * src.pages.tile());
     assert(!nc_reclaim(e, 0, true));
     assert(src.pages.mapped() == 2 * src.pages.tile() && src.ready);
-    assert(!nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(!nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     assert(out == 0 && src.pos == n);
     uint32_t invalid = VOCAB;
-    assert(nc_part(e, 0, &invalid, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 0, &invalid, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1, 1));
     assert(!nc_checkpoints(e, 0, saved, SNAPSHOTS));
     assert(src.ready && src.pages.mapped() == 2 * src.pages.tile());
 #ifdef NANO_PAGE_TEST
     src.pages.fail_unmap_at = 34;
-    assert(nc_part(e, 0, ids, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 0, ids, 1, 0, 0, 0, nullptr, &out, 0, 0, VOCAB, 1, 1));
     assert(!src.ready && nc_checkpoints(e, 0, saved, SNAPSHOTS));
     assert(nc_clone_prefix(e, 0, 1, n, n));
     // Even stale native metadata must not permit reading a partial mapping.
@@ -139,7 +143,7 @@ int main() {
     assert(!nc_reclaim(e, 0, false));
     assert(!src.pages.mapped() && !src.ready && src.data == old);
     assert(nc_clone_prefix(e, 0, 1, n, n));
-    assert(nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1));
+    assert(nc_part(e, 0, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     assert(!reserve(src, 1, 0) && src.data == old);
     assert(nc_paged_bytes() == cache_bytes(src.pages.tile() + dst.pages.tile()));
     assert(!reserve(dst, 2 * dst.pages.tile(), 0));

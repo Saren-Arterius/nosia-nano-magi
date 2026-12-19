@@ -10,6 +10,12 @@
 - Test CUDA mapping recovery, prefix copies and the final address without
   weights. Add isolated full-model comparisons and phase memory sampling.
   The 1M profile still needs hardware and quality qualification.
+- Carry over the optional GB10 projection, fusion and first-window prefill
+  paths. Preserve the original checkpoint positions, including checkpoints
+  inside a 4,096-token block. Keep all three options disabled by default.
+- Validate the acceleration metrics for each candidate revision. Recheck
+  SDK streaming and request limits with the Rust HTTP handler and simulated
+  model outputs on all three profiles.
 
 ## 7.9.0 — Endurance candidate
 

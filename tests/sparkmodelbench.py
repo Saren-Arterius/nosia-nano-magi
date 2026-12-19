@@ -30,6 +30,7 @@ PIPELINE_ONLY = {
     "0159ac4a9a39f047a7b70df23ca83255ded9a108",
     "23f755fa0634b5f70d0e5a3605e5de101f64d708",
 }
+PROJECTIONS_ONLY = "7c0dcb8e5dd9781e5803a1c2836bbaab3a6d5941"
 PROFILES = {"standard": (270336, 8), "long": (524288, 4)}
 SUITE = "ecc51d7b4747dceda20e0b0f235ba353f9bf9359"
 PINS = {
@@ -1163,22 +1164,27 @@ def check_observation(snapshot, meta):
         "fast_top_k",
         "native_expert",
     }
-    # The original paging build and its accelerated successor both say 8.0.0.
-    # Only the former can use the original six-switch metrics format.
-    legacy = meta["version"].startswith("Nosia Nano 7.") or (
-        meta["version"] == "Nosia Nano 8.0.0" and meta["commit"] == PAGING_ONLY
-    )
-    pipeline = {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"}
-    projected = {"gb10_fusion", "gb10_projections"}
-    older = legacy or (
-        meta["version"] == "Nosia Nano 8.0.0" and meta["commit"] in PIPELINE_ONLY
-    )
-    if not legacy or any(
-        f"nosia_{name}_enabled" in stats for name in pipeline | projected
-    ):
-        switches.update(pipeline)
-    if not older or any(f"nosia_{name}_enabled" in stats for name in projected):
-        switches.update(projected)
+    # Several builds share version 8.0.0. A newer metric also requires all
+    # preceding groups, even if the build reports an older revision.
+    groups = [
+        {"sparse_draft", "gb10_kernels", "shared_int4", "gb10_pipeline"},
+        {"gb10_fusion", "gb10_projections"},
+        {"gb10_first_pair"},
+    ]
+    revision = meta["commit"] if meta["version"] == "Nosia Nano 8.0.0" else None
+    if meta["version"].startswith("Nosia Nano 7.") or revision == PAGING_ONLY:
+        required = 0
+    elif revision in PIPELINE_ONLY:
+        required = 1
+    elif revision == PROJECTIONS_ONLY:
+        required = 2
+    else:
+        required = len(groups)
+    for level, group in enumerate(groups, 1):
+        if any(f"nosia_{name}_enabled" in stats for name in group):
+            required = max(required, level)
+    for group in groups[:required]:
+        switches.update(group)
     require(
         all(f"nosia_{name}_enabled" in stats for name in switches),
         "missing acceleration switch",

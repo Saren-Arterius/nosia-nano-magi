@@ -130,6 +130,49 @@ At four clients, mask preparation took 298.9 µs serially and 424.4 µs with
 thread startup included. These timings cover only the CPU components. All
 experimental optimizations remain disabled by default.
 
+### 7.4 GB10 results
+
+These are measurements of three isolated 7.4 configurations on one GB10 with the
+512K × 4 profile, FP4 and MTP. The reference was 7.3.0 (`294652c`). The
+two figures in each cell are medians of five cold requests each, in tokens/s. The first two
+rows count prompt tokens over server prefill time. The remaining rows
+count intervals between generated tokens, excluding the first token.
+
+| Workload | 7.3.0 | Projected sparse | Joined | Joined sparse |
+|---|---:|---:|---:|---:|
+| 4K prefill | 4899.34 / 4898.69 | 5094.03 / 5096.46 | 5722.93 / 5718.82 | 5691.22 / 5672.47 |
+| 32K prefill | 4773.42 / 4762.66 | 5026.82 / 5053.28 | 5091.43 / 5075.11 | 5067.79 / 5051.30 |
+| Ordinary decode | 76.62 / 76.02 | 80.83 / 81.31 | 80.88 / 81.25 | 80.61 / 80.65 |
+| Code | 79.96 / 79.75 | 85.85 / 86.23 | 85.11 / 85.24 | 84.83 / 85.85 |
+| Prose | 71.22 / 71.14 | 75.68 / 75.81 | 75.16 / 75.06 | 75.46 / 75.39 |
+| Strict JSON | 52.94 / 53.73 | 87.06 / 86.41 | 84.34 / 84.62 | 85.61 / 86.24 |
+
+`throughput-projected-sparse` used `c7a9731`. `throughput-joined` and
+`throughput-joined-sparse` used `79afbd3`. Each passed the two-series
+thresholds against 7.3. The reference and candidates ran in separate
+windows; thermals and background load can affect small differences.
+On the joined build, 60 direct continuations across five inputs matched
+the target IDs, all 262,144 FP32 prefill logits and MTP counts. Prefix
+copies and replay at 2,048 and 26,624 tokens retained exact logits.
+The 7.8 client completed 30/30 tasks on each sparse server in this table.
+
+**Concurrency cost.** With the same `79afbd3` sparse image, toggling only
+`NANO_GB10_FIRST_PAIR` changed how long a second request waited. A 46-token
+code prompt arrived about 7 ms into a 4,096-token prompt. Both requested
+one token. The server reported one active job and one queued job before
+the first block finished. After one warmup, two series of five pairs gave
+the following median HTTP durations, including transport:
+
+| Request | Original windows | Joined first block |
+|---|---:|---:|
+| 4,096 tokens | 897.19 / 898.03 ms | 721.59 / 723.45 ms |
+| 46 tokens | 461.29 / 463.65 ms | 808.56 / 811.35 ms |
+
+The short request took an extra 347.27 / 347.70 ms. Leave grouping off
+when interactive latency takes priority. A job that arrives during a
+running CUDA block cannot interrupt it. Results above do not establish
+throughput or retrieval accuracy for the experimental 1M profile.
+
 ## 7.2.2 — Filtered sampling
 
 On 18 December 2026, the Docker 512K × 4 service ran on one DGX Spark GB10

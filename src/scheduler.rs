@@ -28,6 +28,16 @@ pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
         (start + BLOCK).min(length)
     }
 }
+// Joining the dense first window saves one pass over expert weights when
+// the aligned part has an even number of windows. Keep scored prompts on
+// their original GEMM shapes, and leave the final partial window alone.
+pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, scores: bool) -> usize {
+    if start == 0 && join && !scores && length >= 2 * BLOCK && (length / BLOCK).is_multiple_of(2) {
+        2 * BLOCK
+    } else {
+        prefill_end(start, length)
+    }
+}
 // Paired verification can emit two tokens per slot. Admit waiting prompts
 // sooner while allowing every running stream to make progress between blocks.
 const DECODE_STEPS: usize = 2;
@@ -564,7 +574,7 @@ trait Model {
         drafts: &[SparseDraft],
     ) -> Result<Vec<Staged>>;
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
-    fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
+    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>>;
     fn select(
         &mut self,
         state: &mut Generation,
@@ -608,18 +618,18 @@ impl Model for Engine {
         state.select(self, row, original)
     }
 
-    fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>> {
+    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>> {
         let req = &active.job.request;
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
         }
-        self.prefill_part(
+        self.prefill_segment(
             slot,
             &req.prompt.ids,
             req.generation
                 .as_deref()
                 .map_or(req.decoding, |g| g.target(req.decoding)),
-            active.start,
+            active.start..end,
             active.resume(),
             &mut active.scores,
         )
@@ -867,9 +877,14 @@ impl Scheduler {
             self.release(slot);
             return;
         }
-        let end = prefill_end(a.start, a.job.request.prompt.ids.len());
+        let end = prefill_boundary(
+            a.start,
+            a.job.request.prompt.ids.len(),
+            self.tuning.gb10_first_pair,
+            !a.scores.is_empty(),
+        );
         let started = Instant::now();
-        let result = model.prefill(slot, a).and_then(|first| {
+        let result = model.prefill(slot, a, end).and_then(|first| {
             a.job.ticket.block(end - a.start, started.elapsed());
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
@@ -1891,7 +1906,7 @@ mod tests {
             Ok((original + 1 + row as u32, None))
         }
 
-        fn prefill(&mut self, slot: usize, a: &mut Active) -> Result<Option<u32>> {
+        fn prefill(&mut self, slot: usize, a: &mut Active, end: usize) -> Result<Option<u32>> {
             self.prefills
                 .push((slot, a.start, a.resume(), a.scores.len()));
             let ids = &a.job.request.prompt.ids;
@@ -1906,7 +1921,7 @@ mod tests {
                 crate::engine::plan_checkpoints(&mut self.saved[slot], a.start, ids.len());
             }
             ensure!(!self.fail_prefill, "prefill failed");
-            Ok((prefill_end(a.start, ids.len()) == ids.len()).then_some(ids[0]))
+            Ok((end == ids.len()).then_some(ids[0]))
         }
 
         fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
@@ -2562,6 +2577,82 @@ mod tests {
             run(&mut scheduler, &mut model, request(7, hit - 1, 1)),
             99 * BLOCK
         );
+    }
+
+    #[test]
+    fn scheduler_passes_the_same_prefill_boundary_to_the_model() -> Result<()> {
+        let (queue, rx) = queue();
+        let mut scheduler = Scheduler::new(1);
+        scheduler.tuning.gb10_first_pair = true;
+        let mut model = Mock::default();
+        for (len, score, starts, cached) in [
+            (4096, false, &[0][..], 0),
+            (4096, false, &[2048], 2048),
+            (4096, true, &[0, 2048], 0),
+            (8193, false, &[0, 4096, 8192], 0),
+            (6145, false, &[0, 2048, 6144], 0),
+        ] {
+            let mut req = request(if len == 4096 { 7 } else { len as u32 }, len, 1);
+            req.score = score;
+            if cached != 0 {
+                Arc::make_mut(&mut req.prompt.ids)[cached] = 8;
+            }
+            model.prefills.clear();
+            let output = queue.submit(req)?;
+            for _ in starts {
+                scheduler.step(&mut model, &rx);
+            }
+            let chunk = output.rx.try_recv()??;
+            assert!(chunk.finished);
+            assert_eq!(chunk.cached_tokens, cached);
+            assert_eq!(chunk.scores.len(), if score { len } else { 0 });
+            assert_eq!(
+                model.prefills.iter().map(|p| p.1).collect::<Vec<_>>(),
+                starts
+            );
+        }
+        for (len, expected) in [(4096, 2048), (32768, 26624)] {
+            let mut saved = Checkpoints::default();
+            crate::engine::plan_checkpoints(&mut saved, 0, len);
+            assert_eq!(saved.into_iter().filter(|x| *x < len).max(), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_pair_preserves_all_planned_checkpoints_and_tails() {
+        for blocks in 0..crate::CONTEXT / BLOCK {
+            for tail in [0, 1, BLOCK - 1] {
+                let len = blocks * BLOCK + tail;
+                if len == 0 {
+                    continue;
+                }
+                let regular = prefill_end(0, len);
+                assert_eq!(prefill_boundary(0, len, false, false), regular);
+                assert_eq!(prefill_boundary(0, len, true, true), regular);
+                let paired = blocks > 0 && blocks.is_multiple_of(2);
+                let first = prefill_boundary(0, len, true, false);
+                assert_eq!(first, if paired { 2 * BLOCK } else { regular });
+                let mut saved = Checkpoints::default();
+                crate::engine::plan_checkpoints(&mut saved, 0, len);
+                let mut calls = 0;
+                let mut pos = 0;
+                while pos < len {
+                    let end = prefill_boundary(pos, len, true, false);
+                    assert!(end > pos && end <= len && end - pos <= 2 * BLOCK);
+                    if pos > 0 {
+                        assert_eq!(end, prefill_end(pos, len));
+                    }
+                    for at in saved.iter().filter(|&&at| pos < at && at < end) {
+                        assert!(paired && *at == pos + BLOCK && end == pos + 2 * BLOCK);
+                    }
+                    calls += 1;
+                    pos = end;
+                }
+                assert_eq!(calls, blocks.div_ceil(2) + usize::from(tail != 0));
+                assert_eq!(prefill_boundary(len, len, true, false), len);
+            }
+        }
     }
 
     #[test]

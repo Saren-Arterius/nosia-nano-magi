@@ -45,7 +45,7 @@ constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs o
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
 enum class Filter { Off, Partial, Full };
-constexpr int GRAPH_SETS = 6; // dense/sparse attention × three filter paths
+constexpr int GRAPH_SETS = 9; // dense, compact sparse, full sparse × three filter paths
 static Filter filter_kind(sampling::Options opt, bool partial) {
     if (!opt.filtered())
         return Filter::Off;
@@ -331,7 +331,10 @@ struct Engine {
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
-    int graph_set() const { return int(dense_only) + 2 * int(filter); }
+    int key_limit = CONTEXT;
+    int graph_set() const {
+        return (dense_only ? 0 : key_limit == dsa::compact ? 1 : 2) + 3 * int(filter);
+    }
     void *scratch = nullptr;
     GdpStream gdp;
     cublasHandle_t handle = nullptr;
@@ -350,7 +353,7 @@ struct Engine {
     Layer layer[74];
     uint64_t top[9];
     int position = 0;
-    void bind(Session &seq, bool short_prefix = false) {
+    void bind(Session &seq, int limit = CONTEXT) {
 #ifdef NANO_PAGED_CONTEXT
         bound = &seq;
 #endif
@@ -359,7 +362,8 @@ struct Engine {
         keys = seq.keys();
         capacity = seq.capacity;
         position = seq.pos;
-        dense_only = short_prefix;
+        key_limit = limit;
+        dense_only = limit == WINDOW;
         filter = seq.filter;
         graph = seq.graphs[graph_set()];
     }
@@ -550,7 +554,7 @@ struct Engine {
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
         select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position, index,
-                   lanes, slot);
+                   lanes, slot, false, key_limit);
     }
 
     cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
@@ -2080,7 +2084,8 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (!n || n > e->session_limit || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
-    bool used[SLOTS]{}, dense = true;
+    bool used[SLOTS]{};
+    int end = 0;
     Filter filter = Filter::Off;
     bool paired = (n > 1 || staged) && n <= size_t(e->pair_limit) &&
                   *std::min_element(remaining, remaining + n) >= 2;
@@ -2104,7 +2109,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         int width = paired ? 2 : n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : 1;
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
-        dense &= seq.pos + width <= WINDOW;
+        end = std::max(end, seq.pos + width);
         filter = std::max(filter, seq.filter);
         int row = paired ? i * 2 : i;
         step.lanes[row] = seq.lane();
@@ -2114,11 +2119,14 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             step.lanes[row + 1].position++;
         }
     }
+    // Include all provisional rows, even if a draft will later be rejected.
+    // Slot zero can supply scratch without being one of the active lanes.
+    int limit = dsa::decode_limit(end);
     e->mode = Mtp;
     std::fill_n(count, n, 1);
     if (n == 1 && !staged) {
         auto &seq = e->sessions[slots[0]];
-        e->bind(seq, dense);
+        e->bind(seq, limit);
         if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
             if (auto *err = solo_graphs(e, 1))
                 return err;
@@ -2142,7 +2150,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (paired) {
         for (size_t i = 0; i < n; ++i) {
             auto &seq = e->sessions[slots[i]];
-            e->bind(seq, dense);
+            e->bind(seq, limit);
             bool sparse = drafts && drafts[i].count;
             int graph = sparse ? SPARSE_DRAFT_GRAPH : DRAFT_GRAPH;
             if (!e->graph[graph])
@@ -2162,7 +2170,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     }
     // The primary workspace supplies scratch buffers, never the positions,
     // state, history, causal cache or EOS policy for other rows.
-    e->bind(e->sessions[0], dense);
+    e->bind(e->sessions[0], limit);
     // Slot zero provides scratch, but it may not participate in this batch.
     e->filter = filter;
     int key = (staged ? DEFERRED : paired ? SLOTS : 0) + int(n);

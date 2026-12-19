@@ -944,8 +944,14 @@ latency takes priority.
 corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
 measure the scorer and mixer together. The new path uses the original
 FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
-It reuses the same dense and mixed graph sets, with live positions read
-on the GPU. Prompt attention and DSA selection are unchanged.
+Both decode paths read live positions on the GPU. The server chooses a
+graph using the longest active prefix including provisional MTP rows.
+Through 2048 tokens it uses dense attention. From 2049 through 16384 it
+scores a bounded key grid and uses eight histogram partitions for DSA.
+Longer batches use the full context grid and 32 partitions. Each graph
+still selects the same 2048 keys per sparse row with the same tie order.
+The extra graph set is captured on demand and shares the existing DSA
+scratch space. `target/test_select --bench` times both sparse grids.
 The [GB10 results](BENCHMARK.md#74-gb10-results) use the 512K test server.
 For the paged build, [the boundary check](BENCHMARK.md#80-experimental-context)
 compares both attention paths after remapping the last cache pages. It

@@ -287,6 +287,7 @@ struct Engine {
     int pair_limit = 4;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
+    int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
     int graph_set() const { return int(dense_only) + 2 * int(filter); }
@@ -628,11 +629,8 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            // Interleave W1 at 256 output rows to improve reuse across groups.
-            grouped_fp4<false><<<dim3(4, group_limit(n), 16), 128>>>(
-                base + w[15], base + w[16], prompt->low, g, bytes, 4096, 768);
-            grouped_fp4<true><<<dim3(12, group_limit(n)), 128>>>(base + w[17], base + w[18], bytes,
-                                                                 g, prompt->result, 768, 4096);
+            prefill_trial::project(group_trial, n, base + w[15], base + w[16], base + w[17],
+                                   base + w[18], prompt->low, g, bytes, prompt->result);
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
@@ -1026,6 +1024,23 @@ static void release_graphs(Session &seq) {
             }
 }
 extern "C" int nc_variant(Engine *e) { return e->variant; }
+// Test-only settings between cold prompts. The prefill kernels are not
+// captured in the verifier graphs and have no persistent layout changes.
+extern "C" const char *nc_group_trial(Engine *e, int v) {
+    if (e->pending || v < 0 || size_t(v) >= std::size(prefill_trial::grid) ||
+        prefill_trial::width(v) != 16)
+        return "invalid prefill grid";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->group_trial = v;
+    return nullptr;
+}
+extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count) {
+    const auto &seq = e->sessions[0];
+    if (e->pending || !seq.ready || e->s != seq.ws || seq.pos != seq.exact || count != VOCAB)
+        return "unavailable prefill logits";
+    TRY(cudaMemcpy(out, seq.ws->logits, VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+    return nullptr;
+}
 // Offline comparison only, between complete, cold sets of requests.
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert) {

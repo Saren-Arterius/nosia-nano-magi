@@ -127,6 +127,118 @@ fn start(
     }
 }
 
+// Recreate the two cold prefill prompts from tests/performance.py. The log
+// checker hashes these IDs and compares them with the HTTP reference.
+fn tide_prompts(tok: &Tekken) -> Result<[Vec<u32>; 2]> {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for day in 1..=256 {
+        for (hour, wind) in [(0, "east"), (6, "south"), (12, "west"), (18, "north")] {
+            let height = 120 + (day * 13 + hour * 19) % 204;
+            let speed = 3 + (day + hour) % 23;
+            writeln!(
+                text,
+                "Day {day}, {hour:02}:00: The tide gauge at West Pier reads {height} cm. Wind from the {wind} at {speed} knots."
+            )?;
+        }
+    }
+    let mut filler = vec![];
+    tok.encode(&text, &mut filler)?;
+    let mut tail = vec![];
+    tok.encode(
+        "\nWrite a detailed explanation of the causes of tides.",
+        &mut tail,
+    )?;
+    tail.extend([4, 34, 35]);
+    Ok([4096, 32768].map(|size| {
+        let mut ids = vec![1, 3];
+        ids.extend(filler.iter().cycle().take(size - 2 - tail.len()));
+        ids.extend_from_slice(&tail);
+        assert_eq!(ids.len(), size);
+        ids
+    }))
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON for the offline prompt identity check"]
+fn grouped_prompt_ids() -> Result<()> {
+    let tok = Tekken::load(&PathBuf::from(std::env::var_os("TEKKEN_JSON").unwrap()))?;
+    for ids in tide_prompts(&tok)? {
+        eprintln!("tide {}", serde_json::to_string(&ids)?);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive GB10 access; loads the entire model"]
+fn gpu_grouped_prefill() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
+    let variant: i32 = std::env::var("NANO_GROUP_TRIAL")?.parse()?;
+    anyhow::ensure!(matches!(variant, 1 | 2 | 5..=9), "invalid prefill grid");
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let prompts = tide_prompts(&tok)?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 1)?;
+    assert!(engine.set_group_trial(10).is_err());
+    let mut baseline = [None, None];
+    for prompt in &prompts {
+        eprintln!("tide {}", serde_json::to_string(prompt)?);
+    }
+    let mut settings = [(0, false), (0, true), (variant, false), (variant, true)];
+    for series in 0..2 {
+        for run in 0..=5 {
+            for &(grid, fused) in &settings {
+                engine.set_trials(false, fused, false)?;
+                engine.set_group_trial(grid)?;
+                for (i, prompt) in prompts.iter().enumerate() {
+                    let begin = Instant::now();
+                    let first = start(&mut engine, 0, prompt, 0, 8)?;
+                    let elapsed = begin.elapsed().as_secs_f64();
+                    // Copy after stopping the clock, before the next decode
+                    // overwrites the scores. Compare the raw FP32 bits.
+                    let logits = engine.prefill_logits()?;
+                    assert!(logits.iter().all(|v| f32::from_bits(*v).is_finite()));
+                    let mut ids = vec![first];
+                    while ids.len() < 8 {
+                        let batch =
+                            engine.decode_batch(&[0], &[*ids.last().unwrap()], &[8 - ids.len()])?;
+                        ids.extend_from_slice(&batch[0]);
+                    }
+                    assert_eq!(ids.len(), 8);
+                    assert!(!ids.contains(&2));
+                    if let Some((saved, expected)) = &baseline[i] {
+                        assert!(
+                            saved == &logits,
+                            "prefill logits differ: grid={grid} fused={fused}"
+                        );
+                        assert_eq!(expected, &ids, "grid={grid} fused={fused}");
+                    } else {
+                        assert_eq!((grid, fused), (0, false));
+                        baseline[i] = Some((logits, ids.clone()));
+                    }
+                    let mut bytes = vec![];
+                    for &id in &ids {
+                        bytes.extend_from_slice(tok.piece(id)?);
+                    }
+                    eprintln!(
+                        "prefill {}",
+                        serde_json::json!({
+                            "series":series,"run":run,"variant":grid,"fused":fused,
+                            "prompt":prompt.len(),"seconds":elapsed,"ids":ids,
+                            "text":String::from_utf8(bytes)?
+                        })
+                    );
+                }
+            }
+        }
+        settings.reverse();
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "loads the full checkpoint on a GB10; run separately"]
 fn gpu_sessions() -> Result<()> {

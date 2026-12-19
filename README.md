@@ -580,6 +580,35 @@ unset `NANO_GRAMMAR_CACHE_MIB` and run `NANO_GRAMMAR_SOAK_SECONDS=60 cargo
 test --release --locked grammar_soak -- --ignored --nocapture`. This tests
 four concurrent parser clients and compares every mask with a fresh parser.
 
+The test-only MXFP4 prefill experiment uses the original grid, fixed
+dimensions with different W1 launch grids, contiguous expert intermediates
+and vectorized W2 writes. The server stays on the original grid. The
+standalone sweep compares every packed byte, scale and BF16 result. It
+rotates ten variants ten times for each length. For the full checkpoint,
+keep groups of 16 assignments and choose the variant with the largest
+minimum speedup across 2048 and 4096 rows. This choice is fixed before
+timing the full model. Use an isolated GB10 and the same 7.3.0 HTTP
+reference as `tests/performance.py`:
+
+```sh
+NANO_BENCH_GROUPS=1 target/test_grouped > grids.log
+python3 tests/grouped.py --grids grids.log > grids.json
+export NANO_GROUP_TRIAL=$(python3 -c 'import json; print(json.load(open("grids.json"))["selected"])')
+NANO_ISOLATED_GPU=1 cargo test --release --frozen --features long-context \
+  gpu_tests::gpu_grouped_prefill -- --ignored --exact --nocapture \
+  --test-threads=1 > prefill.log 2>&1
+python3 tests/grouped.py --grids grids.log --log prefill.log --reference baseline.json
+```
+
+Set `NANO_TEST_DIR` to the checkpoint directory first. The Rust test
+measures two series in opposite order: original, fused packing, grid
+alone and grid with fused packing. Each series starts with an untimed
+round and includes five timed repetitions. It checks all 262144 FP32
+logits of the first token bit for bit and eight continuation IDs against
+the original. Reading back logits and decoding are outside the timer.
+The Python report also verifies the prompt IDs and output text against
+the HTTP baseline. These engine-only runs do not qualify a server setting.
+
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
 all optimizations off, then restart with one option enabled. Use

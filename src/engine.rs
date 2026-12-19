@@ -104,6 +104,10 @@ unsafe extern "C" {
         fused_prefill: bool,
         native_expert: bool,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
+    #[cfg(test)]
+    fn nc_prefill_logits(handle: *mut c_void, out: *mut u32, count: usize) -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
@@ -276,6 +280,18 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn set_group_trial(&mut self, variant: i32) -> Result<()> {
+        unsafe { check(nc_group_trial(self.0, variant)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_logits(&mut self) -> Result<Vec<u32>> {
+        let mut bits = vec![0; 262144];
+        unsafe { check(nc_prefill_logits(self.0, bits.as_mut_ptr(), bits.len()))? };
+        Ok(bits)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_trials(
         &mut self,

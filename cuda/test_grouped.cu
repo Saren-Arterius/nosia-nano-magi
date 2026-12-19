@@ -62,37 +62,20 @@ struct Test {
         : bytes(size_t(experts) * 4096 * 768 / 2), w(allocate<uint8_t>(2 * bytes)),
           s(allocate<uint8_t>(bytes / 8)) {
         init<<<4096, 256>>>(w, s, int(2 * bytes), x, routes, CHUNK, experts);
+        assert(!cudaGetLastError());
         assert(!cudaDeviceSynchronize());
     }
-    template <bool Fast, int width, bool Linear = false, bool Vector = false>
-    void run(int n, uint8_t *y, int a) {
-        int tiles = group_limit(n, width);
-        group_routes<width><<<1, 512>>>(routes, groups, n);
-        grouped_fp4<false, Fast, width, Linear>
-            <<<dim3(a, tiles, 64 / a), 128>>>(w, s, x, groups, y, 4096, 768);
-        grouped_fp4<true, Fast, width, Linear, Vector><<<dim3(12, tiles), 128>>>(
-            w + bytes, s + bytes / 16, y, groups, reinterpret_cast<BF *>(y + n * up), 768, 4096);
-    }
-
-    static constexpr int variants = 10;
-    static constexpr int width[variants] = {16, 16, 16, 32, 32, 16, 16, 16, 16, 16};
-    static constexpr int grid[variants] = {4, 8, 16, 8, 16, 32, 64, 16, 16, 16};
-    static constexpr bool linear(int v) { return v == 7 || v == 9; }
-    static constexpr bool vector(int v) { return v == 8 || v == 9; }
+    static constexpr int variants = std::size(prefill_trial::grid);
 
     void launch(int n, uint8_t *y, int v) {
-        if (v == 0)
-            run<false, 16>(n, y, grid[v]);
-        else if (linear(v) && vector(v))
-            run<true, 16, true, true>(n, y, grid[v]);
-        else if (linear(v))
-            run<true, 16, true>(n, y, grid[v]);
-        else if (vector(v))
-            run<true, 16, false, true>(n, y, grid[v]);
-        else if (width[v] == 16)
-            run<true, 16>(n, y, grid[v]);
+        if (prefill_trial::width(v) == 16)
+            group_routes<16><<<1, 512>>>(routes, groups, n);
         else
-            run<true, 32>(n, y, grid[v]);
+            group_routes<32><<<1, 512>>>(routes, groups, n);
+        assert(!cudaGetLastError());
+        prefill_trial::project(v, n, w, s, w + bytes, s + bytes / 16, x, groups, y,
+                               reinterpret_cast<BF *>(y + n * up));
+        assert(!cudaGetLastError());
     }
 
     void compare(int n) {
@@ -102,13 +85,28 @@ struct Test {
         for (int v = 1; v < variants; v++) {
             assert(!cudaMemset(dst, 255, size));
             launch(n, dst, v);
-            assert(!cudaMemset(bad, 0, sizeof(int)));
-            mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
-                                    reinterpret_cast<unsigned *>(dst), size / 4, bad,
-                                    linear(v) ? groups : nullptr, n * 10);
-            int differs;
-            assert(!cudaMemcpy(&differs, bad, sizeof(int), cudaMemcpyDeviceToHost));
-            assert(!differs);
+            auto differs = [&]() {
+                assert(!cudaMemset(bad, 0, sizeof(int)));
+                mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
+                                        reinterpret_cast<unsigned *>(dst), size / 4, bad,
+                                        prefill_trial::linear(v) ? groups : nullptr, n * 10);
+                assert(!cudaGetLastError());
+                int result;
+                assert(!cudaMemcpy(&result, bad, sizeof(int), cudaMemcpyDeviceToHost));
+                return result;
+            };
+            assert(!differs());
+            if (n == 1) {
+                // Negative controls for both the reordered intermediate and the final output.
+                for (int offset : {up - 1, size - 1}) {
+                    uint8_t byte;
+                    assert(!cudaMemcpy(&byte, dst + offset, 1, cudaMemcpyDeviceToHost));
+                    assert(!cudaMemset(dst + offset, byte ^ 1, 1));
+                    assert(differs() == 1);
+                    assert(!cudaMemset(dst + offset, byte, 1));
+                }
+                assert(!differs());
+            }
         }
     }
 
@@ -148,8 +146,8 @@ int main() {
                     int v = (i + j) % Test::variants;
                     printf(
                         "rows=%d run=%d variant=%d width=%d grid=%d linear=%d vector=%d ms=%.4f\n",
-                        n, i, v, Test::width[v], Test::grid[v], Test::linear(v), Test::vector(v),
-                        t.time(n, v));
+                        n, i, v, prefill_trial::width(v), prefill_trial::grid[v],
+                        prefill_trial::linear(v), prefill_trial::vector(v), t.time(n, v));
                 }
     }
     puts("MXFP4 prefill: exact W1 bytes, scales and W2 outputs on full and partial tiles");

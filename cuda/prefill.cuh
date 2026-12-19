@@ -3,6 +3,7 @@
 #include "fp4.cuh"
 #include <cstddef>
 #include <cublas_v2.h>
+#include <iterator>
 #include <type_traits>
 
 // Consecutive complete windows can share the same expert weight reads.
@@ -472,6 +473,43 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
         }
     }
 }
+
+// The benchmark and the engine use the same dispatch. Keep the original
+// grid and runtime dimensions for variant zero. Width 32 is synthetic only.
+namespace prefill_trial {
+constexpr int grid[] = {4, 8, 16, 8, 16, 32, 64, 16, 16, 16};
+constexpr int width(int v) { return v == 3 || v == 4 ? 32 : 16; }
+constexpr bool linear(int v) { return v == 7 || v == 9; }
+constexpr bool vector(int v) { return v == 8 || v == 9; }
+
+inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
+                    const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid,
+                    BF *y) {
+    int a = grid[v], tiles = group_limit(n, width(v));
+    dim3 up(a, tiles, 64 / a), down(12, tiles);
+    auto pair = [&](auto fixed, auto count, auto ordered, auto packed) {
+        grouped_fp4<false, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value>
+            <<<up, 128>>>(w1, s1, x, groups, mid, 4096, 768);
+        grouped_fp4<true, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value,
+                    decltype(packed)::value><<<down, 128>>>(w2, s2, mid, groups, y, 768, 4096);
+    };
+    constexpr std::false_type off;
+    constexpr std::true_type on;
+    constexpr std::integral_constant<int, 16> normal;
+    if (!v)
+        pair(off, normal, off, off);
+    else if (width(v) == 32)
+        pair(on, std::integral_constant<int, 32>{}, off, off);
+    else if (linear(v) && vector(v))
+        pair(on, normal, on, on);
+    else if (linear(v))
+        pair(on, normal, on, off);
+    else if (vector(v))
+        pair(on, normal, off, on);
+    else
+        pair(on, normal, off, off);
+}
+} // namespace prefill_trial
 
 template <int N> struct alignas(16) Rows {
     // Residuals have already been rounded to BF16 by write_stream.

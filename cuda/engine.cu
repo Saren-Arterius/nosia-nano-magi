@@ -8,6 +8,9 @@
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
+#include "batched_bf16.cuh"
+#include "routing.cuh"
+#include "pack_lanes.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -287,6 +290,7 @@ struct Engine {
     int pair_limit = 4;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
+    bool gb10_kernels = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
@@ -535,6 +539,30 @@ struct Engine {
         }
     }
 
+    // The router and the 768-row projection read the same normalized shortcut.
+    // For eight rows, two four-input tiles cut register pressure on GB10.
+    template <int Batch, int Capacity>
+    void decode_route(const uint64_t *w, Rows<Capacity> *r, int *invalid, bool tuned) {
+        if (tuned) {
+            batched_bf16::launch<Batch, Batch == 8 ? 4 : Batch, false>(
+                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent);
+            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1);
+        } else {
+            matvec<true><<<dim3(64, Batch), 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
+            top10<<<Batch, 512>>>(r->router, scales(w[11]), r->route, invalid, Batch > 1);
+            matvec<<<dim3(96, Batch), 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
+        }
+    }
+
+    template <int Batch, int Capacity>
+    void decode_expand(const uint64_t *w, Rows<Capacity> *r, bool tuned) {
+        if (tuned)
+            batched_bf16::launch<Batch, Batch == 8 ? 4 : Batch, true>(weight(w[14]), nullptr,
+                                                                      r->latent, r->extra, nullptr);
+        else
+            matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
+    }
+
     void propose(int i) {
         auto *r = &s->row;
         auto *index = s->step.draft_position + i;
@@ -554,13 +582,11 @@ struct Engine {
         relu2<false><<<16, 256>>>(r->ff);
         dynamic_mx<<<4096 / 128, 128>>>(r->ff);
         compressed_mv(packed[73][5], r->ff, r->update, D, 4096);
-        matvec<true><<<64, 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
-        top10<<<1, 512>>>(r->router, scales(w[11]), r->route, &s->errors.draft);
-        matvec<<<96, 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
+        decode_route<1>(w, r, &s->errors.draft, gb10_kernels);
         expert_pair(w, r->route, r->latent, r->intermediate, r->bank, 1, true);
         combine<<<3, 256>>>(r->bank, r->route, r->latent);
         norm<768><<<1, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
-        matvec<<<D / 8, 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
+        decode_expand<1>(w, r, gb10_kernels);
         add_residual<<<D / 256, 256>>>(r->streams, r->update, r->extra);
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
 
@@ -616,7 +642,10 @@ struct Engine {
         auto *r = &prompt->rows;
         auto *g = &prompt->groups;
         gemm.project(weight(w[10]), r->router, 512, D, true, nullptr, prompt->shortcut);
-        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target);
+        if (gb10_kernels && fast && n >= 2048)
+            routing::launch(32, n, r->router, scales(w[11]), r->route, s->errors.target, false);
+        else
+            top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target);
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
@@ -789,18 +818,21 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     if (position)
-                        fast_attend(gemm, kv, dsa->selected);
+                        fast_attend(gemm, kv, dsa->selected, gb10_kernels);
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
-                    gemm.low_input = pack_fp4<4, true>(prompt->input, prompt->low, n, width);
+                    gemm.low_input =
+                        gb10_kernels && n >= 2048
+                            ? packing::launch<2, true, false>(prompt->input, prompt->low, n, width)
+                            : pack_fp4<4, true>(prompt->input, prompt->low, n, width);
                 } else {
                     if constexpr (block)
                         attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,
                                                           dsa->selected);
                     else
-                        decode_attention(r->q, kv, r->mixed, prompt->scores, n, position + 1,
-                                         index, dsa->selected, lanes, l.slot);
+                        decode_attention(r->q, kv, r->mixed, prompt->scores, n, position + 1, index,
+                                         dsa->selected, lanes, l.slot);
                     input(r->mixed, 4096, true);
                 }
                 project(7, r->update, D);
@@ -811,7 +843,10 @@ struct Engine {
                     width = hidden;
                     if (fast)
                         gemm.low_input =
-                            pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
+                            gb10_kernels && n >= 2048
+                                ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
+                                                                 hidden)
+                                : pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
                     else
                         prompt_activation<<<n * hidden / 128, 128>>>(prompt->result, prompt->input);
                     project(5, r->update, D);
@@ -827,21 +862,17 @@ struct Engine {
                             prompt_experts(gemm, w, fast);
                         norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
                         width = 768;
+                        project(14, r->extra, D);
                     } else {
-                        input(r->shortcut, D);
-                        project(10, r->router, 512, true);
-                        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target,
-                                          Batch > 1);
-                        project(12, r->latent, 768);
+                        decode_route<Batch>(w, r, s->errors.target, gb10_kernels && compressed);
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
                         expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
                         combine<<<dim3(3, n), 256>>>(r->bank, r->route, r->latent);
                         norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
-                        input(r->latent, 768);
+                        decode_expand<Batch>(w, r, gb10_kernels && compressed);
                     }
-                    project(14, r->extra, D);
                 }
             }
             if (gemm.status != CUBLAS_STATUS_SUCCESS)
@@ -885,7 +916,8 @@ struct Engine {
 extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
-                               bool fast_top_k, bool fused_prefill, bool native_expert) {
+                               bool fast_top_k, bool fused_prefill, bool native_expert,
+                               bool gb10_kernels) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -901,6 +933,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
     e->native_expert = native_expert;
+    e->gb10_kernels = gb10_kernels;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1043,15 +1076,17 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 }
 // Offline comparison only, between complete, cold sets of requests.
 extern "C" const char *nc_configure(Engine *e, int variant);
-extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert) {
+extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
+                                 bool gb10_kernels) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
-    if (e->native_expert != native_expert) {
+    if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels) {
         // Expert kernels are captured in both verifier and draft graphs.
         e->native_expert = native_expert;
+        e->gb10_kernels = gb10_kernels;
         return nc_configure(e, e->variant);
     }
     return nullptr;

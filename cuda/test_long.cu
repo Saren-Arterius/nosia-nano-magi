@@ -62,6 +62,16 @@ int main() {
     }
     printf("Sparse attention vs cuBLAS: max error %g\n", worst);
     assert(worst <= .001f);
+    // Both paths must agree exactly including the 65th row, which starts a new tile.
+    size_t bytes = sizeof(BF) * 4096 * n;
+    assert(cudaMemcpy(ref, p->input, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess);
+    assert(cudaMemset(p->input, 0xff, bytes) == cudaSuccess);
+    assert(cudaMemset(p->rows.mixed, 0xff, 4096 * n * sizeof(float)) == cudaSuccess);
+    fast_attend(g, compact, indices, true);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(g.status == CUBLAS_STATUS_SUCCESS);
+    assert(!memcmp(ref, p->input, bytes));
+    puts("Sparse attention: 65 rows identical with double buffering");
     cudaFree(ref);
     cudaFree(compact);
     auto logit = allocate<float>(n * VOCAB);

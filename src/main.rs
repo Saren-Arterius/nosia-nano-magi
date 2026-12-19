@@ -40,6 +40,7 @@ struct Tuning {
     fast_top_k: bool,
     fused_prefill: bool,
     native_expert: bool,
+    gb10_kernels: bool,
     parallel: bool,
     last_only: bool,
     grammar_cache_mib: usize,
@@ -69,6 +70,7 @@ impl Tuning {
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
+            gb10_kernels: flag("NANO_GB10_KERNELS")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             last_only: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => false,
@@ -547,6 +549,19 @@ mod tests {
         }
         assert_eq!(reply.text, "é");
     }
+    #[test]
+    fn gb10_kernels_are_explicit_and_independent() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_KERNELS").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let changed = parse("1")?;
+        assert!(changed.gb10_kernels);
+        assert!(!changed.native_expert && !changed.fused_prefill && !changed.pairs);
+        Ok(())
+    }
+
     #[test]
     fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
         assert_eq!(Tuning::parse(|_| None)?, Tuning::default());

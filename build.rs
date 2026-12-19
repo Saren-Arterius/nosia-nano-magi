@@ -19,6 +19,10 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/long.cuh");
     println!("cargo:rerun-if-changed=cuda/select.cuh");
     println!("cargo:rerun-if-changed=cuda/sparse.cuh");
+    println!("cargo:rerun-if-changed=cuda/batched_bf16.cuh");
+    println!("cargo:rerun-if-changed=cuda/routing.cuh");
+    println!("cargo:rerun-if-changed=cuda/pack_lanes.cuh");
+    println!("cargo:rerun-if-changed=cuda/prefill_pv.cuh");
     let mut nvcc = Command::new(cuda.join("bin/nvcc"));
     if cfg!(feature = "long-context") {
         nvcc.arg("-DNANO_LONG_CONTEXT");

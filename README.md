@@ -362,6 +362,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
+| `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -609,12 +610,38 @@ the original. Reading back logits and decoding are outside the timer.
 The Python report also verifies the prompt IDs and output text against
 the HTTP baseline. These engine-only runs do not qualify a server setting.
 
+The GB10 kernel trial keeps the weight formats, score precision, reduction
+order and original launch paths. In FP4 prefill it assigns a warp to each
+router row and two or four threads per 16 activation values for attention
+or FFN packing, respectively, starting at 2048 rows. Sparse attention uses
+four warps and alternates the shared value tiles. During compressed decode,
+one warp reads a BF16 weight row for all inputs (two groups of four for a
+batch of eight). Router selection uses 512 threads, including in the draft.
+
+To compare the direct engine with the pinned HTTP reference on the same
+isolated 512K test system, set `NANO_TEST_DIR`, then run:
+
+```sh
+NANO_ISOLATED_GPU=1 NANO_GB10_REFERENCE=baseline.json \
+  cargo test --release --frozen --features long-context \
+  scheduler::gpu_tests::constrained_ids_match_single_step \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+This checks the two prefill prompts and the three text prompts in five
+configurations (reference, kernels, combined, gb10, back to reference).
+All 262144 first-token logits must match bit for bit. It also checks each
+continuation ID, the original text, proposed and accepted counts, and
+constrained outputs with and without prefix reuse. Without the reference
+file the test only runs the constrained and mixed batches.
+
 For HTTP comparisons use an idle loopback server and the test environment
 above. Run `python3 tests/agents.py --mode reference --output ref.json` with
 all optimizations off, then restart with one option enabled. Use
 `--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k`,
 `native-expert` or `fused-prefill` and a new output file. `combined`
-enables these options together except for parallel masks.
+enables these options together except for parallel masks. `kernels` sets
+only `NANO_GB10_KERNELS=1`. `gb10` adds that switch to `combined`.
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

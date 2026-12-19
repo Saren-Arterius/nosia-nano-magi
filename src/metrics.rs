@@ -173,6 +173,11 @@ impl Metrics {
             "nosia_native_expert_enabled",
             u8::from(settings.native_expert)
         );
+        metric!(
+            gauge,
+            "nosia_gb10_kernels_enabled",
+            u8::from(settings.gb10_kernels)
+        );
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);
@@ -372,6 +377,7 @@ mod tests {
             }
         }
         assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
+        assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
         assert!(text.contains("nosia_prefix_snapshot_bytes_per_session "));
     }
 

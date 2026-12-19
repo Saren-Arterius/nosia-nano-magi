@@ -12,15 +12,8 @@ from urllib.parse import urlparse
 
 from advanced import CHAT, CHAT_BODY, EXPECTED, FORMAT, SCHEMA
 from nano_http import BASE, send
+from performance import VARIANTS, verify_switches
 
-FLAGS = {
-    "partial": "nosia_partial_top_k_enabled",
-    "parallel": "nosia_parallel_masks_enabled",
-    "pairs": "nosia_constrained_mtp_enabled",
-    "fast-top-k": "nosia_fast_top_k_enabled",
-    "fused-prefill": "nosia_fused_prefill_enabled",
-    "native-expert": "nosia_native_expert_enabled",
-}
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
     "mask": "nosia_grammar_mask_seconds",
@@ -109,14 +102,24 @@ def sample(job):
     }
 
 
+def check_settings(mode, values):
+    variant = "default" if mode == "reference" else mode
+    settings = {}
+    for key, value in values.items():
+        if key.startswith("nosia_") and (
+            key.endswith("_enabled") or key == "nosia_grammar_cache_mib"
+        ):
+            assert value == int(value)
+            settings[key] = int(value)
+    verify_switches("Nosia Nano 7.4.0", settings, variant)
+    return settings
+
+
 def run(mode, repeats):
     assert urlparse(BASE).hostname in ("127.0.0.1", "localhost", "::1")
     initial = metrics()
-    cached = mode in {"cache", "combined"}
-    assert initial["nosia_grammar_cache_mib"] == (32 if cached else 0)
-    for key, name in FLAGS.items():
-        enabled = mode == key or (mode == "combined" and key != "parallel")
-        assert initial[name] == enabled, f"unexpected {key} setting"
+    settings = check_settings(mode, initial)
+    cached = settings["nosia_grammar_cache_mib"] > 0
     assert initial["nosia_sessions"] >= 4
     cases = {}
     reports = {}
@@ -139,6 +142,9 @@ def run(mode, repeats):
                     row["elapsed"] = elapsed
                 runs.append(batch)
             after = metrics()
+            assert (
+                check_settings(mode, before) == check_settings(mode, after) == settings
+            )
             delta = {key: after[key] - before[key] for key in before}
             total = width * repeats
             assert delta['nosia_requests_total{outcome="completed"}'] == total
@@ -153,7 +159,7 @@ def run(mode, repeats):
                 assert delta["nosia_grammar_cache_hits_total"] == 0
             proposed = int(delta["vllm:spec_decode_num_draft_tokens_total"])
             accepted = int(delta["vllm:spec_decode_num_accepted_tokens_total"])
-            assert (proposed > 0) == (mode in {"pairs", "combined"})
+            assert (proposed > 0) == bool(settings["nosia_constrained_mtp_enabled"])
             times = {
                 name: {
                     "ms": delta[key + "_sum"] * 1000,
@@ -211,6 +217,19 @@ def compare(reference, candidate):
 
 
 def self_test():
+    from performance import REQUIRED
+
+    for mode in ("kernels", "gb10", "combined"):
+        trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
+        assert check_settings(mode, trial) == trial
+        flag = "nosia_gb10_kernels_enabled"
+        for value in (1 - trial.get(flag, 0), 0.5):
+            try:
+                check_settings(mode, {**trial, flag: value})
+            except (ValueError, AssertionError):
+                continue
+            raise AssertionError("incorrect kernel mode accepted")
+
     def frame(delta, reason=None):
         data = {"choices": [{"delta": delta, "finish_reason": reason}]}
         return b"data: " + json.dumps(data).encode()
@@ -258,7 +277,9 @@ if __name__ == "__main__":
     group.add_argument(
         "--compare", nargs=2, type=Path, metavar=("REFERENCE", "CANDIDATE")
     )
-    group.add_argument("--mode", choices=["reference", "cache", "combined", *FLAGS])
+    group.add_argument(
+        "--mode", choices=["reference", *sorted(VARIANTS.keys() - {"default"})]
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repeats", type=int, default=7)
     args = parser.parse_args()

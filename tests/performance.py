@@ -177,6 +177,9 @@ VARIANTS["combined"] = {
     for key, value in flags.items()
 }
 REQUIRED = set().union(*VARIANTS.values())
+# Seven original switches remain sufficient for historical protocol 2 runs.
+VARIANTS["kernels"] = {"nosia_gb10_kernels_enabled": 1}
+VARIANTS["gb10"] = {**VARIANTS["combined"], **VARIANTS["kernels"]}
 
 
 def verify_switches(version, switches, variant):
@@ -536,7 +539,9 @@ def validate(report, salts):
             )
             salts.add(salt)
             rates = validate_row(name, specs[name], row)
-            speculative = name != "schema" or report["variant"] in {"pairs", "combined"}
+            speculative = name != "schema" or bool(
+                report["switches"].get("nosia_constrained_mtp_enabled")
+            )
             require(
                 (row["metrics"]["proposed"] > 0) == speculative,
                 f"{name}: unexpected MTP activity",
@@ -837,6 +842,21 @@ def self_test():
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=6, accepted=3)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
+    for mode, control in (("kernels", new), ("gb10", declared)):
+        candidate = deepcopy(control)
+        candidate["variant"] = mode
+        if mode == "gb10":
+            candidate["switches"].update(VARIANTS["combined"])
+        flag = "nosia_gb10_kernels_enabled"
+        candidate["switches"][flag] = 1
+        test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
+        for changed in (0, 32, True, None):
+            candidate["switches"][flag] = changed
+            with test.assertRaises(ValueError):
+                compare(ref, candidate, variant=mode)
+        del candidate["switches"][flag]
+        with test.assertRaises(ValueError):
+            compare(ref, candidate, variant=mode)
     for mode in ("native-expert", "combined"):
         candidate = deepcopy(declared if mode == "combined" else new)
         candidate["variant"] = mode

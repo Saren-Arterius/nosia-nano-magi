@@ -169,6 +169,99 @@ fn grouped_prompt_ids() -> Result<()> {
     Ok(())
 }
 
+// A single checkpoint load covers the two prefill lengths, all three ordinary
+// sampling workloads, and a final return to the original graph set.
+pub(crate) fn compare_gb10(
+    engine: &mut Engine,
+    tok: &Tekken,
+    reference: &serde_json::Value,
+) -> Result<()> {
+    let mut cases = vec![];
+    for (name, ids) in ["prefill_4k", "prefill_32k"]
+        .into_iter()
+        .zip(tide_prompts(tok)?)
+    {
+        cases.push((name, ids, Decoding::greedy(8)));
+    }
+    for (i, name) in ["decode", "code", "prose"].into_iter().enumerate() {
+        let spec = &reference["settings"]["workloads"][name];
+        let text = spec["options"]["messages"][0]["content"].as_str().unwrap();
+        let mut ids = tok.chat(text)?;
+        ids.extend([34, 35]);
+        let mut options = Decoding::new(
+            Some(0.7),
+            Some(742 + i as i64),
+            (i > 0).then_some(40),
+            (i > 0).then_some(0.9),
+        )?;
+        options.min_tokens = 128;
+        cases.push((name, ids, options));
+    }
+    let mut baseline = vec![None; cases.len()];
+    for (setting, combined, kernels) in [
+        ("default", false, false),
+        ("kernels", false, true),
+        ("combined", true, false),
+        ("gb10", true, true),
+        ("restored", false, false),
+    ] {
+        engine.set_trials(combined, combined, combined, kernels)?;
+        for (i, (name, prompt, options)) in cases.iter().enumerate() {
+            let control = &reference["warmup"][name];
+            assert_eq!(control["usage"]["prompt_tokens"], prompt.len());
+            let mut offset = 0;
+            let first = loop {
+                if let Some(id) =
+                    engine.prefill_part(0, prompt, *options, offset, false, &mut [])?
+                {
+                    break id;
+                }
+                offset = crate::scheduler::prefill_end(offset, prompt.len());
+                assert!(offset < prompt.len());
+            };
+            let logits = engine.prefill_logits()?;
+            assert!(logits.iter().all(|v| f32::from_bits(*v).is_finite()));
+            let mut ids = vec![first];
+            let (mut drafted, mut accepted) = (0, 0);
+            while ids.len() < options.min_tokens {
+                let (batch, proposed) = engine.decode_measured(
+                    &[0],
+                    &[*ids.last().unwrap()],
+                    &[options.min_tokens - ids.len()],
+                )?;
+                drafted += proposed;
+                accepted += batch[0].len() - 1;
+                ids.extend_from_slice(&batch[0]);
+            }
+            assert_eq!(control["metrics"]["proposed"], drafted);
+            assert_eq!(control["metrics"]["accepted"], accepted);
+            assert_eq!(ids.len(), options.min_tokens);
+            assert!(!ids.contains(&2));
+            let mut bytes = vec![];
+            for &id in &ids {
+                bytes.extend_from_slice(tok.piece(id)?);
+            }
+            assert_eq!(control["text"], String::from_utf8(bytes)?);
+            if let Some((expected, saved)) = &baseline[i] {
+                assert_eq!(&ids, expected, "{setting} {name} token mismatch");
+                assert!(&logits == saved, "{setting} {name} FP32 logits mismatch");
+            } else {
+                assert_eq!(setting, "default");
+                eprintln!("input {}", serde_json::json!({"case":name,"ids":prompt}));
+                baseline[i] = Some((ids.clone(), logits));
+            }
+            eprintln!(
+                "gb10 {}",
+                serde_json::json!({
+                    "case":name, "setting":setting, "ids":ids,
+                    "drafted":drafted, "accepted":accepted
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires exclusive GB10 access; loads the entire model"]
 fn gpu_grouped_prefill() -> Result<()> {
@@ -191,7 +284,7 @@ fn gpu_grouped_prefill() -> Result<()> {
     for series in 0..2 {
         for run in 0..=5 {
             for &(grid, fused) in &settings {
-                engine.set_trials(false, fused, false)?;
+                engine.set_trials(false, fused, false, false)?;
                 engine.set_group_trial(grid)?;
                 for (i, prompt) in prompts.iter().enumerate() {
                     let begin = Instant::now();

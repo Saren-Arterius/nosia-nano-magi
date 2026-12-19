@@ -917,12 +917,27 @@ mod gpu_tests {
         let mut cached = Tekken::load(&dir.join("tekken.json"))?;
         cached.grammar_cache = crate::grammar::GrammarCache::new(32 << 20);
         let width = crate::server_sessions(None)?.min(4);
+        let evidence = env::var_os("NANO_GB10_REFERENCE")
+            .map(|path| -> Result<serde_json::Value> {
+                let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                ensure!(
+                    data["version"] == "Nosia Nano 7.3.0"
+                        && data["settings"]["context"] == crate::CONTEXT
+                        && data["settings"]["sessions"] == width,
+                    "wrong GB10 reference"
+                );
+                Ok(data)
+            })
+            .transpose()?;
         let mut engine = Engine::load_reserved(&Plan::load(&dir)?, width)?;
+        if let Some(reference) = evidence {
+            crate::gpu_tests::compare_gb10(&mut engine, &tok, &reference)?;
+        }
         let mut corrected = false;
         for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
             for temp in [0., 0.7] {
                 let mut s = Scheduler::new(width);
-                engine.set_trials(false, false, false)?;
+                engine.set_trials(false, false, false, false)?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
                 if n == width && temp > 0. {
                     for (fast, fused, native) in [
@@ -931,7 +946,7 @@ mod gpu_tests {
                         (false, false, true),
                         (true, true, true),
                     ] {
-                        engine.set_trials(fast, fused, native)?;
+                        engine.set_trials(fast, fused, native, false)?;
                         let (ids, _, _) = run_cases(
                             &mut Scheduler::new(width),
                             &mut engine,
@@ -945,7 +960,7 @@ mod gpu_tests {
                             "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
                         );
                     }
-                    engine.set_trials(false, false, false)?;
+                    engine.set_trials(false, false, false, false)?;
                     // The preceding runs replaced the physical prefix banks.
                     s = Scheduler::new(width);
                     assert_eq!(
@@ -979,21 +994,30 @@ mod gpu_tests {
                 // Compare native experts alone and then all switches used in
                 // the combined HTTP trial. Reuse the same physical banks only
                 // within a single configuration.
-                for combined in [false, true] {
-                    engine.set_trials(combined, combined, true)?;
+                let mut control = [None; 2];
+                for (combined, kernels) in [(false, false), (true, false), (true, true)] {
+                    engine.set_trials(combined, combined, true, kernels)?;
                     engine.set_partial(combined);
                     let mut trial = Scheduler::new(width);
                     trial.tuning.pairs = combined;
                     let tokenizer = if combined { &cached } else { &tok };
                     for hit in [false, true] {
-                        let (ids, draft, _) =
+                        let (ids, draft, good) =
                             run_cases(&mut trial, &mut engine, tokenizer, n, temp, hit)?;
                         assert_eq!(
                             ids, reference,
-                            "native batch {n} T={temp} combined={combined} cached={hit}"
+                            "batch {n} T={temp} combined={combined} kernels={kernels} cached={hit}"
                         );
                         if combined {
                             assert!(draft > 0);
+                            if kernels {
+                                assert_eq!(control[usize::from(hit)], Some((draft, good)));
+                                eprintln!(
+                                    "gb10 width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
+                                );
+                            } else {
+                                control[usize::from(hit)] = Some((draft, good));
+                            }
                         }
                     }
                 }

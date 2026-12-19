@@ -96,6 +96,7 @@ unsafe extern "C" {
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
+        gb10_kernels: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -103,6 +104,7 @@ unsafe extern "C" {
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
+        gb10_kernels: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
@@ -298,8 +300,17 @@ impl Engine {
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
+        gb10_kernels: bool,
     ) -> Result<()> {
-        unsafe { check(nc_trials(self.0, fast_top_k, fused_prefill, native_expert)) }
+        unsafe {
+            check(nc_trials(
+                self.0,
+                fast_top_k,
+                fused_prefill,
+                native_expert,
+                gb10_kernels,
+            ))
+        }
     }
 
     #[cfg(test)]
@@ -407,6 +418,7 @@ impl Engine {
                 crate::tuning().fast_top_k,
                 crate::tuning().fused_prefill,
                 crate::tuning().native_expert,
+                crate::tuning().gb10_kernels,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

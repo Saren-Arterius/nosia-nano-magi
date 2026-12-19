@@ -1,6 +1,7 @@
 #pragma once
 #include <mma.h>
 #include "prefill.cuh"
+#include "prefill_pv.cuh"
 
 // Each warp multiplies 16 query heads by 8 selected keys. The key index is
 // common to all heads. The score matrix is stored as [row, head, key].
@@ -50,7 +51,7 @@ __global__ void sparse_pv(const BF *p, const BF *kv, const int *selected, float 
     wmma::store_matrix_sync(out + row * 4096 + d + warp * 16, c, 256, wmma::mem_row_major);
 }
 
-inline void fast_attend(Gemm &g, const BF *kv, const int *selected) {
+inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_buffer = false) {
     if (g.status != CUBLAS_STATUS_SUCCESS)
         return;
     auto *p = g.p;
@@ -59,8 +60,11 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected) {
         sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(p->result + i * 4096, kv,
                                                      selected + i * WINDOW, p->scores);
         causal_softmax<<<count * 16, 256>>>(p->scores, p->probabilities, WINDOW, WINDOW);
-        sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW,
-                                           p->rows.mixed + i * 4096);
+        auto *out = p->rows.mixed + i * 4096;
+        if (double_buffer)
+            prefill_pv::launch(4, count, p->probabilities, kv, selected + i * WINDOW, out);
+        else
+            sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW, out);
     }
     cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input, g.n * 4096);
 }

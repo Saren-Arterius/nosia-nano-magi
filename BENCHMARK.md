@@ -9,8 +9,8 @@ these startup estimates, in bytes:
 
 | Sessions | Fixed | Session state | Full K/V + DSA | Margin | Required |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 71,080,113,792 | 407,320,560 | 12,079,595,520 | 4,294,967,296 | 87,861,997,168 |
-| 2 | 71,080,113,792 | 814,641,120 | 24,159,191,040 | 4,294,967,296 | 100,348,913,248 |
+| 1 | 71,080,113,792 | 407,321,600 | 12,079,595,520 | 4,294,967,296 | 87,861,998,208 |
+| 2 | 71,080,113,792 | 814,643,200 | 24,159,191,040 | 4,294,967,296 | 100,348,915,328 |
 
 These are calculated budgets. Physical cache mappings grow by 90 MiB per
 8,192 rows per session on the tested GB10. `NANO_TRUSTED_GB10=1 bash
@@ -65,12 +65,15 @@ run_context() {
 run_context long-context gpu_context_boundary long
 run_context paged-context gpu_matched_512k matched
 run_context paged-context gpu_context_boundary full
-python3 tests/context.py --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
+python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
+    --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
     > "$out/context.json"
 ```
 
 The 512K tests use the same 524,256 input IDs. Both must recover the code
-near the start of the prompt and agree on all 32 generated IDs. The 1M
+near the start of the prompt and agree on all 32 generated IDs and both MTP
+counters. The reader verifies the tokenizer digest and independently decodes
+all three streams of IDs before accepting the reported answers. The 1M
 test uses 1,048,544 input IDs. Each test checks both MTP streams against
 its own target-only run. The two boundary tests consume the last legal
 position and reject a further step. The paged tests also check the byte

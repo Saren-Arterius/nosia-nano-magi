@@ -1,8 +1,12 @@
 """Reconcile the 512K and 1M GPU boundary test logs without loading a model."""
 
 import argparse
+import base64
+import codecs
+import hashlib
 import json
 import math
+import os
 import re
 import unittest
 from pathlib import Path
@@ -10,11 +14,39 @@ from pathlib import Path
 LONG = 524288
 PAGED = 1048576
 PHASES = ("load", "target", "prefill", "fork", "decode")
+TEKKEN_SHA256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def tekken(path):
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == TEKKEN_SHA256, "unexpected tokenizer")
+    data = json.loads(raw)
+    special = [item["token_str"].encode() for item in data["special_tokens"]]
+    ordinary = [
+        base64.b64decode(item["token_bytes"], validate=True) for item in data["vocab"]
+    ]
+    require(
+        len(special) == 1000 and len(ordinary) == 261144, "unexpected tokenizer size"
+    )
+    return special + ordinary
+
+
+def visible(ids, pieces):
+    # boundary_prompt ends with END_THINK. Mirror Reply::push, leaving
+    # incomplete trailing UTF-8 bytes pending at the generation limit.
+    thinking = False
+    raw = bytearray()
+    for token in ids:
+        if token in (34, 35):
+            thinking = token == 34
+        elif not thinking:
+            raw.extend(pieces[token])
+    return codecs.getincrementaldecoder("utf-8")("replace").decode(raw, final=False)
 
 
 def parse(text, context, limit):
@@ -131,11 +163,16 @@ def parse(text, context, limit):
     }
 
 
-def compare(long, matched, full):
+def compare(long, matched, full, *, pieces):
     base = parse(long, LONG, LONG)
     paged = parse(matched, PAGED, LONG)
     largest = parse(full, PAGED, PAGED)
-    for key in ("ids", "answer"):
+    for report in (base, paged, largest):
+        record = report["boundary"]
+        require(
+            visible(record["ids"], pieces) == record["answer"], "Tekken answer mismatch"
+        )
+    for key in ("ids", "answer", "drafts", "accepted"):
         require(
             base["boundary"][key] == paged["boundary"][key],
             f"512K {key} mismatch",
@@ -191,9 +228,16 @@ def self_test():
     base = log(524288, 524288)
     matched = log(1048576, 524288)
     full = log(1048576, 1048576)
-    result = compare(base, matched, full)
+    # 1055 and 1056 decode alike: the matched run must still compare raw IDs.
+    sample_pieces = {i: b"" for i in range(1024, 1057)}
+    sample_pieces[1024] = b"BLUE-48217\n"
+
+    def checked(*logs):
+        return compare(*logs, pieces=sample_pieces)
+
+    result = checked(base, matched, full)
     test.assertEqual(
-        compare("test gpu_tests::gpu_context_boundary ... " + base, matched, full),
+        checked("test gpu_tests::gpu_context_boundary ... " + base, matched, full),
         result,
     )
     test.assertEqual(result["paged_1m"]["prompt_tokens_s"], 524272)
@@ -213,7 +257,7 @@ def self_test():
         '"min_available_kib": 10000000', '"min_available_kib": 1', 1
     )
     varied = varied.replace('"elapsed_s": 2.0', '"elapsed_s": 3.0', 3)
-    changed = compare(base, varied, full)
+    changed = checked(base, varied, full)
     test.assertEqual(changed["paged_512k"]["peak_process_mib"], 89000)
     test.assertEqual(changed["paged_512k"]["min_available_kib"], 1)
     test.assertAlmostEqual(changed["matched_prefill_change_pct"], -100 / 3)
@@ -221,7 +265,6 @@ def self_test():
     for bad in (
         base,
         full,
-        matched.replace("1055]", "1056]"),
         matched.replace("BLUE-48217", "BLUE-482170"),
         matched.replace('"drafts": 40', '"drafts": 0'),
         matched.replace('"sessions": 2', '"sessions": 2.0'),
@@ -233,6 +276,8 @@ def self_test():
         .replace('"gpu_samples": 4', '"gpu_samples": 1'),
         "\n".join([matched.splitlines()[-1], *matched.splitlines()[:-1]]),
         matched.replace('"accepted": 20', '"accepted": 44'),
+        matched.replace('"accepted": 20', '"accepted": 22'),
+        matched.replace('"drafts": 40', '"drafts": 42'),
         matched.replace('"elapsed_s": 2.0', '"elapsed_s": NaN'),
         matched.replace('"min_available_kib": 10000000', '"min_available_kib": -1'),
         matched.replace('"gpu_samples": 5', '"gpu_samples": 4'),
@@ -246,9 +291,28 @@ def self_test():
         matched + "\n" + matched,
     ):
         with test.assertRaises(ValueError):
-            compare(base, bad, full)
+            checked(base, bad, full)
+    with test.assertRaisesRegex(ValueError, "512K ids mismatch"):
+        checked(base, matched.replace("1055]", "1056]"), full)
     with test.assertRaises(ValueError):
-        compare(base, matched, full.replace("1024, 1025", "2, 1025"))
+        checked(base, matched, full.replace("1024, 1025", "2, 1025"))
+    with test.assertRaisesRegex(ValueError, "Tekken"):
+        checked(base, matched, full.replace("1024, 1025", "1025, 1025"))
+    with test.assertRaisesRegex(ValueError, "Tekken"):
+        checked(
+            base, matched, full.replace("BLUE-48217", "BLUE-48217 followed by text")
+        )
+    # A trailing partial character is still pending when the length cap is hit.
+    test.assertEqual(
+        visible(
+            [0, 34, 1, 35, 2_000, 3, 4],
+            {0: b"a", 1: b"b", 2000: b"\xc3", 3: b"\xa9", 4: b"\xe2"},
+        ),
+        "aé",
+    )
+    test.assertEqual(visible([0, 1], {0: b"\xff", 1: b"x"}), "\ufffdx")
+    with test.assertRaisesRegex(ValueError, "tokenizer"):
+        tekken(Path(__file__))
     print("context comparison self-test passed")
 
 
@@ -259,12 +323,20 @@ if __name__ == "__main__":
     mode.add_argument(
         "--compare", nargs=3, type=Path, metavar=("LONG", "MATCHED", "FULL")
     )
+    parser.add_argument("--tekken", type=Path, default=os.environ.get("TEKKEN_JSON"))
     args = parser.parse_args()
     if args.self_test:
         self_test()
     else:
         try:
-            report = compare(*(path.read_text() for path in args.compare))
+            path = args.tekken
+            if path is None and os.environ.get("NANO_TEST_DIR"):
+                path = Path(os.environ["NANO_TEST_DIR"]) / "tekken.json"
+            require(path is not None, "provide --tekken, TEKKEN_JSON or NANO_TEST_DIR")
+            report = compare(
+                *(log.read_text() for log in args.compare), pieces=tekken(path)
+            )
+            report["tekken_sha256"] = TEKKEN_SHA256
             print(json.dumps(report, indent=2, allow_nan=False))
         except (OSError, ValueError, OverflowError) as error:
             parser.error(str(error))

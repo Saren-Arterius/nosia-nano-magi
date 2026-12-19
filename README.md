@@ -11,9 +11,8 @@ requires a separate build and an isolated GB10 for qualification.
 Choose a native executable or [Docker Compose](#docker-compose). Neither
 runtime requires Python, PyTorch or vLLM.
 
-Upgrading from 7.2.2? Keep your checkpoint, API key and context profile.
-See the [upgrade instructions](CHANGELOG.md#upgrading-from-722)
-and [roadmap to 8.0](ROADMAP.md).
+Start with [native installation](#quick-start) or [Docker Compose](#docker-compose).
+Already installed? See [updates](#updates-and-diagnostics).
 
 ## Quick start
 
@@ -22,12 +21,16 @@ Use a Git checkout or extract one of these archives:
 - `nosia-nano-8.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
 - `nosia-nano-8.0.0-source.tar.gz` — all three build profiles and Docker Compose.
 
-From the project directory, install and start the standard native build:
+From the project directory on an idle Spark, install and start:
 
 ```bash
-./install.sh
+./install.sh --profile auto
 ~/.local/bin/nosia-nano serve
 ```
+
+For the original 270K default, run `./install.sh`. Choose `--profile 512k`
+for four long sessions from source. Automatic selection never enables 1M.
+To check an existing local checkpoint and host first, run `./install.sh --check`.
 
 The installer checks the GPU and libraries, verifies the executable or
 compiles it, then checks the model files against [model.sha256](model.sha256).
@@ -53,6 +56,39 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
+
+## Updates and diagnostics
+
+```bash
+./install.sh --check --profile auto   # preflight, no downloads or installation
+~/.local/bin/nosia-nano doctor        # check an installed engine without loading the GPU
+~/.local/bin/nosia-nano doctor --verify  # also read and hash all seven model files
+./install.sh --update                 # from the new trusted source or binary release
+```
+
+`--update` validates the replacement before switching the installed files.
+It keeps the model directory, CUDA location, resolved profile and session count.
+Use the original `--prefix` for a custom installation. For a legacy installation
+without a recorded profile, specify `--update --profile 270k` or `--update
+--profile 512k`. An explicit `--model-dir` or `MODEL_DIR` changes the model
+location. A prebuilt 270K archive cannot update a 512K installation in place
+unless you explicitly choose the smaller profile. Running processes keep their
+current executable until you restart them.
+
+Automatic selection reads `MemAvailable` from Linux, allowing 72 GiB for
+engine, model and headroom plus 7 GiB per 512K session or 4 GiB per 270K
+session. From source, 100 GiB available selects 512K × 4. Otherwise, or with
+the binary archive, it tries 270K × 8 down to × 2 (80 GiB minimum).
+`NANO_SESSIONS=8 ./install.sh --profile auto` requires eight sessions.
+Set `NANO_SESSIONS` at launch to override the stored count for that run.
+This conservative full-occupancy estimate includes lazy allocations. The
+engine checks available memory again on load.
+
+Diagnostics return nonzero for missing prerequisites, model files or headroom.
+On an occupied Spark, a memory warning describes the capacity for **another**
+server. Check `nvidia-smi` and the existing server's `/ready` endpoint before
+starting anything. Explicit installation and ordinary updates work while a
+server is running. Neither diagnostic sends network requests or reads API keys.
 
 ## Native requirements
 

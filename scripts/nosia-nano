@@ -7,6 +7,7 @@ case ${1:-} in
         cat <<'EOF'
 Nosia Nano 8.0.0 — NemoChonk Nano on DGX Spark GB10
 Usage: nosia-nano COMMAND
+  doctor [--verify]               Check runtime, model and memory; optionally hash all weights
   inspect                         Validate checkpoint headers
   encode PROMPT                   Print token IDs as JSON
   generate PROMPT [MAX_TOKENS]    Generate one response (default: 128)
@@ -23,6 +24,11 @@ EOF
             echo 'Choose a port from 1 to 65535.' >&2
             exit 2
         fi ;;
+    doctor)
+        if (( $# > 2 )) || [[ $# == 2 && $2 != --verify ]]; then
+            echo 'Usage: nosia-nano doctor [--verify]' >&2
+            exit 2
+        fi ;;
     inspect|encode|generate|batch) ;;
     *) echo 'Unknown command. Run nosia-nano --help.' >&2; exit 2 ;;
 esac
@@ -36,4 +42,21 @@ if [[ -d $cuda/lib64 ]]; then
     export LD_LIBRARY_PATH="$cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 export NANO_MODE=${NANO_MODE:-fp4}
+if [[ $1 == serve || $1 == doctor ]]; then
+    export NANO_SESSIONS=${NANO_SESSIONS:-$(<"$dir/sessions")}
+fi
+if [[ $1 == doctor ]]; then
+    # shellcheck source=scripts/host.sh
+    source "$dir/host.sh"
+    nano_gpu
+    nano_libraries "$dir/engine"
+    "$dir/engine" "$model" inspect
+    "$dir/engine" "$model" encode 'Hello' >/dev/null
+    echo 'Runtime, headers and tokenizer: OK'
+    if [[ ${2:-} == --verify ]]; then
+        (cd "$model" && sha256sum --strict -c "$dir/model.sha256")
+    fi
+    nano_capacity "$(<"$dir/profile")" "$NANO_SESSIONS"
+    exit
+fi
 exec "$dir/engine" "$model" "$@"

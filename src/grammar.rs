@@ -9,10 +9,161 @@ use jsonschema::{PatternOptions, Validator};
 use llguidance::{Matcher, api::TopLevelGrammar, toktrie::SimpleVob};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Instant,
+};
 
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_SCHEMA_NODES: usize = 512;
+const MAX_PATTERN_BYTES: usize = 256 * 1024;
+const MAX_TEMPLATES: usize = 32;
 const MAX_TOOLS: usize = 32;
+
+// Measure actual work, including failed attempts. A cache hit does not
+// compile, and reading a prepared mask does not compute it again.
+static COMPILE: Timing = Timing::new();
+static MASK: Timing = Timing::new();
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static OVERSIZED: AtomicU64 = AtomicU64::new(0);
+
+struct Timing {
+    nanos: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Timing {
+    const fn new() -> Self {
+        Self {
+            nanos: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn measure<T>(&self, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = f();
+        self.nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        result
+    }
+}
+
+pub(crate) fn write_metrics(out: &mut String) {
+    for (name, value) in [
+        ("hits", &HITS),
+        ("misses", &MISSES),
+        ("evictions", &EVICTIONS),
+        ("oversized", &OVERSIZED),
+    ] {
+        writeln!(
+            out,
+            "# TYPE nosia_grammar_cache_{name}_total counter\nnosia_grammar_cache_{name}_total {}",
+            value.load(Relaxed)
+        )
+        .unwrap();
+    }
+    for (name, timer) in [("compile", &COMPILE), ("mask", &MASK)] {
+        let sum = timer.nanos.load(Relaxed) as f64 / 1e9;
+        let count = timer.count.load(Relaxed);
+        writeln!(
+            out,
+            "# TYPE nosia_grammar_{name}_seconds summary\n\
+             nosia_grammar_{name}_seconds_sum {sum}\n\
+             nosia_grammar_{name}_seconds_count {count}"
+        )
+        .unwrap();
+    }
+}
+
+// Exact serialized keys: llguidance enables serde_json's preserve_order.
+// Value equality would alias objects with different property order.
+struct Entry {
+    key: String,
+    parser: Arc<JsonParser>,
+    charge: usize,
+}
+
+#[derive(Default)]
+struct Index {
+    entries: VecDeque<Entry>, // least recently used first
+    charged: usize,
+}
+
+impl Index {
+    fn get(&mut self, key: &str) -> Option<Arc<JsonParser>> {
+        let pos = self.entries.iter().rposition(|e| e.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        let parser = entry.parser.clone();
+        self.entries.push_back(entry);
+        Some(parser)
+    }
+}
+
+pub(crate) struct GrammarCache {
+    budget: usize,
+    index: Mutex<Index>,
+}
+
+impl GrammarCache {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            index: Mutex::default(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<JsonParser>> {
+        if self.budget == 0 {
+            return None;
+        }
+        let hit = self.index.lock().unwrap().get(key);
+        let counter = if hit.is_some() { &HITS } else { &MISSES };
+        counter.fetch_add(1, Relaxed);
+        hit
+    }
+
+    fn insert(&self, key: String, parser: Arc<JsonParser>, charge: usize) -> Arc<JsonParser> {
+        if self.budget == 0 {
+            return parser;
+        }
+        if charge > self.budget {
+            OVERSIZED.fetch_add(1, Relaxed);
+            return parser;
+        }
+        // Compilation, cloning the lexer and destroying retired parsers all
+        // happen outside the index lock. Simultaneous misses may compile twice.
+        let mut retired = Vec::new();
+        let mut index = self.index.lock().unwrap();
+        if let Some(winner) = index.get(&key) {
+            return winner;
+        }
+        while index.entries.len() >= MAX_TEMPLATES || index.charged > self.budget - charge {
+            let old = index.entries.pop_front().unwrap();
+            index.charged -= old.charge;
+            retired.push(old);
+        }
+        index.charged += charge;
+        index.entries.push_back(Entry {
+            key,
+            parser: parser.clone(),
+            charge,
+        });
+        drop(index);
+        if !retired.is_empty() {
+            EVICTIONS.fetch_add(retired.len() as u64, Relaxed);
+        }
+        parser
+    }
+}
 
 // Check the wire representation before passing schemas through serde_json::Value:
 // f64 would silently turn a bound like 1.00000000000000001 into 1.0.
@@ -158,10 +309,52 @@ fn response_schema(format: &Value) -> Result<Option<Value>> {
     }
 }
 
+// Draft 2020-12 allows 2.0 as a count. Only normalize keywords in schema
+// positions; property names, examples, const and enum are user data.
+fn normalize_cardinality(schema: &mut Value, depth: usize) -> Result<()> {
+    ensure!(depth <= 16, "JSON schema too complex or recursive");
+    let Some(fields) = schema.as_object_mut() else {
+        return Ok(());
+    };
+    for (name, value) in fields {
+        let visit = |child: &mut Value| normalize_cardinality(child, depth + 1);
+        match name.as_str() {
+            "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minLength"
+            | "maxLength" => {
+                if let Some(n) = value.as_f64()
+                    && (0.0..=65536.).contains(&n)
+                    && n.fract() == 0.
+                {
+                    *value = Value::from(n as u64);
+                }
+            }
+            "$defs" | "definitions" | "properties" => {
+                if let Some(map) = value.as_object_mut() {
+                    map.values_mut().try_for_each(visit)?;
+                }
+            }
+            "prefixItems" | "anyOf" | "allOf" => {
+                if let Some(children) = value.as_array_mut() {
+                    children.iter_mut().try_for_each(visit)?;
+                }
+            }
+            "items" | "additionalProperties" => visit(value)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // Neither library treats unknown JSON Schema keywords as errors. Check the
 // subset explicitly, including otherwise unused definitions. Charge references
 // against both the depth and node limits to bound cycles and repeated expansion.
-fn check_schema(root: &Value, schema: &Value, depth: usize, fuel: &mut usize) -> Result<()> {
+fn check_schema(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    fuel: &mut usize,
+    patterns: &mut usize,
+) -> Result<()> {
     ensure!(
         depth <= 16 && *fuel > 0,
         "JSON schema too complex or recursive"
@@ -171,7 +364,7 @@ fn check_schema(root: &Value, schema: &Value, depth: usize, fuel: &mut usize) ->
         return Ok(());
     }
     for (key, v) in schema.as_object().context("invalid JSON schema")? {
-        let mut visit = |v| check_schema(root, v, depth + 1, fuel);
+        let mut visit = |v| check_schema(root, v, depth + 1, fuel, patterns);
         match key.as_str() {
             "$schema" => ensure!(
                 v == "https://json-schema.org/draft/2020-12/schema",
@@ -213,10 +406,13 @@ fn check_schema(root: &Value, schema: &Value, depth: usize, fuel: &mut usize) ->
                     "invalid or excessive {key}"
                 );
             }
-            "pattern" => ensure!(
-                v.as_str().is_some_and(|s| s.len() <= 512),
-                "invalid or excessive pattern"
-            ),
+            "pattern" => {
+                ensure!(
+                    v.as_str().is_some_and(|s| s.len() <= 512),
+                    "invalid or excessive pattern"
+                );
+                *patterns += 1;
+            }
             "required" => {
                 // allOf can merge many small lists into one large production.
                 let count = v.as_array().context("invalid required")?.len();
@@ -236,24 +432,43 @@ fn check_schema(root: &Value, schema: &Value, depth: usize, fuel: &mut usize) ->
     Ok(())
 }
 
-#[derive(Clone)]
-struct Json {
+struct JsonParser {
     matcher: Matcher,
     validator: Arc<Validator>,
-    bytes: Vec<u8>,
 }
 
-impl Json {
-    fn compile(tok: &Tekken, schema: Value) -> Result<Self> {
-        ensure!(
-            schema.to_string().len() <= MAX_SCHEMA_BYTES,
-            "JSON schema exceeds 64 KiB"
-        );
-        check_schema(&schema, &schema, 0, &mut 512)?;
+impl Clone for JsonParser {
+    fn clone(&self) -> Self {
+        // Matcher::clone would share a mutable lexer and its state budget.
+        // Requests and speculative proposals each need a private copy.
+        Self {
+            matcher: self.matcher.deep_clone(),
+            validator: self.validator.clone(),
+        }
+    }
+}
+
+impl JsonParser {
+    fn compile(tok: &Tekken, schema: Value) -> Result<Arc<Self>> {
+        let key = serde_json::to_string(&schema)?;
+        ensure!(key.len() <= MAX_SCHEMA_BYTES, "JSON schema exceeds 64 KiB");
+        let cache = &tok.grammar_cache;
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit);
+        }
+        let (parser, charge) = COMPILE.measure(|| Self::build(tok, schema, key.len()))?;
+        Ok(cache.insert(key, Arc::new(parser), charge))
+    }
+
+    fn build(tok: &Tekken, mut schema: Value, bytes: usize) -> Result<(Self, usize)> {
+        normalize_cardinality(&mut schema, 0)?;
+        let mut fuel = MAX_SCHEMA_NODES;
+        let mut patterns = 0;
+        check_schema(&schema, &schema, 0, &mut fuel, &mut patterns)?;
         let validator = jsonschema::draft202012::options()
             .should_validate_formats(true)
             .should_ignore_unknown_formats(false)
-            .with_pattern_options(PatternOptions::regex().size_limit(256 * 1024))
+            .with_pattern_options(PatternOptions::regex().size_limit(MAX_PATTERN_BYTES))
             .build(&schema)
             .context("invalid JSON schema")?;
         let mut grammar = TopLevelGrammar::from_json_schema(schema);
@@ -263,35 +478,73 @@ impl Json {
             parser.grammar_warnings().is_empty(),
             "unsupported JSON schema constraint"
         );
-        Ok(Self {
-            matcher: Matcher::new(Ok(parser)),
-            validator: Arc::new(validator),
+        // Charge the pristine template only. Double llguidance's regex-table
+        // estimate for spare capacity; reserve 512 KiB for parser, validator
+        // and index overhead, 128x source for key/trees/productions, 16 KiB
+        // per expanded node (including references and required properties),
+        // and each pattern's size limit plus regex's 2 MiB default DFA cache.
+        // Neither library exposes full heap use: this caps estimated retained
+        // cost, not RSS. Allocator overhead, lazy validator caches, the shared
+        // tokenizer, concurrent builds and live request copies can vary.
+        let lexer = parser.parser.lexer_stats();
+        let charge = (512 << 10)
+            + 128 * bytes
+            + (MAX_SCHEMA_NODES - fuel) * (16 << 10)
+            + patterns * (MAX_PATTERN_BYTES + (2 << 20))
+            + 2 * lexer.num_bytes;
+        let matcher = Matcher::new(Ok(parser));
+        ensure!(
+            !lexer.error && !matcher.is_error(),
+            "JSON parser initialization failed"
+        );
+        Ok((
+            Self {
+                matcher,
+                validator: Arc::new(validator),
+            },
+            charge,
+        ))
+    }
+
+    fn start(self: Arc<Self>) -> Box<Json> {
+        // Move an uncached parser; deep-clone any retained or tool template.
+        Box::new(Json {
+            parser: Arc::unwrap_or_clone(self),
             bytes: Vec::new(),
         })
     }
+}
 
+#[derive(Clone)]
+struct Json {
+    parser: JsonParser,
+    bytes: Vec<u8>,
+}
+
+impl Json {
     fn push(&mut self, id: u32) -> Result<()> {
-        let env = self.matcher.tok_env()?;
+        let env = self.parser.matcher.tok_env()?;
         self.bytes.extend_from_slice(env.tok_trie().token(id));
         ensure!(
             self.bytes.len() <= 1024 * 1024,
             "generated JSON exceeds 1 MiB"
         );
-        self.matcher.consume_token(id)
+        self.parser.matcher.consume_token(id)
     }
 
     fn finish(&mut self) -> Result<()> {
-        ensure!(self.matcher.is_accepting()?, "incomplete JSON");
+        ensure!(self.parser.matcher.is_accepting()?, "incomplete JSON");
         let value: Value = serde_json::from_slice(&self.bytes).context("invalid generated JSON")?;
         check_numbers(&self.bytes)?;
         ensure!(
-            self.validator.is_valid(&value),
+            self.parser.validator.is_valid(&value),
             "generated JSON violates schema"
         );
         Ok(())
     }
 }
 
+#[derive(Clone)]
 enum Phase {
     Required,
     Text,
@@ -301,11 +554,12 @@ enum Phase {
     Done,
 }
 
+#[derive(Clone)]
 pub struct Grammar {
     phase: Phase,
-    // Canonical BPE names and pristine argument parsers, shared across calls
-    // in this request only. A clone starts each call with an empty parse.
-    tools: Vec<(Vec<u32>, Json)>,
+    // Tool names and selection stay request-local. Only immutable compiled
+    // JSON templates can be shared across requests.
+    tools: Vec<(Vec<u32>, Arc<JsonParser>)>,
     remaining_calls: usize,
     allowed: Option<SimpleVob>,
 }
@@ -327,7 +581,7 @@ impl Grammar {
                 selection.functions.is_empty(),
                 "JSON response_format conflicts with tools"
             );
-            Phase::Json(Box::new(Json::compile(tok, schema)?))
+            Phase::Json(JsonParser::compile(tok, schema)?.start())
         } else {
             if !selection.required && !selection.functions.iter().any(|f| f.strict) {
                 return Ok(None);
@@ -360,7 +614,7 @@ impl Grammar {
                     "expected object tool parameters"
                 );
                 schema["type"] = json!("object");
-                tools.push((name, Json::compile(tok, schema)?));
+                tools.push((name, JsonParser::compile(tok, schema)?));
             }
             if selection.required {
                 Phase::Required
@@ -398,9 +652,9 @@ impl Grammar {
                 return Ok(mask);
             }
             Phase::Json(json) => {
-                let mut mask = json.matcher.compute_mask_or_eos()?;
+                let mut mask = json.parser.matcher.compute_mask_or_eos()?;
                 ensure!(
-                    json.matcher.stop_reason().is_ok(),
+                    json.parser.matcher.stop_reason().is_ok(),
                     "JSON parser stopped unexpectedly"
                 );
                 ensure!(
@@ -420,16 +674,24 @@ impl Grammar {
 
     fn allowed(&mut self) -> Result<&SimpleVob> {
         if self.allowed.is_none() {
-            let mask = self.compute_mask()?;
+            let mask = MASK.measure(|| self.compute_mask())?;
             ensure!(!mask.is_zero(), "no allowed tokens");
             self.allowed = Some(mask);
         }
         self.allowed.as_ref().context("missing grammar mask")
     }
 
-    pub fn mask(&mut self) -> Result<Vec<u32>> {
+    pub(crate) fn prepare_mask(&mut self) -> Result<()> {
+        self.allowed().map(|_| ())
+    }
+
+    pub(crate) fn mask_words(&mut self) -> Result<&[u32]> {
         // TokTrie may reserve an additional word for an internal sentinel.
-        Ok(self.allowed()?.as_slice()[..VOCAB as usize / 32].to_vec())
+        Ok(&self.allowed()?.as_slice()[..VOCAB as usize / 32])
+    }
+
+    pub fn mask(&mut self) -> Result<Vec<u32>> {
+        Ok(self.mask_words()?.to_vec())
     }
 
     pub fn advance(&mut self, id: u32) -> Result<()> {
@@ -459,7 +721,7 @@ impl Grammar {
                     .iter()
                     .find(|(n, _)| *n == name)
                     .context("unknown tool name")?;
-                Phase::Json(Box::new(template.clone()))
+                Phase::Json(template.clone().start())
             }
             (_, Phase::Json(mut json)) => {
                 json.push(id)?;
@@ -480,10 +742,21 @@ impl Grammar {
 mod tests {
     use super::*;
     use crate::chat::Reply;
-    use std::{path::Path, sync::LazyLock};
+    use std::{
+        path::Path,
+        sync::{Barrier, LazyLock},
+        thread,
+        time::Duration,
+    };
 
     static TOK: LazyLock<Tekken> = LazyLock::new(|| {
         Tekken::load(Path::new(&std::env::var_os("TEKKEN_JSON").unwrap())).unwrap()
+    });
+
+    static CACHED_TOK: LazyLock<Tekken> = LazyLock::new(|| {
+        let mut tok = Tekken::load(Path::new(&std::env::var_os("TEKKEN_JSON").unwrap())).unwrap();
+        tok.grammar_cache = GrammarCache::new(32 << 20);
+        tok
     });
 
     fn chat(choice: Value, strict: bool) -> Chat {
@@ -526,6 +799,536 @@ mod tests {
                 "unexpectedly blocked token {id} in {text:?}"
             );
             g.advance(id)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON and NANO_SCHEMA_REPORT for a local performance.py report"]
+    fn replay_schema_masks() -> Result<()> {
+        let Some(path) = std::env::var_os("NANO_SCHEMA_REPORT") else {
+            return Ok(());
+        };
+        let report: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let format = &report["settings"]["workloads"]["schema"]["options"]["response_format"];
+        let sample = &report["warmup"]["schema"];
+        ensure!(sample["finish_reason"] == "stop", "incomplete JSON example");
+        let text = sample["text"].as_str().context("missing schema response")?;
+        let mut tokens = ids(text);
+        tokens.push(EOS);
+        let mut grammar = Grammar::compile(&TOK, Some(format), None)?.context("missing grammar")?;
+        let mut counts = Vec::new();
+        for token in tokens {
+            let mask = grammar.mask()?;
+            assert!(allowed(&mask, token));
+            let n: u32 = mask.iter().map(|word| word.count_ones()).sum();
+            let common: u32 = mask[..12288 / 32]
+                .iter()
+                .map(|word| word.count_ones())
+                .sum();
+            counts.push((n, common, token < 12288));
+            grammar.advance(token)?;
+        }
+        ensure!(grammar.mask().is_err(), "grammar continued after EOS");
+        eprintln!(
+            "schema masks (canonical re-encoding including EOS): {}",
+            json!({"reported":sample["usage"]["completion_tokens"],"rows":counts})
+        );
+        Ok(())
+    }
+
+    fn validator(g: &Grammar) -> &Arc<Validator> {
+        let Phase::Json(json) = &g.phase else {
+            panic!("expected JSON phase")
+        };
+        &json.parser.validator
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON and NANO_SCHEMA_SUITE to the draft2020-12 directory from 23.2.0"]
+    fn upstream_draft_2020_12() -> Result<()> {
+        let Some(root) = std::env::var_os("NANO_SCHEMA_SUITE") else {
+            return Ok(());
+        };
+        let mut validator_checks = 0;
+        let mut token_checks = 0;
+        let mut excluded = 0;
+        for keyword in [
+            "type",
+            "const",
+            "enum",
+            "required",
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "minItems",
+            "maxItems",
+            "minProperties",
+            "maxProperties",
+        ] {
+            let data = std::fs::read(Path::new(&root).join(format!("{keyword}.json")))?;
+            let groups: Vec<Value> = serde_json::from_slice(&data)?;
+            for group in groups {
+                let schema = &group["schema"];
+                let cases = group["tests"].as_array().context("missing cases")?;
+                let fmt = format(schema.clone());
+                // This suite visits more than 32 schemas. Keep its traffic out
+                // of the LRU used by the concurrent cache identity tests.
+                let compiled = Grammar::compile(&TOK, Some(&fmt), None);
+                let g = match compiled {
+                    Ok(Some(g)) => g,
+                    Err(error)
+                        if keyword == "const"
+                            && error.to_string().contains("outside safe range") =>
+                    {
+                        eprintln!(
+                            "unavailable {keyword} group {}: {error}",
+                            group["description"]
+                        );
+                        excluded += cases.len();
+                        continue;
+                    }
+                    _ => bail!("failed to compile {keyword}: {schema}"),
+                };
+                for case in cases {
+                    let value = &case["data"];
+                    let valid = case["valid"].as_bool().context("missing verdict")?;
+                    assert_eq!(
+                        validator(&g).is_valid(value),
+                        valid,
+                        "{keyword}: {schema} {value}"
+                    );
+                    validator_checks += 1;
+                    if keyword == "type" {
+                        // Canonicalize integral decimals to an integer spelling.
+                        let text = match value.as_f64() {
+                            Some(v) if v.fract() == 0.0 => format!("{v:.0}"),
+                            _ => serde_json::to_string(value)?,
+                        };
+                        let mut parser = g.clone();
+                        let accepted = feed(&mut parser, &text)
+                            .and_then(|_| parser.advance(EOS))
+                            .is_ok();
+                        assert_eq!(accepted, valid, "{schema} input {text}");
+                        token_checks += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "Upstream: {validator_checks} validator cases, {token_checks} Tekken cases, {excluded} unsupported"
+        );
+        ensure!(
+            token_checks == 80 && validator_checks == 238 && excluded == 4,
+            "incomplete suite"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn decimal_cardinality_operates_only_on_schema_keywords() -> Result<()> {
+        let value = json!({"minItems":1.5});
+        let fmt = format(json!({"type":"object","properties":{
+            "minLength":{"type":"string","minLength":2.0},
+            "data":{"const":value}
+        },"required":["minLength","data"],"additionalProperties":false}));
+        let mut g = Grammar::compile(&TOK, Some(&fmt), None)?.unwrap();
+        // The generator emits properties in the declared order.
+        feed(&mut g, r#"{"minLength":"ab","data":{"minItems":1.5}}"#)?;
+        g.advance(EOS)?;
+        for bad in [1.5, -1.0, 65537.0] {
+            let fmt = format(json!({"type":"array","maxItems":bad}));
+            assert!(Grammar::compile(&TOK, Some(&fmt), None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn cache_keys_preserve_order_and_isolate_requests() -> Result<()> {
+        let schema = |properties| {
+            format(json!({"type":"object", "properties":properties,
+                "required":["a","b"], "additionalProperties":false}))
+        };
+        let ab = schema(json!({"a":{"const":1},"b":{"const":2}}));
+        let ba = schema(json!({"b":{"const":2},"a":{"const":1}}));
+        let changed = schema(json!({"a":{"const":3},"b":{"const":2}}));
+        let compile = |f| Grammar::compile(&CACHED_TOK, Some(f), None).map(Option::unwrap);
+        let mut first = compile(&ab)?;
+        feed(&mut first, r#"{"a":"#)?;
+        let mut hit = compile(&ab)?;
+        assert!(Arc::ptr_eq(validator(&first), validator(&hit)));
+        let mut reversed = compile(&ba)?;
+        let mut other = compile(&changed)?;
+        assert!(!Arc::ptr_eq(validator(&first), validator(&reversed)));
+        assert!(!Arc::ptr_eq(validator(&first), validator(&other)));
+        feed(&mut hit, r#"{"a":1,"b":2}"#)?;
+        feed(&mut other, r#"{"a":3,"b":2}"#)?;
+        feed(&mut reversed, r#"{"b":2,"a":1}"#)?;
+        feed(&mut first, r#"1,"b":2}"#)?;
+        for g in [&mut first, &mut hit, &mut reversed, &mut other] {
+            g.advance(EOS)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn cache_bounds_and_lru() -> Result<()> {
+        let parser = JsonParser::compile(&TOK, json!({"type":"object"}))?;
+        let disabled = GrammarCache::new(0);
+        disabled.insert("a".into(), parser.clone(), 1);
+        assert!(disabled.index.lock().unwrap().entries.is_empty());
+
+        let cache = GrammarCache::new(10);
+        for key in ["a", "b"] {
+            cache.insert(key.into(), parser.clone(), 5);
+        }
+        assert!(cache.get("a").is_some());
+        cache.insert("c".into(), parser.clone(), 5);
+        assert!(cache.get("b").is_none());
+        cache.insert("large".into(), parser.clone(), 11);
+        assert!(cache.get("large").is_none());
+        assert!(cache.get("c").is_some() && cache.get("a").is_some());
+        cache.insert("full".into(), parser.clone(), 10);
+        assert_eq!(cache.index.lock().unwrap().entries.len(), 1);
+        assert_eq!(cache.index.lock().unwrap().charged, 10);
+
+        let cache = GrammarCache::new(256 << 20);
+        for n in 0..=MAX_TEMPLATES {
+            cache.insert(n.to_string(), parser.clone(), 1);
+        }
+        assert!(cache.get("0").is_none());
+        assert_eq!(cache.index.lock().unwrap().charged, MAX_TEMPLATES);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn shared_tool_schema_keeps_call_limits_and_tokenizers_separate() -> Result<()> {
+        let f = json!({"type":"json_object"});
+        let mut response = Grammar::compile(&CACHED_TOK, Some(&f), None)?.unwrap();
+        let separate = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        assert!(!Arc::ptr_eq(validator(&response), validator(&separate)));
+        for choice in [json!("required"), named("list")] {
+            let c = chat(choice.clone(), false);
+            let mut tool = Grammar::compile(&CACHED_TOK, None, Some(&c))?.unwrap();
+            tool.advance(TOOL_CALL)?;
+            feed(&mut tool, "list")?;
+            tool.advance(ARGS)?;
+            assert!(Arc::ptr_eq(validator(&response), validator(&tool)));
+            feed(&mut tool, "{}")?;
+            assert_eq!(allowed(&tool.mask()?, TOOL_CALL), choice == "required");
+            tool.advance(EOS)?;
+        }
+        feed(&mut response, "{}")?;
+        assert!(!allowed(&response.mask()?, TOOL_CALL));
+        response.advance(EOS)
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn cache_never_retains_compile_errors() {
+        for bad in [
+            json!({"type":"not-a-type"}),
+            json!({"maxItems":100000}),
+            json!({"$ref":"#/$defs/bad"}),
+        ] {
+            for _ in 0..2 {
+                assert!(JsonParser::compile(&CACHED_TOK, bad.clone()).is_err());
+                assert!(CACHED_TOK.grammar_cache.get(&bad.to_string()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn cache_concurrent_misses_share_only_the_template() -> Result<()> {
+        let f = format(json!({"enum":["red","blue","green","lime"]}));
+        CACHED_TOK.parsers()?;
+        let start = Barrier::new(4);
+        thread::scope(|s| {
+            let (start, f) = (&start, &f);
+            let workers = ["red", "blue", "green", "lime"].map(|color| {
+                s.spawn(move || -> Result<_> {
+                    start.wait();
+                    let mut g = Grammar::compile(&CACHED_TOK, Some(f), None)?.unwrap();
+                    let validator = validator(&g).clone();
+                    feed(&mut g, &format!("\"{color}\""))?;
+                    g.advance(EOS)?;
+                    Ok(validator)
+                })
+            });
+            let reference = workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Result<Vec<_>>>()?;
+            assert!(reference.iter().all(|v| Arc::ptr_eq(&reference[0], v)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn prepared_mask_and_lexer_errors_are_private_to_each_stage() -> Result<()> {
+        let f = format(json!({"enum":["apple","apricot"]}));
+        let compile = || Grammar::compile(&CACHED_TOK, Some(&f), None).map(Option::unwrap);
+        let mut live = compile()?;
+        feed(&mut live, "\"a")?;
+        live.prepare_mask()?;
+        let ptr = live.allowed.as_ref().unwrap().as_slice().as_ptr();
+        live.prepare_mask()?;
+        assert_eq!(live.allowed()?.as_slice().as_ptr(), ptr);
+        let mut staged = live.clone();
+        let mut broken = live.clone();
+        let Phase::Json(json) = &mut broken.phase else {
+            unreachable!()
+        };
+        // Poison only this lexer's mutex, using llguidance's own fault injection.
+        assert!(json.parser.matcher.test_trigger_lexer_error().is_err());
+        assert!(broken.advance(ids("p")[0]).is_err());
+        feed(&mut staged, "pple\"")?;
+        staged.advance(EOS)?;
+        assert!(staged.prepare_mask().is_err());
+        feed(&mut live, "pricot\"")?;
+        live.advance(EOS)?;
+        let mut fresh = compile()?;
+        feed(&mut fresh, "\"apple\"")?;
+        fresh.advance(EOS)
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn aggregate_metrics_show_compilation_masks_and_cache_activity() -> Result<()> {
+        let mut before = String::new();
+        write_metrics(&mut before);
+        let f = format(json!({"const":"private-value"}));
+        for _ in 0..2 {
+            let mut g = Grammar::compile(&CACHED_TOK, Some(&f), None)?.unwrap();
+            g.prepare_mask()?;
+        }
+        let mut after = String::new();
+        write_metrics(&mut after);
+        assert!(!after.contains("private-value") && !after.contains('{'));
+        for suffix in [
+            "compile_seconds_sum",
+            "compile_seconds_count",
+            "mask_seconds_sum",
+            "mask_seconds_count",
+            "cache_hits_total",
+            "cache_misses_total",
+        ] {
+            let name = format!("nosia_grammar_{suffix} ");
+            let value = |text: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(&name))
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            assert!(value(&after) > value(&before), "{name}");
+        }
+        assert!(after.contains("nosia_grammar_cache_evictions_total "));
+        Ok(())
+    }
+
+    // Report the span from the first worker starting its mask to the last
+    // finishing, and separately the cost including thread creation and joins.
+    fn parallel_masks(batch: &mut [Grammar]) -> Result<(Duration, Duration)> {
+        let gate = Barrier::new(batch.len());
+        let start = Instant::now();
+        let worker = |g: &mut Grammar| -> Result<_> {
+            gate.wait();
+            let begin = Instant::now();
+            g.prepare_mask()?;
+            Ok((begin, Instant::now()))
+        };
+        let times = thread::scope(|s| {
+            let jobs: Vec<_> = batch.iter_mut().map(|g| s.spawn(|| worker(g))).collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let total = start.elapsed();
+        let first = times.iter().map(|t| t.0).min().unwrap();
+        let last = times.iter().map(|t| t.1).max().unwrap();
+        Ok((last - first, total))
+    }
+
+    // Alternate a shared hot schema with unique schemas exceeding the LRU.
+    // Compare each allowed bit with a freshly compiled private reference.
+    fn exercise_client(tok: &Tekken, client: u64, started: Instant, seconds: u64) -> Result<u64> {
+        let mut completed = 0;
+        let mut report_at = 900;
+        while started.elapsed().as_secs() < seconds || completed < 16 {
+            let key = if completed % 2 == 0 {
+                0
+            } else {
+                1 + 4 * completed + client
+            };
+            let value = format!("été-{key}");
+            let spec = format(json!({"type":"object","properties":{
+                "name":{"type":"string","enum":[value]}},
+                "additionalProperties":false,"required":["name"]}));
+            let mut cached = Grammar::compile(tok, Some(&spec), None)?.unwrap();
+            let mut reference = Grammar::compile(&TOK, Some(&spec), None)?.unwrap();
+            let text = json!({"name":value}).to_string();
+            for id in ids(&text).into_iter().chain([EOS]) {
+                cached.prepare_mask()?;
+                ensure!(
+                    cached.mask()? == reference.mask()?,
+                    "mask mismatch for client {client} at {completed}"
+                );
+                cached.advance(id)?;
+                reference.advance(id)?;
+            }
+            ensure!(cached.advance(EOS).is_err(), "reused completed parser");
+            completed += 1;
+            if client == 0 && started.elapsed().as_secs() >= report_at {
+                let rss = std::fs::read_to_string("/proc/self/status")?;
+                let memory = rss
+                    .lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .unwrap_or("");
+                eprintln!(
+                    "CPU soak {}s client0={completed} hits={} evictions={} {memory}",
+                    started.elapsed().as_secs(),
+                    HITS.load(Relaxed),
+                    EVICTIONS.load(Relaxed)
+                );
+                report_at += 900;
+            }
+        }
+        Ok(completed)
+    }
+
+    #[test]
+    #[ignore = "opt-in CPU stress with real Tekken and four concurrent clients"]
+    fn grammar_soak() -> Result<()> {
+        let Ok(value) = std::env::var("NANO_GRAMMAR_SOAK_SECONDS") else {
+            return Ok(());
+        };
+        let seconds = value.parse::<u64>()?;
+        ensure!((1..=86400).contains(&seconds), "invalid soak duration");
+        let mut tok = Tekken::load(Path::new(&std::env::var_os("TEKKEN_JSON").unwrap()))?;
+        tok.grammar_cache = GrammarCache::new(8 << 20);
+        ensure!(
+            TOK.grammar_cache.budget == 0,
+            "unset NANO_GRAMMAR_CACHE_MIB for the reference"
+        );
+        TOK.parsers()?;
+        tok.parsers()?;
+        let tok = &tok;
+        let started = Instant::now();
+        let runs = thread::scope(|scope| {
+            let clients: Vec<_> = (0..4)
+                .map(|client| scope.spawn(move || exercise_client(tok, client, started, seconds)))
+                .collect();
+            clients
+                .into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let cache = tok.grammar_cache.index.lock().unwrap();
+        assert!(runs.iter().all(|n| *n > 0));
+        assert!(cache.charged <= tok.grammar_cache.budget);
+        assert!(cache.entries.len() <= MAX_TEMPLATES);
+        assert!(HITS.load(Relaxed) > 0 && EVICTIONS.load(Relaxed) > 0);
+        eprintln!(
+            "CPU grammar soak elapsed={:.2}s clients={runs:?} retained={} entries={} hits={} evictions={}",
+            started.elapsed().as_secs_f64(),
+            cache.charged,
+            cache.entries.len(),
+            HITS.load(Relaxed),
+            EVICTIONS.load(Relaxed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON and NANO_GRAMMAR_BENCH=1; use --release --nocapture"]
+    fn benchmark_cache_and_masks() -> Result<()> {
+        if std::env::var("NANO_GRAMMAR_BENCH").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        const TRIALS: usize = 31;
+        let median_us = |mut samples: Vec<Duration>| {
+            samples.sort_unstable();
+            samples[TRIALS / 2].as_secs_f64() * 1e6
+        };
+        let mut tok = Tekken::load(Path::new(&std::env::var_os("TEKKEN_JSON").unwrap()))?;
+        let f = format(json!({"type":"object", "additionalProperties":false,
+            "properties":{"message":{"type":"string"}, "items":{"type":"array"}},
+            "required":["message","items"]}));
+        let compile = |tok: &Tekken| Grammar::compile(tok, Some(&f), None).map(Option::unwrap);
+        // Exclude one-time tokenizer and library initialization. Each pair
+        // measures the same schema with an empty index and an immediate hit.
+        drop(compile(&tok)?);
+        let (mut cold, mut hot) = (Vec::new(), Vec::new());
+        for _ in 0..TRIALS {
+            tok.grammar_cache = GrammarCache::new(32 << 20);
+            let start = Instant::now();
+            let mut first = compile(&tok)?;
+            cold.push(start.elapsed());
+            let start = Instant::now();
+            let mut hit = compile(&tok)?;
+            hot.push(start.elapsed());
+            assert!(Arc::ptr_eq(validator(&first), validator(&hit)));
+            assert_eq!(first.mask()?, hit.mask()?);
+        }
+        eprintln!(
+            "grammar median us ({TRIALS} trials): cold={:.1} hot={:.1} charge_bytes={}",
+            median_us(cold),
+            median_us(hot),
+            tok.grammar_cache.index.lock().unwrap().charged
+        );
+
+        let mut seeds = Vec::new();
+        for prefix in [
+            r#"{"message":""#,
+            r#"{"message":"ok","items":["#,
+            r#"{"message":"ok","items":[{"k":""#,
+            r#"{"message":"ok","items":[true,"#,
+        ] {
+            let mut g = compile(&tok)?;
+            feed(&mut g, prefix)?;
+            assert!(g.allowed.is_none());
+            seeds.push(g);
+        }
+        for n in [1, 2, 4] {
+            let (mut serial, mut parallel, mut total) = (Vec::new(), Vec::new(), Vec::new());
+            for trial in 0..TRIALS {
+                // Fresh independent snapshots; exclude cloning and mask copies.
+                let mut a = seeds[..n].to_vec();
+                let mut b = seeds[..n].to_vec();
+                let mut run_serial = || -> Result<_> {
+                    let start = Instant::now();
+                    a.iter_mut().try_for_each(Grammar::prepare_mask)?;
+                    serial.push(start.elapsed());
+                    Ok(())
+                };
+                let (span, wall) = if trial % 2 == 0 {
+                    run_serial()?;
+                    parallel_masks(&mut b)?
+                } else {
+                    let times = parallel_masks(&mut b)?;
+                    run_serial()?;
+                    times
+                };
+                parallel.push(span);
+                total.push(wall);
+                for (left, right) in a.iter_mut().zip(&mut b) {
+                    assert_eq!(left.mask()?, right.mask()?);
+                }
+            }
+            eprintln!(
+                "masks={n} median us/batch ({TRIALS} trials): serial={:.1} parallel={:.1} with_threads={:.1}",
+                median_us(serial),
+                median_us(parallel),
+                median_us(total)
+            );
         }
         Ok(())
     }
@@ -607,7 +1410,8 @@ mod tests {
             })
             .collect();
         let wide = json!({"type":"object", "allOf":many_keys});
-        assert!(check_schema(&wide, &wide, 0, &mut 512).is_err());
+        let mut fuel = MAX_SCHEMA_NODES;
+        assert!(check_schema(&wide, &wide, 0, &mut fuel, &mut 0).is_err());
         for schema in [
             json!({"type":"array","uniqueItems":true}),
             json!({"type":"object","properties":{"n":{"$ref":"file:///x"}}}),
@@ -647,7 +1451,7 @@ mod tests {
         let Phase::Json(json) = &mut g.phase else {
             unreachable!()
         };
-        json.validator = Arc::new(jsonschema::validator_for(&json!({"required":["k"]}))?);
+        json.parser.validator = Arc::new(jsonschema::validator_for(&json!({"required":["k"]}))?);
         assert!(g.advance(EOS).is_err());
         assert!(g.mask().is_err());
         Ok(())

@@ -705,6 +705,45 @@ mod tests {
 
     #[test]
     #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
+    fn endurance_edit_uses_a_real_checkpoint() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").context("missing tokenizer")?,
+        ))?;
+        // Keep the receipt check in tests/endurance.py tied to the actual
+        // Chat template, Tekken vocabulary and adaptive checkpoint planner.
+        let log = "The tide rose at dawn. The shore was quiet.\n".repeat(2048);
+        let prompt = |wind: &str| -> Result<Vec<u32>> {
+            let text = format!(
+                "{log}The wind turned {wind}.\n{log}Explain in a paragraph how the moon affects the tides."
+            );
+            serde_json::from_value::<Chat>(json!({
+                "messages":[{"role":"user","content":text}],
+                "chat_template_kwargs":{"enable_thinking":false}
+            }))?
+            .encode(&tok)
+        };
+        let fresh = prompt("west")?;
+        let edited = prompt("east")?;
+        let common = fresh
+            .iter()
+            .zip(&edited)
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert_eq!(
+            (fresh.len(), edited.len(), common),
+            (45_090, 45_090, 22_545)
+        );
+        let mut lengths = crate::engine::Checkpoints::default();
+        crate::engine::plan_checkpoints(&mut lengths, 0, fresh.len());
+        assert_eq!(
+            lengths.into_iter().filter(|&n| n <= common).max(),
+            Some(18_432)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
     fn thinking_hint_closes_only_the_requested_turn() -> Result<()> {
         let tok = Tekken::load(std::path::Path::new(
             &std::env::var_os("TEKKEN_JSON").context("missing tokenizer")?,

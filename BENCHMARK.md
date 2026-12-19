@@ -1,5 +1,228 @@
 # Nosia Nano — DGX Spark measurements
 
+## 8.0 experimental context
+
+The `1m-experimental` image reads the checkpoint metadata without uploading
+weights when run with `/model inspect`. For revision
+`9cd610c3f4de49ebdaed5ca745acee74757713d6` and six snapshots it reports
+these startup estimates, in bytes:
+
+| Sessions | Fixed | Session state | Full K/V + DSA | Margin | Required |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 71,080,113,792 | 407,321,600 | 12,079,595,520 | 4,294,967,296 | 87,861,998,208 |
+| 2 | 71,080,113,792 | 814,643,200 | 24,159,191,040 | 4,294,967,296 | 100,348,915,328 |
+
+These are calculated budgets. Physical cache mappings grow by 90 MiB per
+8,192 rows per session on the tested GB10. `NANO_TRUSTED_GB10=1 bash
+scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with
+synthetic data under Compute Sanitizer. `test_paged_selection` checks 416 rows
+against an independent tie-breaking and attention oracle. It replays graphs
+after remapping, including the transitions at 4K, 8K, 16K and 32K and the
+last target and draft positions at 1M. The measured result on GB10 was
+851,968 matching indices and 1,703,936 matching attention values under
+memcheck, initcheck and synccheck. The additional decode check compares
+262,144 FP32 scores and 32,768 output values on the original and tuned
+paths. It uses distinct scores for each client and covers target layer 7
+and draft layer 8, including graph replay after remapping. The inputs are
+synthetic. Retrieval with the checkpoint requires the three runs below.
+`python3 tests/context.py --self-test`
+checks the report reader without a GPU.
+
+### Offline boundary checks
+
+The scheduler can exercise the exact retrieval prompts with the real
+Tekken tokenizer and native host checkpoint planner, without loading
+weights. This covers the 512K and 1M inputs in the paged build. It checks
+the embedded code, final question, prompt limits, cache reuse immediately
+before and after each checkpoint, salt separation, a concurrent fork and
+two synthetic 32-token outputs.
+
+```bash
+TEKKEN_JSON="$MODEL_DIR/tekken.json" CUDA_VISIBLE_DEVICES='' \
+  cargo test --release --frozen --features paged-context \
+  scheduler::tests::boundary_prompt_and_fork -- --exact --ignored --nocapture
+```
+
+Run with `--features long-context` for the original 512K profile or omit
+the feature flag for 270K. The model is mocked: this measures neither
+generation quality nor GPU speed. Use the separate full-model test below
+to check that the model actually retrieves the code.
+
+### Full-model comparison
+
+Use an exclusive GB10 with no inference server or other GPU workload. Run
+from one reviewed Git commit. The following three invocations each load the
+checkpoint and perform two long prefills. They run sequentially. `MODEL_DIR`
+must contain the pinned checkpoint. Keep the original logs with the report.
+
+```bash
+set -euo pipefail
+export NANO_TEST_DIR="$(realpath "$MODEL_DIR")" NANO_ISOLATED_GPU=1
+out=$(mktemp -d)
+git diff --exit-code HEAD
+manifest="$PWD/model.sha256"
+(cd "$NANO_TEST_DIR" && sha256sum -c "$manifest") > "$out/weights.log"
+{
+    git rev-parse HEAD
+    rustc --version
+    nvcc --version
+    nvidia-smi --query-gpu=name,uuid,driver_version --format=csv
+} > "$out/environment.log"
+run_context() {
+    cargo test --release --frozen --features "$1" "gpu_tests::$2" -- \
+        --exact --ignored --nocapture --test-threads=1 > "$out/$3.log" 2>&1
+}
+run_context long-context gpu_context_boundary long
+run_context paged-context gpu_matched_512k matched
+run_context paged-context gpu_context_boundary full
+python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
+    --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
+    > "$out/context.json"
+```
+
+The 512K tests use the same 524,256 input IDs. Both must recover the code
+near the start of the prompt and agree on all 32 generated IDs and both MTP
+counters. With two identical streams and 31 intervals each, at most 60
+proposals are possible: the final interval alone cannot start a pair.
+The reader verifies the tokenizer digest and independently decodes
+all three streams of IDs before accepting the reported answers. The 1M
+test uses 1,048,544 input IDs. Each test checks both MTP streams against
+its own target-only run. The two boundary tests consume the last legal
+position and reject a further step. The paged tests also check the byte
+count after cloning, releasing a session, replaying and resetting the cache.
+
+`load`, `target`, `prefill`, `fork` and `decode` report elapsed seconds,
+peak process MiB from `nvidia-smi`, and minimum host available and swap-free
+KiB from `/proc/meminfo`. The sampler waits 250 ms between reads and takes
+a final sample. Brief spikes may fall between samples. Host and GPU memory
+share the same physical pool on GB10; never add these figures. Decode
+throughput counts 31 intervals per stream, excluding the two first tokens.
+Keep stdout and stderr together as shown. The reader checks the exact test
+name, phase order, PID, field sets, maximum sample count for each interval,
+the final boundary record and the timed Rust success line. The five phase
+durations must fit inside the test duration. A synthetic log can exercise
+these checks but cannot establish GPU performance or retrieval accuracy.
+The comparison describes one retrieval case. Broader quality, endurance
+and full-model memory measurements are still pending.
+
+## 7.4 candidate — qualification protocol
+
+Use the same `tests/performance.py` from this checkout for both servers.
+Point `NANO_BASE_URL` and `NANO_API_KEY_FILE` at an isolated server. Supply
+the precise build and checkpoint identifiers as documented by `--help`.
+The reference must identify itself as Nosia Nano 7.3.0. With the candidate,
+enable only the indicated option. For example, use `NANO_CONSTRAINED_MTP=1`
+on the server with `--variant pairs` on the client:
+
+```sh
+python3 tests/performance.py --commit "$BASE_SHA" --label 7.3 --output ref.json
+python3 tests/performance.py --commit "$TEST_SHA" --label 7.4 --variant pairs --output pairs.json
+python3 tests/performance.py --compare ref.json pairs.json --variant pairs --target schema
+```
+
+Every run includes one warmup and two series of five rounds. Each round
+includes cold 4K and 32K prompts, ordinary decode, code, prose and a strict
+schema. Reports record the observed switches, committed prompt and answer
+hashes, scheduler timings, cold token counts and MTP counters. The comparison
+requires identical outputs and counts, at least 3% median throughput gain on
+each target and at most 2% regression elsewhere in each series. Exit 1 means
+the timings are inconclusive; exit 2 means invalid evidence. Raw token ID
+comparisons on the actual checkpoint remain a separate release requirement.
+
+An initial CPU microbenchmark on the GB10 with the real Tekken vocabulary
+(31 trials) measured 278.0 µs for cold compilation and 5.1 µs on a cache hit.
+At four clients, mask preparation took 298.9 µs serially and 424.4 µs with
+thread startup included. These timings cover only the CPU components. All
+experimental optimizations remain disabled by default.
+
+### 7.4 GB10 results
+
+These are measurements of isolated 7.4 configurations on one GB10 with the
+512K × 4 profile, FP4 and MTP. The reference was 7.3.0 (`294652c`). The
+two figures in each cell are medians of five cold requests each, in tokens/s. The first two
+rows count prompt tokens over server prefill time. The remaining rows
+count intervals between generated tokens, excluding the first token.
+
+| Workload | 7.3.0 | Projected sparse | Joined | Joined sparse |
+|---|---:|---:|---:|---:|
+| 4K prefill | 4899.34 / 4898.69 | 5094.03 / 5096.46 | 5722.93 / 5718.82 | 5691.22 / 5672.47 |
+| 32K prefill | 4773.42 / 4762.66 | 5026.82 / 5053.28 | 5091.43 / 5075.11 | 5067.79 / 5051.30 |
+| Ordinary decode | 76.62 / 76.02 | 80.83 / 81.31 | 80.88 / 81.25 | 80.61 / 80.65 |
+| Code | 79.96 / 79.75 | 85.85 / 86.23 | 85.11 / 85.24 | 84.83 / 85.85 |
+| Prose | 71.22 / 71.14 | 75.68 / 75.81 | 75.16 / 75.06 | 75.46 / 75.39 |
+| Strict JSON | 52.94 / 53.73 | 87.06 / 86.41 | 84.34 / 84.62 | 85.61 / 86.24 |
+
+`throughput-projected-sparse` used `c7a9731`. `throughput-joined` and
+`throughput-joined-sparse` used `79afbd3`. Each passed the two-series
+thresholds against 7.3. The reference and candidates ran in separate
+windows; thermals and background load can affect small differences.
+On the joined build, 60 direct continuations across five inputs matched
+the target IDs, all 262,144 FP32 prefill logits and MTP counts. Prefix
+copies and replay at 2,048 and 26,624 tokens retained exact logits.
+The 7.8 client completed 30/30 tasks on each sparse server in this table.
+
+**Decode attention.** The next isolated 7.4 build, `6587437`, added
+`NANO_GB10_DECODE_ATTENTION` to the joined configurations. The table
+uses the same 7.3.0 reference, workloads and two series of five requests.
+
+| Workload | Attention (tokens/s) | Gain vs 7.3.0 | Gain vs joined |
+|---|---:|---:|---:|
+| 4K prefill | 5739.81 / 5731.79 | +17.15 / +17.01% | +0.29 / +0.23% |
+| 32K prefill | 5095.41 / 5088.17 | +6.75 / +6.83% | +0.08 / +0.26% |
+| Ordinary decode | 81.04 / 80.82 | +5.76 / +6.32% | +0.20 / −0.52% |
+| Code | 85.74 / 85.82 | +7.22 / +7.61% | +0.73 / +0.68% |
+| Prose | 75.85 / 75.42 | +6.50 / +6.02% | +0.92 / +0.48% |
+| Strict JSON | 84.94 / 84.86 | +60.45 / +57.93% | +0.71 / +0.29% |
+
+`throughput-attention` cleared the six throughput thresholds against
+7.3.0. Compared with `throughput-joined`, all changes were below one
+percentage point in magnitude. The [kernel timings](tests/decode_heads.md)
+exclude projections and most of the model. The isolated server runs do
+not establish a 3% incremental benefit from the attention switch.
+Keep the switch off by default.
+
+| Workload | Attention sparse (tokens/s) | Gain vs 7.3.0 | Gain vs joined sparse |
+|---|---:|---:|---:|
+| 4K prefill | 5765.50 / 5712.26 | +17.68 / +16.61% | +1.31 / +0.70% |
+| 32K prefill | 5118.16 / 5085.97 | +7.22 / +6.79% | +0.99 / +0.69% |
+| Ordinary decode | 81.80 / 80.97 | +6.76 / +6.51% | +1.47 / +0.40% |
+| Code | 86.66 / 86.25 | +8.38 / +8.15% | +2.15 / +0.46% |
+| Prose | 76.47 / 76.06 | +7.37 / +6.91% | +1.34 / +0.88% |
+| Strict JSON | 86.93 / 86.71 | +64.20 / +61.38% | +1.54 / +0.54% |
+
+`throughput-attention-sparse` also cleared all six thresholds against
+7.3.0. Its incremental gains against `throughput-joined-sparse` ranged
+from 0.40% to 2.15%. Full HTTP time fell by 14.15 / 13.35% for 4K and
+36.39 / 35.42% for strict JSON against 7.3.0. The agent client completed
+30/30 tasks including 10 retries. On separate warm streaming workloads,
+seven repetitions gave 94.91 tokens/s for the schema, 87.19 for a named
+tool and 250.19 in aggregate for four concurrent schema requests.
+
+The direct test on `6587437` checked 70 continuations (14 configurations
+and five inputs) against the reference IDs, MTP counts and all 262,144
+FP32 prefill logits. Six cross-session prefix copies and replays matched
+at 2,048 and 26,624 tokens. The strict JSON workload was checked
+separately over HTTP.
+
+**Concurrency cost.** With the same `79afbd3` sparse image, toggling only
+`NANO_GB10_FIRST_PAIR` changed how long a second request waited. A 46-token
+code prompt arrived about 7 ms into a 4,096-token prompt. Both requested
+one token. The server reported one active job and one queued job before
+the first block finished. After one warmup, two series of five pairs gave
+the following median HTTP durations, including transport:
+
+| Request | Original windows | Joined first block |
+|---|---:|---:|
+| 4,096 tokens | 897.19 / 898.03 ms | 721.59 / 723.45 ms |
+| 46 tokens | 461.29 / 463.65 ms | 808.56 / 811.35 ms |
+
+The short request took an extra 347.27 / 347.70 ms. From `6587437` onward
+the scheduler keeps the 2,048-token boundary if it already knows about
+another active or waiting request. An arrival during a running CUDA block
+still cannot interrupt it. Leave grouping off when interactive latency
+takes priority. These results do not establish throughput or retrieval
+accuracy for the experimental 1M profile.
+
 ## 7.2.2 — Filtered sampling
 
 On 18 December 2026, the Docker 512K × 4 service ran on one DGX Spark GB10

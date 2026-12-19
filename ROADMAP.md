@@ -17,6 +17,19 @@ for future releases depend on measurements on that hardware.
 
 ## 7.4 — Faster agents
 
+The candidate includes [independent switches](README.md#agent-performance-options)
+and keeps the 7.3 algorithms by default. Qualification requires fixed-seed
+equivalence and repeated performance gains on an idle GB10. The isolated
+HTTP comparisons and raw-token tests are described in the README.
+
+On the 512K × 4 test server, the projected sparse, joined and tuned
+attention configurations cleared the throughput thresholds on all six
+workloads against 7.3.0. The additional attention optimization alone
+fell short of 3% against the previous configuration. See
+[the measurements and concurrency limits](BENCHMARK.md#74-gb10-results).
+These measurements apply to the specified 7.4 builds. Repeat the comparisons
+on the eventual release candidate before changing any defaults.
+
 - Measure grammar compilation time, mask computation, CUDA transfers and
   time to first token separately. Cache immutable compiled grammars within
   a memory budget. Keep parser state private to each request.
@@ -31,6 +44,10 @@ for future releases depend on measurements on that hardware.
 
 ## 7.5 — Shared service
 
+The local candidate implements the shared server, including per-client
+admission and drain. Socket tests exercise the HTTP boundary without
+loading weights. Live concurrent model and shutdown trials remain pending.
+
 - Add revocable, independently scoped keys for inference and metrics.
   Partition prefix reuse by authenticated client and `cache_salt`.
 - Introduce per-client queue and token limits, fair admission and configurable
@@ -41,6 +58,36 @@ for future releases depend on measurements on that hardware.
   for existing local clients.
 
 ## 7.6 — Compatibility and distribution
+
+The candidate includes [multiple choices](README.md#multiple-choices).
+Hosted CI runs `bash scripts/check-cpu.sh` and `docker build --target
+cpu-tests .` without GPU access. `scripts/check-gb10.sh` is manual and
+requires a trusted local checkout, `NANO_TRUSTED_GB10=1`, `MODEL_DIR` and
+`NANO_SCHEMA_SUITE` pointing at `tests/draft2020-12` from
+[JSON Schema Test Suite 23.2.0](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/95fe6ca20a90a019f4538f3670b6dd49d91dfdee).
+Use `python3 tests/compatibility.py --self-test --suite "$NANO_SCHEMA_SUITE"`
+for offline fixtures or `uv run --no-project --with 'openai>=2,<3' python
+tests/compatibility.py --live --suite "$NANO_SCHEMA_SUITE"` for an isolated
+server. Generation probes cover a subset of schemas. Live SDK and OpenCode
+tests remain separate from the CPU checks. No response persistence is enabled.
+
+For an intermediate check without weights, use a real SDK against the Rust
+connection handler on an ephemeral loopback port. The handler uses Tekken,
+the request queue and the normal HTTP and SSE encoders. A test worker supplies
+token IDs, exercises interrupted streaming, and completes multiple choices
+in reverse order. A fresh key is generated for the test. The final requests
+use a shared array of `CONTEXT - 2` Tekken IDs, reserve two tokens per choice,
+then exercise the length and vocabulary limits. This checks the protocol,
+admission and cancellation; it does not measure inference or schema quality.
+
+```sh
+export TEKKEN_JSON="$MODEL_DIR/tekken.json"
+for features in sdk-tests sdk-tests,long-context sdk-tests,paged-context; do
+  CUDA_VISIBLE_DEVICES='' uv run --no-project --with 'openai==2.54.0' \
+    cargo test --frozen --features "$features" server::sdk_tests::python_client_loopback \
+    -- --exact --ignored --nocapture || exit 1
+done
+```
 
 - Support multiple choices (`n > 1`) with independent seeds, SSE indices,
   usage accounting and explicit admission limits.
@@ -54,6 +101,22 @@ for future releases depend on measurements on that hardware.
 
 ## 7.7–7.9 — Validation before 8.0
 
+7.7 includes a [benchmark client and receipt checks](tests/sparkmodelbench.md).
+The CPU checks use synthetic data. A fresh complete run on each candidate
+profile is still required before comparing scores.
+
+7.8 adds [streaming agent tasks](README.md#agent-tasks) and offline fixtures.
+Run both protocols against the candidate before reporting model accuracy.
+The 7.8 client also completed all 30 scenarios on each of the isolated
+7.4 builds `cc1f5c8`, `c7a9731`, `79afbd3` and `6587437`, including ten
+recovery cases per build.
+These runs exercise the test client on earlier server code.
+
+7.9 adds [four-client endurance](README.md#four-client-endurance).
+The hardware gate requires a validated 24-hour trace. Every power sample
+must be attributable to the same process on an exclusive GPU. Offline
+fixtures and short runs exercise the collector and validator only.
+
 - Rerun the full SparkModelBench protocol for the candidate release. Keep
   historical receipts separate. Report the exact commit, profile, sampling
   settings, checkpoint, driver and toolchain with each measurement.
@@ -65,10 +128,14 @@ for future releases depend on measurements on that hardware.
 
 ## 8.0 — Context and memory architecture
 
-Prototype a 1,048,576-token profile with fewer sessions, paged K/V storage
-and bounded recurrent checkpoints. Measure peak unified memory during model
-load, prefill, speculative decoding and concurrent cache growth. Compare
-retrieval, quality and latency with the 512K profile on the same machine.
+The [experimental 1M profile](README.md#experimental-1m-context) supports
+one or two sessions, paged K/V and DSA storage and at most six recurrent
+checkpoints per session. The [qualification protocol](BENCHMARK.md#80-experimental-context)
+compares retrieval, token IDs, latency and sampled memory peaks during load,
+prefill, prefix copy and speculative decoding with the 512K profile.
+On the GB10, synthetic CUDA graph replays at the 1M boundary reproduced
+all 262,144 reference scores and 32,768 values in the tuned decode test.
+Full-model measurements and long-context quality evaluation remain pending.
 
 Ship 1M only after exact-boundary, out-of-memory recovery, isolation and
 long-context quality checks pass on a single GB10. Keep both existing

@@ -2,7 +2,8 @@
 #include "ops.cuh"
 
 namespace dsa {
-constexpr int batch = 512;
+// Keep score and mask scratch within the 512K profile budget.
+constexpr int batch = CONTEXT > 524288 ? 256 : 512;
 constexpr int bins = 2048, parts = 32;
 constexpr int shortlist = 16384, warps = 16, prune_start = 32768;
 static_assert(CONTEXT % 64 == 0, "Score tiles fill the last 64-key block");
@@ -281,6 +282,56 @@ __global__ void prefill_cut(Workspace *ws, int start) {
         ws->cuts[row] = cut;
 }
 
+// Only unpruned prompt rows can take this path. Retain the exact 32-bit
+// scores across the three radix passes, including the last partial stripe.
+template <int Limit> __global__ void cached_cut(Workspace *ws, int start) {
+    static_assert(Limit % threads == 0 && Limit <= prune_start);
+    constexpr int stripes = Limit / threads;
+    int t = threadIdx.x, row = blockIdx.x, length = start + row + 1;
+    if (length <= WINDOW)
+        return;
+    unsigned values[stripes];
+#pragma unroll
+    for (int j = 0; j < stripes; j++) {
+        int i = t + j * threads;
+        values[j] = i < length ? ws->scores[row][i] : 0;
+    }
+    __shared__ int hist[bins];
+    Cut cut{0, WINDOW};
+    unsigned mask = 0;
+#pragma unroll 1
+    for (int digit = 0; digit < 3; digit++) {
+        int shift = digit == 0 ? 21 : digit == 1 ? 10 : 0;
+#pragma unroll
+        for (int i = t; i < bins; i += threads)
+            hist[i] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < stripes; j++)
+            if (t + j * threads < length && (values[j] & mask) == cut.value)
+                atomicAdd(&hist[(values[j] >> shift) & (bins - 1)], 1);
+        __syncthreads();
+        cut = choose(hist, shift, cut);
+        mask = ~0u << shift;
+    }
+    if (!t)
+        ws->cuts[row] = cut;
+}
+
+inline void threshold(Workspace *ws, int rows, int first, bool cached) {
+    int end = first + rows;
+    if (!cached || end > prune_start)
+        prefill_cut<<<rows, threads>>>(ws, first);
+    else if (end <= 4096)
+        cached_cut<4096><<<rows, threads>>>(ws, first);
+    else if (end <= 8192)
+        cached_cut<8192><<<rows, threads>>>(ws, first);
+    else if (end <= 16384)
+        cached_cut<16384><<<rows, threads>>>(ws, first);
+    else
+        cached_cut<32768><<<rows, threads>>>(ws, first);
+}
+
 // Decode has too few rows to fill the device. Stripe each histogram over
 // multiple CTAs and combine their counts before selecting the next digit.
 __device__ inline int row_length(int start, const int *position, int row, const Lane *lanes) {
@@ -386,7 +437,7 @@ constexpr size_t SELECT_BYTES = sizeof(dsa::Workspace);
 // order, with smaller indices winning ties. The scratch buffer is stream-local.
 inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *output,
                        void *scratch, int n, int start, const int *position,
-                       const Lane *lanes = nullptr, int layer = 0) {
+                       const Lane *lanes = nullptr, int layer = 0, bool cached = false) {
     if (!position && !lanes && start + n <= WINDOW)
         return;
     auto *ws = static_cast<dsa::Workspace *>(scratch);
@@ -411,7 +462,7 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
                 dsa::estimate<<<rows, dsa::threads>>>(ws, first);
                 dsa::prune<<<rows, dsa::warps * 32>>>(ws, first);
             }
-            dsa::prefill_cut<<<rows, dsa::threads>>>(ws, first);
+            dsa::threshold(ws, rows, first, cached);
         }
         int blocks = std::min((length + 255) / 256, prune ? dsa::shortlist / 256 : 256);
         dsa::mark<<<dim3(blocks, rows), 256>>>(ws, first, position, prune, lanes);

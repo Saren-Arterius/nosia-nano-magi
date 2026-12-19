@@ -208,7 +208,73 @@ pub struct Generation {
     resample: bool,
 }
 
+// Shared with cuda/sparse_draft.cuh. A zero count selects the normal
+// proposal graph. All padding IDs are zero because GEMV reads 256 rows.
+#[repr(C)]
+pub(crate) struct SparseDraft {
+    seed: u64,
+    position: i32,
+    temperature: f32,
+    pub(crate) count: usize,
+    ids: [u32; 256],
+}
+const _: () = assert!(size_of::<SparseDraft>() == 1048);
+
+impl SparseDraft {
+    pub(crate) const EMPTY: Self = Self {
+        seed: 0,
+        position: 0,
+        temperature: 0.,
+        count: 0,
+        ids: [0; 256],
+    };
+
+    fn from_mask(mask: &[u32], opt: Options, min_tokens: usize) -> Self {
+        let mut draft = Self {
+            seed: opt.seed,
+            position: opt.position,
+            temperature: if opt.top_k == 1 || opt.top_p == 0. {
+                0.
+            } else {
+                opt.temperature
+            },
+            ..Self::EMPTY
+        };
+        for (i, &word) in mask.iter().enumerate() {
+            let mut bits = word;
+            if i == 0 && (opt.position as usize) < min_tokens {
+                bits &= !(1 << crate::chat::EOS);
+            }
+            while bits != 0 {
+                if draft.count == draft.ids.len() {
+                    return Self::EMPTY;
+                }
+                draft.ids[draft.count] = i as u32 * 32 + bits.trailing_zeros();
+                draft.count += 1;
+                bits &= bits - 1;
+            }
+        }
+        draft
+    }
+}
+
 impl Generation {
+    pub(crate) fn sparse_draft(&mut self) -> Result<SparseDraft> {
+        if self.bias.is_some() || !self.can_pair() {
+            return Ok(SparseDraft::EMPTY);
+        }
+        let mask = self.grammar.as_mut().unwrap().mask_words()?;
+        Ok(SparseDraft::from_mask(mask, self.options, self.min_tokens))
+    }
+
+    pub fn can_pair(&self) -> bool {
+        self.grammar.is_some() && self.history.is_none() && self.options.top_n < 0
+    }
+
+    pub fn grammar_mut(&mut self) -> Option<&mut Grammar> {
+        self.grammar.as_mut()
+    }
+
     // Keep the 7.2.2 prediction when only inspecting logprobs. Otherwise the
     // normal head still checks routing and logits, but skip its random draw.
     pub fn target(&self, decoding: Decoding) -> Decoding {
@@ -271,6 +337,50 @@ impl Generation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_draft_keeps_vocabulary_order_and_excludes_early_eos() {
+        let mut mask = vec![0u32; VOCAB / 32];
+        let mut opt = Options {
+            seed: u64::MAX,
+            position: 17,
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.,
+            repetition: 1.,
+            frequency: 0.,
+            presence: 0.,
+            mask_eos: 0,
+            top_n: -1,
+            original: -1,
+        };
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 0).count, 0);
+        for id in [0, 2, 31, 32, 65536, 131072, 196608, VOCAB - 1] {
+            mask[id / 32] |= 1 << (id % 32);
+        }
+        let draft = SparseDraft::from_mask(&mask, opt, 18);
+        assert_eq!(draft.position, 17);
+        assert_eq!(draft.seed, u64::MAX);
+        assert_eq!(draft.temperature, 0.7);
+        assert_eq!(draft.count, 7);
+        assert_eq!(&draft.ids[..7], &[0, 31, 32, 65536, 131072, 196608, 262143]);
+        assert!(draft.ids[7..].iter().all(|&id| id == 0));
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 17).count, 8);
+        opt.top_p = 0.;
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 0).temperature, 0.);
+        opt.top_p = 1.;
+        opt.top_k = 1;
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 0).temperature, 0.);
+        mask.fill(0);
+        mask[..8].fill(u32::MAX);
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 0).count, 256);
+        mask[VOCAB / 32 - 1] = 1 << 31;
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 0).count, 0);
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 18).ids[255], 262143);
+        mask.fill(u32::MAX);
+        assert_eq!(SparseDraft::from_mask(&mask, opt, 18).count, 0);
+    }
 
     #[test]
     #[ignore = "GB10 and TEKKEN_JSON; uses synthetic logits, no model weights"]

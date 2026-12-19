@@ -7,13 +7,14 @@ x-read-only-file: &file
 
 services:
   nano:
-    image: nosia-nano:7.3.0-${NANO_PROFILE:-512k}
+    image: nosia-nano:8.0.0-${NANO_PROFILE:-512k}
     platform: linux/arm64
     build:
       context: .
       args:
         PROFILE: ${NANO_PROFILE:-512k}
     restart: unless-stopped
+    stop_grace_period: ${NANO_STOP_GRACE:-45s}
     init: true
     gpus: all
     user: "${NANO_UID:-1000}:${NANO_GID:-1000}"
@@ -22,6 +23,23 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       - NANO_SESSIONS
+      - NANO_DRAIN_SECONDS
+      - NANO_GRAMMAR_CACHE_MIB
+      - NANO_PARALLEL_MASKS
+      - NANO_PARTIAL_TOP_K
+      - NANO_FAST_TOP_K
+      - NANO_FUSED_PREFILL
+      - NANO_NATIVE_EXPERT
+      - NANO_GB10_KERNELS
+      - NANO_SHARED_INT4
+      - NANO_GB10_PIPELINE
+      - NANO_GB10_FUSION
+      - NANO_GB10_PROJECTIONS
+      - NANO_GB10_FIRST_PAIR
+      - NANO_GB10_DECODE_ATTENTION
+      - NANO_CONSTRAINED_MTP
+      - NANO_SPARSE_DRAFT
+      - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key
     ports:
       - "127.0.0.1:${NANO_PORT:-8888}:18765"

@@ -100,11 +100,44 @@ def run():
     assert usage["prompt_tokens_details"]["cached_tokens"] == len(prefix)
     assert replay == complete(salt=uuid.uuid4().hex, prompt=prefix, **filtered[2])[0]
 
+    # Each choice gets its own random stream. Reconstruct the two individual
+    # requests independently, then compare buffered and multiplexed results.
+    params = {
+        **filtered[2],
+        "n": 2,
+        "prompt": PROMPT,
+        "max_tokens": 48,
+        "ignore_eos": True,
+    }
+    expected = []
+    for i in range(2):
+        seed = (params["seed"] + i * 0x9E3779B97F4A7C15 + 2**63) % 2**64 - 2**63
+        expected.append(generate({**filtered[2], "seed": seed}))
+    with send(BASE + "/completions", params) as response:
+        group = json.load(response)
+    assert [c["index"] for c in group["choices"]] == [0, 1]
+    assert [c["text"] for c in group["choices"]] == expected
+    assert group["usage"]["completion_tokens"] == 96
+    with send(
+        BASE + "/completions",
+        {**params, "stream": True, "stream_options": {"include_usage": True}},
+    ) as response:
+        lines = [line[6:].strip() for line in response if line.startswith(b"data: ")]
+    assert lines.pop() == b"[DONE]"
+    frames = list(map(json.loads, lines))
+    assert frames.pop()["usage"]["completion_tokens"] == 96
+    for index in range(2):
+        chunks = [
+            c for frame in frames for c in frame["choices"] if c["index"] == index
+        ]
+        assert "".join(c["text"] for c in chunks) == expected[index]
+        assert chunks[-1]["finish_reason"] == "length"
+
     for bad in [
         {"temperature": -1},
         {"temperature": 2.1},
         {"seed": 0.1},
-        {"n": 2},
+        {"n": 5},
         {"top_k": 2.5},
         {"top_k": -2},
         {"top_k": 262145},

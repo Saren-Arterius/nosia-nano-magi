@@ -17,13 +17,25 @@ ARG PROFILE=512k
 RUN --network=none case "$PROFILE" in \
       270k) set -- ;; \
       512k) set -- --features long-context ;; \
-      *) echo 'PROFILE must be 270k or 512k' >&2; exit 1 ;; \
+      1m-experimental) set -- --features paged-context ;; \
+      *) echo 'PROFILE must be 270k, 512k or 1m-experimental' >&2; exit 1 ;; \
     esac && cargo build --frozen --release "$@"
+
+# Hosted ARM64 CI compiles CUDA with nvcc and runs CPU tests without
+# mounting a GPU, a model directory or any credentials.
+FROM build AS cpu-tests
+COPY test_sessions.py ./
+RUN --network=none cargo test --frozen && cargo test --frozen --features long-context
+# Only the VMM profile links the driver directly. Allow the loader to find
+# the toolkit stub in this test stage; the runtime uses the NVIDIA driver.
+RUN --network=none mkdir /test-driver && \
+    ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" /test-driver/libcuda.so.1 && \
+    LD_LIBRARY_PATH="/test-driver:${LD_LIBRARY_PATH}" cargo test --frozen --features paged-context
 
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
 ARG PROFILE=512k
 LABEL org.opencontainers.image.title="Nosia Nano ${PROFILE}" \
-      org.opencontainers.image.version="7.3.0" \
+      org.opencontainers.image.version="8.0.0" \
       org.opencontainers.image.source="https://github.com/dilolabs/nosia-nano"
 COPY --from=build /libs/ /usr/local/cuda/targets/sbsa-linux/lib/
 COPY --from=build /usr/share/doc/libcublas-13-0/copyright /usr/share/doc/libcublas-13-0/

@@ -1,17 +1,19 @@
 //! All slot transitions and engine calls happen on the thread that loaded the GPU.
 use crate::{
+    access::Client,
     chat::EOS,
-    engine::{Checkpoints, Decoding, Engine, SLOTS, VERIFY},
-    generation::{Generation, Selection},
+    engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
+    generation::{Generation, Selection, SparseDraft},
     metrics::{Metrics, Outcome, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
     cmp::Reverse,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Instant,
 };
@@ -26,6 +28,16 @@ pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
         (start + BLOCK).min(length)
     }
 }
+// Joining the dense first window saves one pass over expert weights when
+// the aligned part has an even number of windows. Keep scored prompts on
+// their original GEMM shapes, and leave the final partial window alone.
+pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, scores: bool) -> usize {
+    if start == 0 && join && !scores && length >= 2 * BLOCK && (length / BLOCK).is_multiple_of(2) {
+        2 * BLOCK
+    } else {
+        prefill_end(start, length)
+    }
+}
 // Paired verification can emit two tokens per slot. Admit waiting prompts
 // sooner while allowing every running stream to make progress between blocks.
 const DECODE_STEPS: usize = 2;
@@ -33,12 +45,17 @@ const OUTPUT_CAPACITY: usize = 64;
 
 pub struct Prompt {
     pub ids: Arc<[u32]>,
-    pub cache_salt: Option<String>,
+    pub cache_salt: Option<Arc<str>>,
+    // Supplied only by the authenticated queue, never by the request body.
+    pub client: Option<String>,
 }
 
 impl Prompt {
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        if next.score || self.cache_salt != next.prompt.cache_salt {
+        if next.score
+            || self.client != next.prompt.client
+            || self.cache_salt != next.prompt.cache_salt
+        {
             return 0;
         }
         // Check each token at most once. A partial final window is usable
@@ -65,6 +82,7 @@ pub struct Request {
 }
 
 pub struct Chunk {
+    pub index: usize,
     pub ids: Vec<u32>,
     pub selection: Option<Selection>,
     pub cached_tokens: usize,
@@ -75,34 +93,141 @@ pub struct Chunk {
 const OPEN: u8 = 0;
 const CANCELLED: u8 = 1;
 const STOP_STRING: u8 = 2;
+const OVERFLOW: u8 = 3;
+
+struct ChoiceState {
+    signal: AtomicU8,
+    // Either cancellation or admission takes the pending reservation, once.
+    queued: Mutex<Option<Permit>>,
+}
+
+#[derive(Debug)]
+pub struct ChoiceFailure {
+    pub index: usize,
+    message: String,
+}
+
+impl std::fmt::Display for ChoiceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ChoiceFailure {}
 
 pub struct Output {
-    pub rx: Receiver<Result<Chunk>>,
-    state: Arc<AtomicU8>,
+    pub rx: Receiver<Result<Chunk, ChoiceFailure>>,
+    states: Vec<Arc<ChoiceState>>,
 }
 
 impl Output {
-    pub fn stop(&self) {
-        self.state.store(STOP_STRING, Ordering::Relaxed);
+    pub fn stop(&self, index: usize) {
+        self.states[index]
+            .signal
+            .store(STOP_STRING, Ordering::Relaxed);
+    }
+
+    pub fn check_delivery(&self, done: &[bool]) -> Result<()> {
+        for (index, state) in self.states.iter().enumerate() {
+            ensure!(
+                done[index] || state.signal.load(Ordering::Acquire) != OVERFLOW,
+                "generation interrupted: output queue full for choice {index}"
+            );
+        }
+        Ok(())
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        let _ = self
-            .state
-            .compare_exchange(OPEN, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
+        for state in &self.states {
+            let _ = state.signal.compare_exchange(
+                OPEN,
+                CANCELLED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            state.queued.lock().unwrap().take();
+        }
     }
 }
 
 pub struct Job {
+    index: usize,
     request: Request,
+    _permit: Option<Permit>,
+    interactive: bool,
     ticket: Ticket,
-    tx: SyncSender<Result<Chunk>>,
-    state: Arc<AtomicU8>,
+    tx: SyncSender<Result<Chunk, ChoiceFailure>>,
+    state: Arc<ChoiceState>,
 }
 
 impl Job {
+    // Report saturation outside the channel: another choice may own a sender
+    // for a long time. Never block the GPU waiting for a slow HTTP worker.
+    fn send(&self, item: Result<Chunk, ChoiceFailure>) -> bool {
+        match self.tx.try_send(item) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(_)) => {
+                let _ = self.state.signal.compare_exchange(
+                    OPEN,
+                    OVERFLOW,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                false
+            }
+        }
+    }
+
+    fn report_failure(&self, error: &anyhow::Error) {
+        self.send(Err(ChoiceFailure {
+            index: self.index,
+            message: format!("{error:#}"),
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn seed(&self) -> u64 {
+        self.request.decoding.seed
+    }
+    #[cfg(test)]
+    pub fn prompt_length(&self) -> usize {
+        self.request.prompt.ids.len()
+    }
+    #[cfg(test)]
+    pub fn fixture_error(&self) {
+        self.report_failure(&anyhow!("failed decode"));
+    }
+    #[cfg(test)]
+    pub fn fixture(&self, ids: &[u32], cached_tokens: usize) -> Result<()> {
+        self.fixture_chunk(ids, cached_tokens, true)
+    }
+
+    #[cfg(all(test, feature = "sdk-tests"))]
+    pub fn fixture_cancelled(&self) -> bool {
+        self.state.signal.load(Ordering::Acquire) == CANCELLED
+    }
+
+    #[cfg(all(test, feature = "sdk-tests"))]
+    pub fn fixture_prompt(&self) -> &Arc<[u32]> {
+        &self.request.prompt.ids
+    }
+
+    #[cfg(test)]
+    pub fn fixture_chunk(&self, ids: &[u32], cached_tokens: usize, finished: bool) -> Result<()> {
+        self.tx
+            .try_send(Ok(Chunk {
+                index: self.index,
+                ids: ids.to_vec(),
+                selection: None,
+                cached_tokens,
+                scores: vec![],
+                finished,
+            }))
+            .map_err(|_| anyhow!("fixture disconnected"))
+    }
+
     #[cfg(test)]
     pub fn replay(self, engine: &mut Engine, ids: &[u32]) -> Result<()> {
         let mut scheduler = Scheduler::new(1);
@@ -120,48 +245,237 @@ impl Job {
     }
 
     fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Relaxed) != OPEN
+        self.state.signal.load(Ordering::Acquire) != OPEN || self.ticket.expired()
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    requests: usize,
+    tokens: usize,
+}
+
+type Limits = Arc<Mutex<HashMap<String, Usage>>>;
+
+// Once admitted the running job retains its quota until its next release.
+struct Permit {
+    limits: Limits,
+    id: String,
+    tokens: usize,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut limits = self.limits.lock().unwrap();
+        let usage = limits.get_mut(&self.id).unwrap();
+        usage.requests -= 1;
+        usage.tokens -= self.tokens;
+        if usage.requests == 0 {
+            limits.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct QuotaExceeded;
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client request or token budget exceeded")
+    }
+}
+impl std::error::Error for QuotaExceeded {}
+
+#[derive(Default)]
+struct Input {
+    groups: VecDeque<Vec<Job>>,
+    closed: bool,
+}
+
+// Each group owns one wakeup, including one a waiting receiver has taken
+// but not yet used to pop the FIFO.
+pub struct Incoming {
+    input: Arc<Mutex<Input>>,
+    wake: Receiver<()>,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let mut input = self.input.lock().unwrap();
+        input.closed = true;
+        input.groups.clear();
+    }
+}
+
+impl Incoming {
+    pub fn recv(&self) -> Result<Vec<Job>, mpsc::RecvError> {
+        self.wake.recv()?;
+        Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
+    }
+
+    pub fn try_recv(&self) -> Result<Vec<Job>, mpsc::TryRecvError> {
+        // Never delay an active decode behind a submitting HTTP worker.
+        let mut input = self
+            .input
+            .try_lock()
+            .map_err(|_| mpsc::TryRecvError::Empty)?;
+        self.wake.try_recv()?;
+        Ok(input.groups.pop_front().unwrap())
+    }
+
+    #[cfg(test)]
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<Job>, mpsc::RecvTimeoutError> {
+        self.wake.recv_timeout(timeout)?;
+        Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
     }
 }
 
 #[derive(Clone)]
 pub struct Queue {
-    tx: SyncSender<Job>,
+    input: Arc<Mutex<Input>>,
+    wake: SyncSender<()>,
+    pub sessions: usize,
     pub metrics: Metrics,
+    limits: Limits,
+    client: Client,
 }
 
 #[cfg(test)]
-pub fn queue() -> (Queue, Receiver<Job>) {
+pub fn queue() -> (Queue, Incoming) {
     queue_for(SLOTS)
 }
 
-pub fn queue_for(sessions: usize) -> (Queue, Receiver<Job>) {
+pub fn queue_for(sessions: usize) -> (Queue, Incoming) {
     let (tx, rx) = sync_channel(SLOTS);
+    let input = Arc::new(Mutex::new(Input::default()));
     (
         Queue {
-            tx,
+            input: input.clone(),
+            wake: tx,
+            sessions,
             metrics: Metrics::new(sessions),
+            limits: Limits::default(),
+            client: Client::default(),
         },
-        rx,
+        Incoming { input, wake: rx },
     )
 }
 
 impl Queue {
-    pub fn submit(&self, request: Request) -> Result<Output> {
-        let (tx, rx) = sync_channel(OUTPUT_CAPACITY);
-        let state = Arc::new(AtomicU8::new(OPEN));
-        let job = Job {
-            request,
-            ticket: self.metrics.enqueue(),
-            tx,
-            state: state.clone(),
+    pub fn for_client(&self, client: Client) -> Self {
+        Self {
+            client,
+            ..self.clone()
+        }
+    }
+
+    fn reserve(&self, requests: &[Request]) -> Result<Vec<Option<Permit>>> {
+        let n = requests.len();
+        let Some(id) = &self.client.id else {
+            return Ok((0..n).map(|_| None).collect());
         };
-        if let Err(error) = self.tx.try_send(job) {
-            let (TrySendError::Full(mut job) | TrySendError::Disconnected(mut job)) = error;
-            job.ticket.outcome = Outcome::Rejected;
+        let charge = |r: &Request| r.prompt.ids.len() + r.limit;
+        let tokens: usize = requests.iter().map(charge).sum();
+        let mut limits = self.limits.lock().unwrap();
+        // A reload can lower the budget below the amount already in use.
+        if tokens > self.client.max_tokens
+            || n > self.client.max_requests
+            || limits.get(id).is_some_and(|usage| {
+                usage.requests > self.client.max_requests - n
+                    || usage.tokens > self.client.max_tokens - tokens
+            })
+        {
+            self.metrics.quota_rejected();
+            return Err(QuotaExceeded.into());
+        }
+        let usage = limits.entry(id.clone()).or_default();
+        usage.requests += n;
+        usage.tokens += tokens;
+        drop(limits);
+        Ok(requests
+            .iter()
+            .map(|r| {
+                Some(Permit {
+                    limits: self.limits.clone(),
+                    id: id.clone(),
+                    tokens: charge(r),
+                })
+            })
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub fn submit(&self, request: Request) -> Result<Output> {
+        self.submit_all(vec![request])
+    }
+
+    #[cfg(test)]
+    pub fn submit_all(&self, requests: Vec<Request>) -> Result<Output> {
+        self.submit_prepared(requests, |_| Ok(()))
+    }
+
+    fn enqueue(&self, jobs: Vec<Job>) -> Result<(), Vec<Job>> {
+        let mut input = self.input.lock().unwrap();
+        if input.closed {
+            return Err(jobs);
+        }
+        // Reuse a cancelled group's wakeup, but append at the tail so no
+        // live group is overtaken. Only a growing FIFO needs a new wakeup.
+        let groups = &mut input.groups;
+        let cancelled = groups
+            .iter()
+            .position(|group| group.iter().all(Job::cancelled))
+            .and_then(|index| groups.remove(index));
+        if cancelled.is_none() && (groups.len() == SLOTS || self.wake.try_send(()).is_err()) {
+            return Err(jobs);
+        }
+        groups.push_back(jobs);
+        drop(input); // Release the lock before dropping cancelled parser states.
+        Ok(())
+    }
+
+    // Charge first, prepare the independent parser states, then enqueue one
+    // group. A rejected request cannot leave partially accepted choices.
+    pub fn submit_prepared(
+        &self,
+        mut requests: Vec<Request>,
+        prepare: impl FnOnce(&mut [Request]) -> Result<()>,
+    ) -> Result<Output> {
+        let n = requests.len();
+        ensure!(n > 0 && n <= self.sessions.min(4), "invalid choice count");
+        ensure!(!self.metrics.drain.active(), "server is draining");
+        let permits = self.reserve(&requests)?;
+        prepare(&mut requests)?;
+        ensure!(!self.metrics.drain.active(), "server is draining");
+        let (tx, rx) = sync_channel(OUTPUT_CAPACITY * n);
+        let mut states = Vec::with_capacity(n);
+        let mut jobs = Vec::with_capacity(n);
+        for (index, (mut request, permit)) in requests.into_iter().zip(permits).enumerate() {
+            request.prompt.client.clone_from(&self.client.id);
+            let state = Arc::new(ChoiceState {
+                signal: AtomicU8::new(OPEN),
+                queued: Mutex::new(permit),
+            });
+            states.push(state.clone());
+            jobs.push(Job {
+                index,
+                request,
+                _permit: None,
+                interactive: self.client.interactive,
+                ticket: self.metrics.enqueue(),
+                tx: tx.clone(),
+                state,
+            });
+        }
+        if let Err(mut jobs) = self.enqueue(jobs) {
+            for job in &mut jobs {
+                job.ticket.outcome = Outcome::Rejected;
+            }
             return Err(anyhow!("generation queue unavailable"));
         }
-        Ok(Output { rx, state })
+        Ok(Output { rx, states })
     }
 }
 
@@ -184,7 +498,7 @@ impl Active {
         self.job.request.limit - self.generated
     }
 
-    // A constrained row has exactly one target. Its mask is advanced only
+    // On the reference path a constrained row has one target. Its mask is advanced only
     // after CUDA selects a legal token from that row.
     fn select(&mut self, model: &mut impl Model, row: usize, mut ids: Vec<u32>) -> Result<bool> {
         let selection = if let Some(state) = &mut self.job.request.generation {
@@ -216,13 +530,14 @@ impl Active {
             .ticket
             .emit(ids.len(), self.job.request.prompt.ids.len(), self.cached);
         let chunk = Chunk {
+            index: self.job.index,
             ids,
             selection,
             cached_tokens: self.cached,
             scores: std::mem::take(&mut self.scores),
             finished,
         };
-        if self.job.tx.try_send(Ok(chunk)).is_err() {
+        if !self.job.send(Ok(chunk)) {
             return true;
         }
         if finished {
@@ -232,8 +547,34 @@ impl Active {
     }
 }
 
+impl Staged {
+    // The correction is a real target token. The next row was evaluated on
+    // the proposed input, so it is usable only if the masked target agreed.
+    fn resolve(self, mut select: impl FnMut(usize, u32) -> Result<u32>) -> Result<Vec<u32>> {
+        let valid = |id: i32| -> Result<u32> {
+            ensure!((0..262144).contains(&id), "invalid verifier target");
+            Ok(id as u32)
+        };
+        let first = select(0, valid(self.first)?)?;
+        let mut tokens = vec![first];
+        if first != EOS && first == self.proposal {
+            tokens.push(select(1, valid(self.second)?)?);
+        }
+        Ok(tokens)
+    }
+}
+
 trait Model {
-    fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>>;
+    #[cfg(feature = "paged-context")]
+    fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()>;
+    fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>>;
+    fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
+    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>>;
     fn select(
         &mut self,
         state: &mut Generation,
@@ -250,6 +591,24 @@ trait Model {
 }
 
 impl Model for Engine {
+    #[cfg(feature = "paged-context")]
+    fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+        self.reclaim(slot, cached)
+    }
+
+    fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>> {
+        self.stage(slots, tokens, drafts)
+    }
+
+    fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()> {
+        self.commit_pairs(slots, counts)
+    }
+
     fn select(
         &mut self,
         state: &mut Generation,
@@ -259,18 +618,18 @@ impl Model for Engine {
         state.select(self, row, original)
     }
 
-    fn prefill(&mut self, slot: usize, active: &mut Active) -> Result<Option<u32>> {
+    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>> {
         let req = &active.job.request;
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
         }
-        self.prefill_part(
+        self.prefill_segment(
             slot,
             &req.prompt.ids,
             req.generation
                 .as_deref()
                 .map_or(req.decoding, |g| g.target(req.decoding)),
-            active.start,
+            active.start..end,
             active.resume(),
             &mut active.scores,
         )
@@ -292,6 +651,10 @@ impl Model for Engine {
 
 #[derive(Default)]
 struct Slot {
+    #[cfg(feature = "paged-context")]
+    reclaim: Option<Metrics>,
+    #[cfg(feature = "paged-context")]
+    retired: bool,
     cache: Option<Prompt>,
     checkpoints: Checkpoints,
     last_used: u64,
@@ -299,6 +662,17 @@ struct Slot {
 }
 
 impl Slot {
+    fn usable(&self) -> bool {
+        #[cfg(feature = "paged-context")]
+        {
+            !self.retired
+        }
+        #[cfg(not(feature = "paged-context"))]
+        {
+            true
+        }
+    }
+
     fn hit(&self, request: &Request) -> usize {
         // Once the first token was emitted the prompt banks are immutable,
         // even while decode is appending K/V and updating the live state.
@@ -333,6 +707,13 @@ struct Choice {
 }
 
 struct Scheduler {
+    tuning: crate::Tuning,
+    #[cfg(test)]
+    mixed_pair: bool,
+    #[cfg(test)]
+    continued_correction: bool,
+    #[cfg(test)]
+    corrections: [bool; SLOTS],
     slots: Vec<Slot>,
     clock: u64,
     pending: Vec<Job>,
@@ -340,7 +721,7 @@ struct Scheduler {
     decode_due: usize,
 }
 
-pub fn run(engine: &mut Engine, incoming: Receiver<Job>, sessions: usize) {
+pub fn run(engine: &mut Engine, incoming: Incoming, sessions: usize) {
     let mut scheduler = Scheduler::new(sessions);
     while scheduler.step(engine, &incoming) {}
 }
@@ -356,6 +737,13 @@ impl Scheduler {
     fn new(sessions: usize) -> Self {
         assert!((1..=SLOTS).contains(&sessions));
         Self {
+            tuning: crate::tuning(),
+            #[cfg(test)]
+            mixed_pair: false,
+            #[cfg(test)]
+            continued_correction: false,
+            #[cfg(test)]
+            corrections: [false; SLOTS],
             slots: (0..sessions).map(|_| Slot::default()).collect(),
             clock: 0,
             pending: Vec::new(),
@@ -369,12 +757,13 @@ impl Scheduler {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.active.is_none())
+            .filter(|(_, s)| s.usable() && s.active.is_none())
             .min_by_key(|(_, s)| s.eviction_key())?;
         let (source, cached) = self
             .slots
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.usable())
             .map(|(i, s)| (i, s.hit(request)))
             .min_by_key(|&(i, hit)| {
                 let s = &self.slots[i];
@@ -394,14 +783,26 @@ impl Scheduler {
 
     fn admit_shortest(&mut self) -> Option<usize> {
         let mut shortest = None;
-        let mut best = BLOCK + 1;
+        let mut best = (usize::MAX, true, usize::MAX);
         for (index, job) in self.pending.iter().enumerate() {
             let choice = self.choose(&job.request)?;
             let cost = job.request.prompt.ids.len() - choice.cached;
-            if cost < best {
-                best = cost;
+            if cost > BLOCK {
+                continue;
+            }
+            let running = self
+                .slots
+                .iter()
+                .filter_map(|s| s.active.as_ref())
+                .filter(|a| a.job.request.prompt.client == job.request.prompt.client)
+                .count();
+            // Balance slots first. Within a class prefer interactive work
+            // and then cheaper prompts. step() bounds overtaking by SLOTS.
+            let priority = (running, !job.interactive, cost);
+            if priority < best {
+                best = priority;
                 shortest = Some((index, choice));
-                if cost == 0 {
+                if priority == (0, false, 0) || (cost == 0 && job.request.prompt.client.is_none()) {
                     break;
                 }
             }
@@ -417,6 +818,7 @@ impl Scheduler {
             cached,
         } = choice;
         let mut job = self.pending.remove(index);
+        job._permit = job.state.queued.lock().unwrap().take();
         job.ticket.admit(slot, cached);
         let scores = if job.request.score {
             vec![0.0; job.request.prompt.ids.len()]
@@ -437,9 +839,13 @@ impl Scheduler {
     }
 
     fn release(&mut self, slot: usize) {
+        #[cfg(test)]
+        {
+            self.corrections[slot] = false;
+        }
         let s = &mut self.slots[slot];
         let mut a = s.active.take().unwrap();
-        if a.job.state.load(Ordering::Relaxed) == STOP_STRING
+        if a.job.state.signal.load(Ordering::Relaxed) == STOP_STRING
             && matches!(a.job.ticket.outcome, Outcome::Cancelled)
         {
             a.job.ticket.outcome = Outcome::Completed;
@@ -451,21 +857,43 @@ impl Scheduler {
         }
         self.clock += 1;
         s.last_used = self.clock;
+        #[cfg(feature = "paged-context")]
+        {
+            s.reclaim = Some(a.job.ticket.metrics());
+        }
     }
 
     fn fail(&mut self, slot: usize, error: &anyhow::Error) {
         let a = self.slots[slot].active.as_mut().unwrap();
         a.job.ticket.outcome = Outcome::Error;
-        let _ = a.job.tx.try_send(Err(anyhow!("{error:#}")));
+        a.job.report_failure(error);
         self.release(slot);
     }
 
     fn prefill(&mut self, model: &mut impl Model, slot: usize) {
+        // A joined block cannot yield halfway to serve a competing client.
+        // Keep the earlier scheduling point for work already visible here.
+        let join = self.tuning.gb10_first_pair
+            && self.pending.is_empty()
+            && self
+                .slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| i == slot || s.active.is_none());
         let s = &mut self.slots[slot];
         let a = s.active.as_mut().unwrap();
-        let end = prefill_end(a.start, a.job.request.prompt.ids.len());
+        if a.job.cancelled() {
+            self.release(slot);
+            return;
+        }
+        let end = prefill_boundary(
+            a.start,
+            a.job.request.prompt.ids.len(),
+            join,
+            !a.scores.is_empty(),
+        );
         let started = Instant::now();
-        let result = model.prefill(slot, a).and_then(|first| {
+        let result = model.prefill(slot, a, end).and_then(|first| {
             a.job.ticket.block(end - a.start, started.elapsed());
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
@@ -508,7 +936,157 @@ impl Scheduler {
         }
     }
 
+    fn can_pair(&self, slots: &[usize]) -> bool {
+        if !self.tuning.pairs || slots.len() > SLOTS / 2 {
+            return false;
+        }
+        let mut grammar = false;
+        for &slot in slots {
+            let a = self.slots[slot].active.as_ref().unwrap();
+            if a.remaining() < 2 {
+                return false;
+            }
+            if let Some(state) = &a.job.request.generation {
+                if !state.can_pair() {
+                    return false;
+                }
+                grammar = true;
+            }
+        }
+        grammar
+    }
+
+    fn prepare_masks(&mut self) {
+        if !self.tuning.parallel {
+            return;
+        }
+        let states: Vec<_> = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let a = s.active.as_mut()?;
+                a.last?;
+                Some((i, a.job.request.generation.as_mut()?.grammar_mut()?))
+            })
+            .collect();
+        if states.len() < 2 {
+            return;
+        }
+        // The GPU stays on this thread. An unavailable worker leaves the
+        // request on the normal lazy mask path.
+        let failures = std::thread::scope(|scope| {
+            let workers: Vec<_> = states
+                .into_iter()
+                .filter_map(|(i, g)| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || g.prepare_mask())
+                        .ok()
+                        .map(|worker| (i, worker))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|(i, worker)| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("mask worker failed")))
+                        .err()
+                        .map(|e| (i, e))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (i, e) in failures {
+            self.fail(i, &e);
+        }
+    }
+
+    fn pairs(&mut self, model: &mut impl Model, slots: &[usize], tokens: &[u32]) -> Result<()> {
+        let mut drafts = Vec::new();
+        if self.tuning.sparse_draft {
+            drafts.reserve_exact(slots.len());
+            for &slot in slots {
+                let active = self.slots[slot].active.as_mut().unwrap();
+                let draft = match active.job.request.generation.as_mut() {
+                    None => SparseDraft::EMPTY,
+                    Some(state) => match state.sparse_draft() {
+                        Ok(draft) => draft,
+                        Err(error) => {
+                            // No verifier has run yet. Other clients can retry
+                            // the same step without moving their grammar or RNG.
+                            self.fail(slot, &error);
+                            return Ok(());
+                        }
+                    },
+                };
+                drafts.push(draft);
+            }
+        }
+        let rows = model.stage(slots, tokens, &drafts)?;
+        ensure!(rows.len() == slots.len(), "wrong verifier batch size");
+        let mut outcomes = Vec::with_capacity(rows.len());
+        let mut counts = Vec::with_capacity(rows.len());
+        for (index, (&row, &slot)) in rows.iter().zip(slots).enumerate() {
+            let active = self.slots[slot].active.as_mut().unwrap();
+            // Move the private parser and RNG cursor into the transaction.
+            // Never consume an unverified proposal; failed rows discard the
+            // temporary state, and rejections advance by the correction only.
+            let mut pending = active.job.request.generation.take();
+            let result = row.resolve(|j, id| match &mut pending {
+                None => Ok(id),
+                Some(state) => model
+                    .select(state, 2 * index + j, id)
+                    .map(|(token, _)| token),
+            });
+            counts.push(result.as_ref().map_or(1, |ids| ids.len() as i32));
+            outcomes.push((pending, result));
+        }
+        model.commit(slots, &counts)?;
+        #[cfg(test)]
+        {
+            self.mixed_pair |= outcomes.iter().any(|(state, _)| state.is_none())
+                && outcomes.iter().any(|(state, _)| state.is_some());
+            for ((&slot, (state, result)), row) in slots.iter().zip(&outcomes).zip(&rows) {
+                self.corrections[slot] = state.is_some()
+                    && (!self.tuning.sparse_draft || row.sparse == 1)
+                    && result
+                        .as_ref()
+                        .is_ok_and(|ids| ids.len() == 1 && ids[0] != EOS);
+            }
+        }
+        let accepted = counts.iter().filter(|&&n| n == 2).count();
+        self.slots[slots[0]]
+            .active
+            .as_ref()
+            .unwrap()
+            .job
+            .ticket
+            .speculation(
+                slots.len(),
+                accepted,
+                rows.iter().filter(|r| r.sparse == 1).count(),
+            );
+        for (&slot, (pending, result)) in slots.iter().zip(outcomes) {
+            let active = self.slots[slot].active.as_mut().unwrap();
+            if active.job.cancelled() {
+                self.release(slot);
+            } else {
+                match result {
+                    Ok(ids) => {
+                        active.job.request.generation = pending;
+                        if active.emit(ids, None) {
+                            self.release(slot);
+                        }
+                    }
+                    Err(e) => self.fail(slot, &e),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode(&mut self, model: &mut impl Model) {
+        self.prepare_masks();
         let mut slots = Vec::with_capacity(SLOTS);
         let mut tokens = Vec::with_capacity(SLOTS);
         let mut remaining = Vec::with_capacity(SLOTS);
@@ -527,6 +1105,21 @@ impl Scheduler {
                 });
             }
         }
+        if slots.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.continued_correction |= slots.iter().any(|&i| self.corrections[i]);
+        }
+        if self.can_pair(&slots) {
+            if let Err(e) = self.pairs(model, &slots, &tokens) {
+                for slot in slots {
+                    self.fail(slot, &e);
+                }
+            }
+            return;
+        }
         if remaining.contains(&1) {
             remaining.fill(1);
         }
@@ -536,7 +1129,7 @@ impl Scheduler {
                 ensure!(batch.len() == slots.len(), "wrong decode batch size");
                 let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
                 let first = self.slots[slots[0]].active.as_ref().unwrap();
-                first.job.ticket.speculation(proposed, accepted);
+                first.job.ticket.speculation(proposed, accepted, 0);
                 Ok(batch)
             });
         match result {
@@ -560,7 +1153,7 @@ impl Scheduler {
 
     // One engine call per step. Only one long prefill is in progress, so a
     // backlog of long prompts cannot reserve all idle slots ahead of arrivals.
-    fn step(&mut self, model: &mut impl Model, incoming: &Receiver<Job>) -> bool {
+    fn step(&mut self, model: &mut impl Model, incoming: &Incoming) -> bool {
         let mut partial = None;
         let mut decoding = false;
         for i in 0..self.slots.len() {
@@ -574,18 +1167,49 @@ impl Scheduler {
                 }
             }
         }
+        // Release completed suffixes before blocking on the input queue or
+        // reusing a slot. Failed releases must never publish cache hits.
+        #[cfg(feature = "paged-context")]
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(metrics) = slot.reclaim.take()
+                && let Err(error) = model.reclaim(i, slot.cache.is_some())
+            {
+                slot.cache = None;
+                eprintln!("Failed to reclaim cache for slot {i}: {error:#}");
+                // Retry from an empty session at the same virtual address.
+                // A second failure excludes this slot, even as a fork source.
+                if let Err(reset) = model.reclaim(i, false) {
+                    slot.retired = true;
+                    eprintln!("Retiring slot {i}: {reset:#}");
+                }
+                metrics.invalidate_slot(i, slot.retired);
+            }
+        }
         self.pending.retain(|job| !job.cancelled());
         if !decoding && partial.is_none() && self.pending.is_empty() {
             let Ok(job) = incoming.recv() else {
                 return false;
             };
-            self.pending.push(job);
+            self.pending.extend(job);
             self.short_burst = 0;
             self.decode_due = 0;
         }
-        self.pending
-            .extend(incoming.try_iter().take(SLOTS - self.pending.len()));
+        // Take complete groups only. At most SLOTS + 3 jobs can be pending.
+        while self.pending.len() < SLOTS {
+            let Ok(group) = incoming.try_recv() else {
+                break;
+            };
+            self.pending.extend(group);
+        }
         self.pending.retain(|job| !job.cancelled());
+        #[cfg(feature = "paged-context")]
+        if self.slots.iter().all(|slot| slot.retired) {
+            for mut job in self.pending.drain(..) {
+                job.ticket.outcome = Outcome::Error;
+                job.report_failure(&anyhow!("no usable paged GPU sessions"));
+            }
+            return true;
+        }
 
         // Short prompts (including cache hits) can join the next decode batch
         // immediately. Cap overtaking to give the oldest long prompt a turn.
@@ -620,13 +1244,309 @@ impl Scheduler {
 }
 
 #[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::{
+        chat::Chat, generation::Controls, grammar::Grammar, tokenizer::Tekken, weights::Plan,
+    };
+    use serde_json::json;
+    use std::{env, path::PathBuf};
+
+    pub(super) fn case(tok: &Tekken, i: usize, temp: f64) -> Result<Request> {
+        let schema = json!({"type":"object","properties":{
+            "city":{"type":"string","enum":["Paris","Oslo","Berlin"]},
+            "numbers":{"type":"array","items":{"type":"integer","enum":[1,2,3]},"minItems":12,"maxItems":12}},
+            "required":["city","numbers"],"additionalProperties":false});
+        let mut body = json!({"messages":[{"role":"user","content":format!("Task {i}. Return Paris and 12 numbers, alternating 1, 2 and 3.")}],
+                            "chat_template_kwargs":{"enable_thinking":false}});
+        let fmt = json!({"type":"json_schema","json_schema":{"name":"visit","schema":schema,"strict":true}});
+        if i == 1 {
+            body["tools"] = json!([{"type":"function","function":{"name":"save_visit","strict":true,"parameters":schema}}]);
+            body["tool_choice"] = json!({"type":"function","function":{"name":"save_visit"}});
+        }
+        let chat: Chat = serde_json::from_value(body)?;
+        let mut ids = chat.encode(tok)?;
+        if i == 3 {
+            ids.splice(4..4, std::iter::repeat_n(1200, 2050));
+        }
+        let mut decoding = Decoding::new(Some(temp), Some(-71 + i as i64), Some(40), Some(0.9))?;
+        let limit = if i == 2 { 64 } else { 160 };
+        if i == 2 {
+            decoding.min_tokens = limit;
+        }
+        let grammar = Grammar::compile(tok, matches!(i, 0 | 3).then_some(&fmt), Some(&chat))?;
+        let generation = Controls::default().prepare(&ids, decoding, grammar, None)?;
+        Ok(Request {
+            prompt: Prompt {
+                ids: ids.into(),
+                cache_salt: Some(format!("test{i}").into()),
+                client: None,
+            },
+            decoding,
+            generation,
+            limit,
+            score: false,
+        })
+    }
+
+    fn run_cases(
+        s: &mut Scheduler,
+        engine: &mut Engine,
+        tok: &Tekken,
+        n: usize,
+        temp: f64,
+        cache: bool,
+    ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
+        let (q, rx) = queue_for(s.slots.len());
+        let mut outputs = Vec::new();
+        for i in 0..n {
+            let req = case(tok, i, temp)?;
+            let len = req.prompt.ids.len();
+            outputs.push((q.submit(req)?, len));
+        }
+        let metrics = q.metrics.clone();
+        drop(q);
+        let mut ids = vec![vec![]; n];
+        let mut done = vec![false; n];
+        while s.step(engine, &rx) {
+            for (i, (output, len)) in outputs.iter().enumerate() {
+                for chunk in output.rx.try_iter() {
+                    let chunk = chunk?;
+                    if cache {
+                        assert_eq!(chunk.cached_tokens, *len);
+                    }
+                    ids[i].extend(chunk.ids);
+                    done[i] = chunk.finished;
+                }
+            }
+        }
+        assert!(done.iter().all(|v| *v));
+        for (i, row) in ids.iter().enumerate() {
+            if i != 2 {
+                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
+            }
+            if i == 1 {
+                assert_eq!(row[0], crate::chat::TOOL_CALL);
+            }
+        }
+        let counters = metrics.render();
+        let value = |k: &str| {
+            counters
+                .lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let sparse = value("nosia_sparse_draft_tokens_total ");
+        assert_eq!(sparse > 0, s.tuning.sparse_draft);
+        Ok((
+            ids,
+            value("vllm:spec_decode_num_draft_tokens_total "),
+            value("vllm:spec_decode_num_accepted_tokens_total "),
+        ))
+    }
+
+    #[test]
+    #[ignore = "requires exclusive GB10 access; loads the entire model"]
+    fn constrained_ids_match_single_step() -> Result<()> {
+        ensure!(
+            env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+            "require isolated GPU"
+        );
+        let dir = PathBuf::from(env::var_os("NANO_TEST_DIR").unwrap());
+        let tok = Tekken::load(&dir.join("tekken.json"))?;
+        let mut cached = Tekken::load(&dir.join("tekken.json"))?;
+        cached.grammar_cache = crate::grammar::GrammarCache::new(32 << 20);
+        let width = crate::server_sessions(None)?.min(4);
+        let evidence = env::var_os("NANO_GB10_REFERENCE")
+            .map(|path| -> Result<serde_json::Value> {
+                let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                ensure!(
+                    data["version"] == "Nosia Nano 7.3.0"
+                        && data["settings"]["context"] == crate::CONTEXT
+                        && data["settings"]["sessions"] == width,
+                    "wrong GB10 reference"
+                );
+                Ok(data)
+            })
+            .transpose()?;
+        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, width)?;
+        if let Some(reference) = evidence {
+            crate::gpu_tests::compare_gb10(&mut engine, &tok, &reference)?;
+        }
+        let mut corrected = false;
+        let mut sparse_corrected = false;
+        for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
+            for temp in [0., 0.7] {
+                let mut s = Scheduler::new(width);
+                engine.set_trials(Default::default())?;
+                let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
+                if n == width && temp > 0. {
+                    for (fast, fused, native) in [
+                        (true, false, false),
+                        (false, true, false),
+                        (false, false, true),
+                        (true, true, true),
+                    ] {
+                        engine.set_trials(crate::Tuning {
+                            fast_top_k: fast,
+                            fused_prefill: fused,
+                            native_expert: native,
+                            ..Default::default()
+                        })?;
+                        let (ids, _, _) = run_cases(
+                            &mut Scheduler::new(width),
+                            &mut engine,
+                            &tok,
+                            n,
+                            temp,
+                            false,
+                        )?;
+                        assert_eq!(
+                            ids, reference,
+                            "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
+                        );
+                    }
+                    engine.set_trials(Default::default())?;
+                    // The preceding runs replaced the physical prefix banks.
+                    s = Scheduler::new(width);
+                    assert_eq!(
+                        run_cases(&mut s, &mut engine, &tok, n, temp, false)?.0,
+                        reference
+                    );
+                }
+                s.tuning.pairs = true;
+                let (actual, proposed, accepted) =
+                    run_cases(&mut s, &mut engine, &tok, n, temp, true)?;
+                assert_eq!(actual, reference, "cached batch {n} temperature {temp}");
+                if n == 4 {
+                    assert!(s.mixed_pair);
+                }
+                corrected |= s.continued_correction;
+                let mut cold = Scheduler::new(width);
+                cold.tuning.pairs = true;
+                cold.tuning.parallel = true;
+                engine.set_partial(true);
+                let (again, _, _) = run_cases(&mut cold, &mut engine, &tok, n, temp, false)?;
+                engine.set_partial(false);
+                assert_eq!(again, reference, "cold batch {n} temperature {temp}");
+                if n == 4 {
+                    assert!(cold.mixed_pair);
+                }
+                corrected |= cold.continued_correction;
+                assert!(proposed > 0);
+                if n == 1 {
+                    assert!(accepted > 0);
+                }
+                let mut sparse = Scheduler::new(width);
+                sparse.tuning.pairs = true;
+                sparse.tuning.sparse_draft = true;
+                let mut sparse_counts = [None; 2];
+                for hit in [false, true] {
+                    let (ids, draft, kept) =
+                        run_cases(&mut sparse, &mut engine, &tok, n, temp, hit)?;
+                    assert_eq!(ids, reference, "sparse width {n} T={temp} cached={hit}");
+                    assert!(draft > 0 && kept <= draft);
+                    sparse_counts[usize::from(hit)] = Some((draft, kept));
+                    if n == 4 {
+                        assert!(sparse.mixed_pair);
+                    }
+                    eprintln!("sparse width {n}, T={temp}, cached={hit}: {kept}/{draft} accepted");
+                }
+                sparse_corrected |= sparse.continued_correction;
+                // Compare proposal counts only within the same cache state:
+                // the fourth cold prompt spans two prefill calls.
+                let mut control = [None; 2];
+                for (
+                    name,
+                    shared_int4,
+                    gb10_pipeline,
+                    gb10_fusion,
+                    gb10_projections,
+                    sparse_draft,
+                ) in [
+                    ("gb10", false, false, false, false, false),
+                    ("gb10-int4", true, false, false, false, false),
+                    ("throughput", true, true, false, false, false),
+                    ("throughput-sparse", true, true, false, false, true),
+                    ("throughput-fused", true, true, true, false, false),
+                    ("throughput-fused-sparse", true, true, true, false, true),
+                    ("throughput-projected", true, true, true, true, false),
+                    ("throughput-projected-sparse", true, true, true, true, true),
+                    ("throughput-attention", true, true, true, true, false),
+                    ("throughput-attention-sparse", true, true, true, true, true),
+                ] {
+                    engine.set_trials(crate::Tuning {
+                        fast_top_k: true,
+                        fused_prefill: true,
+                        native_expert: true,
+                        gb10_kernels: true,
+                        shared_int4,
+                        gb10_pipeline,
+                        gb10_fusion,
+                        gb10_projections,
+                        gb10_decode_attention: name.starts_with("throughput-attention"),
+                        ..Default::default()
+                    })?;
+                    engine.set_partial(true);
+                    let mut trial = Scheduler::new(width);
+                    trial.tuning.pairs = true;
+                    trial.tuning.gb10_first_pair = name.starts_with("throughput-attention");
+                    trial.tuning.sparse_draft = sparse_draft;
+                    for hit in [false, true] {
+                        let (ids, draft, good) =
+                            run_cases(&mut trial, &mut engine, &cached, n, temp, hit)?;
+                        assert_eq!(ids, reference, "{name} width {n} T={temp} cached={hit}");
+                        assert!(draft > 0 && good <= draft);
+                        let at = usize::from(hit);
+                        if !shared_int4 {
+                            control[at] = Some((draft, good));
+                        } else {
+                            let expected = if sparse_draft {
+                                sparse_counts[at]
+                            } else {
+                                control[at]
+                            };
+                            assert_eq!(
+                                expected,
+                                Some((draft, good)),
+                                "{name} width {n} T={temp} cached={hit}"
+                            );
+                        }
+                        eprintln!(
+                            "{name} width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
+                        );
+                    }
+                }
+                engine.set_partial(false);
+                eprintln!(
+                    "width {n}, T={temp}: {} identical IDs, {accepted}/{proposed} accepted",
+                    actual.iter().map(Vec::len).sum::<usize>()
+                );
+            }
+        }
+        assert!(
+            sparse_corrected,
+            "missing non-EOS sparse rejection followed by another step"
+        );
+        assert!(
+            corrected,
+            "no non-EOS correction followed by further decoding"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn prompt(ids: Vec<u32>, salt: Option<&str>) -> Prompt {
         Prompt {
             ids: ids.into(),
-            cache_salt: salt.map(str::to_owned),
+            cache_salt: salt.map(Arc::from),
+            client: None,
         }
     }
 
@@ -640,8 +1560,319 @@ mod tests {
         }
     }
 
+    fn client(id: &str, interactive: bool) -> crate::access::Client {
+        crate::access::Client {
+            id: Some(id.to_owned()),
+            max_requests: 2,
+            max_tokens: 20,
+            interactive,
+        }
+    }
+
+    #[test]
+    fn cancelled_input_releases_quota_before_scheduler_can_receive() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        let out = q.submit_all(vec![request(12, 4, 6), request(13, 4, 6)])?;
+        drop(out);
+        assert!(q.limits.lock().unwrap().is_empty());
+        let new = q.submit_all(vec![request(12, 4, 6), request(13, 4, 6)])?;
+        let mut s = Scheduler::new(1);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(m.prefills.len(), 1);
+        drop(new);
+        assert_eq!(q.limits.lock().unwrap()["busy"].requests, 1);
+        drop(s);
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_groups_free_input_while_slots_and_pending_are_full() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let group = |id| q.submit_all((0..4).map(|_| request(id, 1, 64)).collect());
+        let running = group(11)?;
+        for _ in 0..4 {
+            s.step(&mut model, &rx);
+        }
+        let waiting = [group(12)?, group(13)?];
+        s.step(&mut model, &rx);
+        assert!(s.slots.iter().all(|slot| slot.active.is_some()));
+        assert_eq!(s.pending.len(), SLOTS);
+
+        let busy = q.for_client(client("busy", false));
+        for _ in 0..SLOTS {
+            drop(busy.submit_all(vec![request(21, 4, 6), request(22, 4, 6)])?);
+        }
+        assert!(q.limits.lock().unwrap().is_empty());
+        // No scheduler step or free slot is needed to admit the next group.
+        let other = q.for_client(client("other", false));
+        let out = other.submit_all(vec![request(31, 1, 1), request(32, 1, 1)])?;
+        drop((running, waiting, busy, other, q));
+        for index in 0..2 {
+            assert!(s.step(&mut model, &rx));
+            let chunk = out.rx.try_recv()??;
+            assert_eq!(chunk.index, index);
+            assert!(chunk.finished);
+        }
+        assert!(!s.step(&mut model, &rx));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_cancelled_input_preserves_fifo_and_group_capacity() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let mut live = (0..SLOTS)
+            .map(|i| q.submit(request(10 + i as u32, 1, 1)))
+            .collect::<Result<Vec<_>>>()?;
+        drop(live.remove(1));
+        let pair = || vec![request(31, 1, 1), request(32, 1, 1)];
+        let _last = q.submit_all(pair())?;
+        assert!(q.submit_all(pair()).is_err());
+        drop(q);
+        for i in (0..SLOTS).filter(|&i| i != 1) {
+            let group = rx.try_recv()?;
+            assert_eq!(group.len(), 1);
+            assert_eq!(group[0].request.prompt.ids[0], 10 + i as u32);
+        }
+        let group = rx.recv()?;
+        assert_eq!(group.len(), 2);
+        assert_eq!((group[0].index, group[1].index), (0, 1));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_input_does_not_block_decode() -> Result<()> {
+        let (q, rx) = queue_for(1);
+        let _running = q.submit(request(11, 1, 64))?;
+        let mut s = Scheduler::new(1);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+
+        let submitting = q.input.lock().unwrap();
+        let (done, progress) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            s.step(&mut model, &rx);
+            done.send(model.batches.len()).unwrap();
+        });
+        let batches = progress.recv_timeout(std::time::Duration::from_secs(2));
+        drop(submitting);
+        worker.join().unwrap();
+        assert_eq!(batches?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_input_receiver_disconnects_outputs_and_rejects_new_groups() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        let out = q.submit(request(11, 1, 1))?;
+        // A producer can still hold the shared FIFO when the receiver exits.
+        let _submitting = rx.input.clone();
+        drop(rx);
+        assert!(matches!(
+            out.rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        drop(out);
+        assert!(
+            q.submit_all(vec![request(21, 1, 1), request(22, 1, 1)])
+                .is_err()
+        );
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_output_fails_before_emitting_another_choice() -> Result<()> {
+        for fail in [false, true] {
+            let (q, rx) = queue_for(2);
+            let out = q.submit_all(vec![request(12, 2, 10000), request(13, 2, 10000)])?;
+            let mut s = Scheduler::new(2);
+            let mut m = Mock::default();
+            for _ in 0..=OUTPUT_CAPACITY {
+                s.step(&mut m, &rx);
+            }
+            if !fail {
+                out.rx.try_recv()??;
+            }
+            m.fail_decode = fail;
+            s.step(&mut m, &rx);
+            assert!(out.check_delivery(&[false, false]).is_err());
+            assert!(out.check_delivery(&[true, true]).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quota_rejection_precedes_grammar_construction() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("busy", false));
+        assert!(
+            q.submit_prepared(vec![request(1, 10, 1), request(1, 10, 1)], |_| {
+                panic!("must not compile grammar before admission")
+            })
+            .is_err()
+        );
+        assert!(
+            q.submit_prepared(vec![request(1, 1, 1)], |_| {
+                Err(anyhow!("invalid grammar"))
+            })
+            .is_err()
+        );
+        assert!(rx.try_recv().is_err() && q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_choice_reserves_all_or_none_and_drops_active_and_pending() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let q = q.for_client(client("pair", false));
+        assert!(
+            q.submit_all(vec![request(12, 4, 7), request(12, 4, 7)])
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err() && q.limits.lock().unwrap().is_empty());
+        let out = q.submit_all(vec![request(12, 4, 6), request(12, 4, 6)])?;
+        assert!(q.submit(request(77, 1, 1)).is_err());
+        let mut s = Scheduler::new(2);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(out.rx.try_recv()??.index, 0);
+        assert_eq!(s.pending.len(), 1);
+        drop(out);
+        let other = q.for_client(client("second", false));
+        let _keep = other.submit(request(12, 4, 1))?;
+        s.step(&mut m, &rx);
+        assert!(s.pending.is_empty() && s.slots.iter().all(|v| v.active.is_none()));
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_only_one_choice_and_reuse_its_verified_prompt() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let out = q.submit_all(vec![request(77, 3, 7), request(77, 3, 2)])?;
+        let mut s = Scheduler::new(2);
+        let mut m = Mock::default();
+        s.step(&mut m, &rx);
+        assert_eq!(out.rx.try_recv()??.index, 0);
+        out.stop(0);
+        s.step(&mut m, &rx);
+        let other = out.rx.try_recv()??;
+        assert_eq!((other.index, other.cached_tokens), (1, 3));
+        s.step(&mut m, &rx);
+        assert!(out.rx.try_recv()??.finished);
+        assert!(out.rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn quota_counts_prompt_and_reserved_output_until_release() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let first = a.submit(request(77, 10, 5))?;
+        assert!(a.submit(request(1, 1, 5)).is_err());
+        let other = b.submit(request(77, 10, 5))?;
+        let second = a.submit(request(78, 2, 3))?;
+        assert!(a.submit(request(1, 1, 1)).is_err());
+        drop(first);
+        let mut s = Scheduler::new(2);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+        assert!(a.submit(request(77, 10, 5)).is_ok());
+        assert!(
+            q.metrics
+                .render()
+                .contains("nosia_quota_rejections_total 2\n")
+        );
+        drop((second, other));
+        drop(rx);
+        drop(s);
+        assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn active_and_idle_prefix_hits_require_client_and_salt() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let submit = |q: &Queue, salt: &str, limit| {
+            let mut r = request(77, 4, limit);
+            r.prompt.cache_salt = Some(salt.into());
+            q.submit(r)
+        };
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let owner = submit(&a, "scope", 6)?;
+        s.step(&mut model, &rx);
+        assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
+        for (q, salt, expected) in [(&b, "scope", 0), (&a, "other", 0), (&a, "scope", 4)] {
+            let job = submit(q, salt, 1)?;
+            s.step(&mut model, &rx);
+            assert_eq!(job.rx.try_recv()??.cached_tokens, expected);
+        }
+        assert_eq!(model.copies.len(), 1);
+        drop(owner);
+        let c = q.for_client(client("c", false));
+        let last = submit(&c, "scope", 1)?;
+        s.step(&mut model, &rx);
+        assert_eq!(last.rx.try_recv()??.cached_tokens, 0);
+        assert_eq!(model.copies.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_priority_yields_to_an_unserved_client_and_oldest_work() -> Result<()> {
+        let (q, rx) = queue_for(3);
+        let bg = q.for_client(client("background", false));
+        let fg = q.for_client(client("interactive", true));
+        let a = bg.submit(request(11, 1, 4))?;
+        let b = fg.submit(request(22, 4, 4))?;
+        let c = fg.submit(request(23, 5, 4))?;
+        let mut s = Scheduler::new(3);
+        let mut model = Mock::default();
+        s.step(&mut model, &rx);
+        assert_eq!(b.rx.try_recv()??.ids, [22]);
+        s.step(&mut model, &rx);
+        assert_eq!(a.rx.try_recv()??.ids, [11]);
+        s.step(&mut model, &rx);
+        assert_eq!(c.rx.try_recv()??.ids, [23]);
+        let (q, rx) = queue_for(1);
+        let bg = q.for_client(client("background", false));
+        let fg = q.for_client(client("interactive", true));
+        let oldest = bg.submit(request(11, 2, 1))?;
+        let mut s = Scheduler::new(1);
+        for _ in 0..SLOTS {
+            let recent = fg.submit(request(22, 1, 1))?;
+            s.step(&mut model, &rx);
+            assert_eq!(recent.rx.try_recv()??.ids, [22]);
+        }
+        let _recent = fg.submit(request(22, 1, 1))?;
+        s.step(&mut model, &rx);
+        assert_eq!(oldest.rx.try_recv()??.ids, [11]);
+        Ok(())
+    }
+
     #[derive(Default)]
     struct Mock {
+        #[cfg(feature = "paged-context")]
+        released: Vec<(usize, bool)>,
+        #[cfg(feature = "paged-context")]
+        failed_releases: usize,
+        validate_grammar: bool,
+        draft_counts: Vec<usize>,
+        staged: Vec<Staged>,
+        committed: Vec<i32>,
         prefills: Vec<(usize, usize, bool, usize)>,
         saved: [Checkpoints; SLOTS],
         copies: Vec<(usize, usize, usize)>,
@@ -651,16 +1882,44 @@ mod tests {
     }
 
     impl Model for Mock {
+        #[cfg(feature = "paged-context")]
+        fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+            self.released.push((slot, cached));
+            if self.failed_releases > 0 {
+                self.failed_releases -= 1;
+                return Err(anyhow!("simulated persistent driver failure"));
+            }
+            Ok(())
+        }
+        fn stage(
+            &mut self,
+            slots: &[usize],
+            _: &[u32],
+            drafts: &[SparseDraft],
+        ) -> Result<Vec<Staged>> {
+            self.draft_counts = drafts.iter().map(|d| d.count).collect();
+            assert_eq!(self.staged.len(), slots.len());
+            Ok(std::mem::take(&mut self.staged))
+        }
+        fn commit(&mut self, _: &[usize], counts: &[i32]) -> Result<()> {
+            self.committed = counts.to_vec();
+            ensure!(!self.fail_decode, "commit failed");
+            Ok(())
+        }
         fn select(
             &mut self,
-            _: &mut Generation,
+            state: &mut Generation,
             row: usize,
             original: u32,
         ) -> Result<(u32, Option<Selection>)> {
+            if self.validate_grammar {
+                state.grammar_mut().unwrap().advance(original)?;
+                return Ok((original, None));
+            }
             Ok((original + 1 + row as u32, None))
         }
 
-        fn prefill(&mut self, slot: usize, a: &mut Active) -> Result<Option<u32>> {
+        fn prefill(&mut self, slot: usize, a: &mut Active, end: usize) -> Result<Option<u32>> {
             self.prefills
                 .push((slot, a.start, a.resume(), a.scores.len()));
             let ids = &a.job.request.prompt.ids;
@@ -675,7 +1934,7 @@ mod tests {
                 crate::engine::plan_checkpoints(&mut self.saved[slot], a.start, ids.len());
             }
             ensure!(!self.fail_prefill, "prefill failed");
-            Ok((prefill_end(a.start, ids.len()) == ids.len()).then_some(ids[0]))
+            Ok((end == ids.len()).then_some(ids[0]))
         }
 
         fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
@@ -700,6 +1959,279 @@ mod tests {
                 proposed,
             ))
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn raw_comparison_prompts_are_valid() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for i in 0..4 {
+            let mut req = super::gpu_tests::case(&tok, i, 0.7)?;
+            assert_eq!(req.generation.is_none(), i == 2);
+            if let Some(g) = req.generation.as_mut() {
+                assert!(g.can_pair());
+                g.grammar_mut().unwrap().mask()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn sparse_drafts_preserve_slot_order_and_target_checks() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let (q, rx) = queue();
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        s.tuning.sparse_draft = true;
+        let mut model = Mock::default();
+        let plain = q.submit(request(1300, 1, 4))?;
+        s.step(&mut model, &rx);
+        let mut req = super::gpu_tests::case(&tok, 1, 0.7)?;
+        req.prompt = prompt(vec![crate::chat::TOOL_CALL], None);
+        model.validate_grammar = true;
+        let named = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert!(plain.rx.try_recv()?.is_ok() && named.rx.try_recv()?.is_ok());
+        model.staged = vec![
+            Staged {
+                first: 1301,
+                proposal: 1301,
+                second: 1302,
+                sparse: 0,
+            },
+            Staged {
+                first: -1,
+                proposal: crate::chat::TOOL_CALL,
+                second: 1100,
+                sparse: 1,
+            },
+        ];
+        s.step(&mut model, &rx);
+        assert_eq!(model.draft_counts, [0, 1]);
+        assert!(
+            q.metrics
+                .render()
+                .contains("nosia_sparse_draft_tokens_total 1\n")
+        );
+        assert_eq!(model.committed, [2, 1]);
+        assert_eq!(plain.rx.try_recv()??.ids, [1301, 1302]);
+        assert!(named.rx.try_recv()?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn staged_errors_never_publish_the_invalid_prefix() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for fail in [false, true] {
+            let (q, rx) = queue();
+            let mut s = Scheduler::default();
+            s.tuning.pairs = true;
+            s.tuning.parallel = true;
+            let mut model = Mock::default();
+            let mut out = Vec::new();
+            for i in 0..3 {
+                let mut req = request(1200 + i, 1, 3);
+                if i != 1 {
+                    let g = crate::grammar::Grammar::compile(
+                        &tok,
+                        Some(&serde_json::json!({"type":"json_object"})),
+                        None,
+                    )?;
+                    req.generation = crate::generation::Controls::default().prepare(
+                        &req.prompt.ids,
+                        req.decoding,
+                        g,
+                        None,
+                    )?;
+                }
+                out.push(q.submit(req)?);
+                s.step(&mut model, &rx);
+                assert!(out[i as usize].rx.try_recv()?.is_ok());
+            }
+            model.staged = vec![
+                Staged {
+                    first: 1000,
+                    proposal: 1001,
+                    second: 2000,
+                    sparse: 0,
+                },
+                Staged {
+                    first: 1001,
+                    proposal: 1001,
+                    second: EOS as i32,
+                    sparse: 0,
+                },
+                Staged {
+                    first: 1002,
+                    proposal: 1007,
+                    second: -1,
+                    sparse: 0,
+                },
+            ];
+            model.fail_decode = fail;
+            s.step(&mut model, &rx);
+            assert_eq!(model.committed, [2, 2, 1]);
+            assert!(out[2].rx.try_recv()?.is_err());
+            assert!(s.slots[2].cache.is_none());
+            if fail {
+                assert!(out[0].rx.try_recv()?.is_err());
+                assert!(out[1].rx.try_recv()?.is_err());
+                assert!(s.slots.iter().all(|slot| slot.cache.is_none()));
+            } else {
+                assert_eq!(out[0].rx.try_recv()??.ids, [1001, 2002]);
+                assert_eq!(out[1].rx.try_recv()??.ids, [1001, EOS]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pair_rejects_bad_targets_and_skips_unaccepted_rows() {
+        let row = Staged {
+            proposal: 1200,
+            first: 1200,
+            second: 1199,
+            sparse: 0,
+        };
+        assert_eq!(row.resolve(|_, t| Ok(t)).unwrap(), [1200, 1199]);
+        let broken = Staged { second: -2, ..row };
+        assert!(broken.resolve(|_, t| Ok(t)).is_err());
+        for token in [EOS, 1234] {
+            assert_eq!(
+                broken
+                    .resolve(|i, _| {
+                        assert_eq!(i, 0);
+                        Ok(token)
+                    })
+                    .unwrap(),
+                [token]
+            );
+        }
+        assert!(Staged { first: -1, ..row }.resolve(|_, t| Ok(t)).is_err());
+        assert_eq!(row.resolve(|i, t| Ok(t + i as u32)).unwrap(), [1200, 1200]);
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn invalid_second_grammar_token_publishes_neither_token() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let piece = |text: &str| -> Result<u32> {
+            let mut ids = Vec::new();
+            tok.encode(text, &mut ids)?;
+            assert_eq!(ids.len(), 1);
+            Ok(ids[0])
+        };
+        let mut req = request(piece("{")?, 1, 4);
+        let grammar = crate::grammar::Grammar::compile(
+            &tok,
+            Some(&serde_json::json!({"type":"json_object"})),
+            None,
+        )?;
+        req.generation = crate::generation::Controls::default().prepare(
+            &req.prompt.ids,
+            req.decoding,
+            grammar,
+            None,
+        )?;
+        let name = piece("\"")?;
+        let (q, rx) = queue();
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        let mut model = Mock {
+            validate_grammar: true,
+            staged: vec![Staged {
+                first: name as i32,
+                proposal: name,
+                second: EOS as i32,
+                sparse: 0,
+            }],
+            ..Mock::default()
+        };
+        let answer = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert_eq!(answer.rx.try_recv()??.ids, [piece("{")?]);
+        s.step(&mut model, &rx);
+        assert_eq!(model.committed, [1]);
+        let Err(error) = answer.rx.try_recv()? else {
+            panic!("invalid pair published")
+        };
+        assert!(error.to_string().contains("outside grammar"));
+        assert!(s.slots[0].cache.is_none());
+        assert!(answer.rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn constrained_pair_eligibility() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let format = serde_json::json!({"type":"json_object"});
+        let eligible =
+            |width: usize, limit: usize, penalty: f64, top: Option<usize>| -> Result<bool> {
+                let mut s = Scheduler::default();
+                s.tuning.pairs = true;
+                let (q, rx) = queue();
+                let mut pending = Vec::new();
+                let mut model = Mock::default();
+                for i in 0..width {
+                    let mut req = request(1200 + i as u32, 1, limit);
+                    if i == 0 {
+                        let c: crate::generation::Controls = serde_json::from_value(
+                            serde_json::json!({"frequency_penalty":penalty}),
+                        )?;
+                        let g = crate::grammar::Grammar::compile(&tok, Some(&format), None)?;
+                        req.generation = c.prepare(&req.prompt.ids, req.decoding, g, top)?;
+                    }
+                    pending.push(q.submit(req)?);
+                    s.step(&mut model, &rx);
+                }
+                Ok(s.can_pair(&(0..width).collect::<Vec<_>>()))
+            };
+        assert!(eligible(1, 3, 0., None)?);
+        assert!(eligible(4, 3, 0., None)?);
+        assert!(!eligible(5, 3, 0., None)?);
+        assert!(!eligible(2, 2, 0., None)?);
+        assert!(!eligible(2, 4, 0., Some(0))?);
+        assert!(!eligible(2, 4, 0.5, None)?);
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        let (q, rx) = queue();
+        let mut model = Mock::default();
+        let _plain = q.submit(request(1201, 1, 6))?;
+        s.step(&mut model, &rx);
+        assert!(!s.can_pair(&[0]));
+        // The mock increments the first ID; a real chat BOS would become EOS.
+        let mut structured = request(1203, 1, 6);
+        let grammar = crate::grammar::Grammar::compile(&tok, Some(&format), None)?;
+        structured.generation = crate::generation::Controls::default().prepare(
+            &structured.prompt.ids,
+            structured.decoding,
+            grammar,
+            None,
+        )?;
+        let _grammar = q.submit(structured)?;
+        s.step(&mut model, &rx);
+        assert!(s.can_pair(&[0, 1]));
+        let mut req = request(1202, 1, 6);
+        let controls: crate::generation::Controls =
+            serde_json::from_value(serde_json::json!({"logit_bias":{"2":2}}))?;
+        req.generation = controls.prepare(&req.prompt.ids, req.decoding, None, None)?;
+        let _biased = q.submit(req)?;
+        s.step(&mut model, &rx);
+        assert!(!s.can_pair(&[0, 1, 2]));
+        Ok(())
     }
 
     #[test]
@@ -778,7 +2310,23 @@ mod tests {
         ] {
             assert!(after.lines().any(|l| l == line), "missing {line}");
         }
-        assert_eq!(after, queue.metrics.render());
+        // Other tests can compile grammars and run CUDA between scrapes.
+        // Only this queue's counters must be unchanged by rendering them.
+        fn queue_samples(report: &str) -> Vec<&str> {
+            report
+                .lines()
+                .filter(|line| {
+                    !line.starts_with("nosia_grammar_")
+                        && !line.starts_with("nosia_prefix_copy_seconds_")
+                        && !line.starts_with("nosia_cuda_upload_seconds_")
+                        && !line.starts_with("nosia_paged_cache_mapped_bytes ")
+                })
+                .collect()
+        }
+        assert_eq!(
+            queue_samples(&after),
+            queue_samples(&queue.metrics.render())
+        );
     }
 
     #[test]
@@ -788,7 +2336,7 @@ mod tests {
         let output = queue.submit(request(17, 4, 100)).unwrap();
         scheduler.step(&mut model, &rx);
         assert_eq!(output.rx.try_recv().unwrap().unwrap().ids, [17]);
-        output.stop();
+        output.stop(0);
         drop(output);
         drop(queue.submit(request(19, 3, 10)).unwrap());
         scheduler.step(&mut model, &rx);
@@ -803,10 +2351,11 @@ mod tests {
         let (queue, rx) = queue();
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
         let _failed = queue.submit(request(7, 1, 1)).unwrap();
-        for _ in 1..SLOTS {
-            drop(queue.submit(request(8, 2, 1)).unwrap());
-        }
+        let waiting: Vec<_> = (1..SLOTS)
+            .map(|_| queue.submit(request(8, 2, 1)).unwrap())
+            .collect();
         assert!(queue.submit(request(9, 1, 1)).is_err());
+        drop(waiting);
         model.fail_prefill = true;
         scheduler.step(&mut model, &rx);
         let text = queue.metrics.render();
@@ -843,6 +2392,111 @@ mod tests {
             );
             assert_eq!(model.prefills.last().unwrap().0, 0);
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON to exercise the exact GPU test prompt without weights"]
+    fn boundary_prompt_and_fork() -> Result<()> {
+        let tok = crate::Tekken::load(&std::path::PathBuf::from(
+            std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let mut limits = vec![crate::CONTEXT];
+        if crate::CONTEXT > 524288 {
+            limits.insert(0, 524288);
+        }
+        for limit in limits {
+            let ids = crate::gpu_tests::boundary_prompt(&tok, limit)?;
+            let n = ids.len();
+            assert_eq!(n + 32, limit);
+            assert_eq!(ids[..2], [1, 3]);
+            assert_eq!(ids[n - 3..], [4, 34, 35]);
+            let mut text = Vec::new();
+            for &id in &ids[2..n - 3] {
+                assert!(id >= 1000);
+                text.extend_from_slice(tok.piece(id)?);
+            }
+            let text = std::str::from_utf8(&text)?;
+            assert_eq!(text.matches("BLUE-48217").count(), 1);
+            assert!(
+                text.contains("\nThe archive access code is BLUE-48217. Remember this code.\n")
+            );
+            assert!(text.ends_with("\nWhat is the archive access code? Reply with the code only."));
+            crate::validate(&ids, 32)?;
+            assert_eq!(crate::validate(&ids, 33).is_err(), limit == crate::CONTEXT);
+
+            let ids: Arc<[u32]> = ids.into();
+            let req = || {
+                let mut r = request(1, 0, 32);
+                r.prompt.ids = ids.clone();
+                r.prompt.cache_salt = Some("archive".into());
+                r
+            };
+            let (q, rx) = queue_for(2);
+            let mut s = Scheduler::new(2);
+            let mut model = Mock::default();
+            let first = q.submit(req())?;
+            let mut pos = 0;
+            while pos < n {
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(model.prefills.last(), Some(&(0, pos, false, 0)));
+                pos = prefill_end(pos, n);
+            }
+            let calls = model.prefills.len();
+            let saved = s.slots[0].checkpoints;
+            assert!(saved.windows(2).all(|p| p[0] < p[1]));
+            assert_eq!(saved[4], n / BLOCK * BLOCK);
+            assert_eq!(saved[5], n);
+            for boundary in saved {
+                for edit in [boundary - 1, boundary] {
+                    if edit == n {
+                        continue;
+                    }
+                    let mut r = req();
+                    Arc::make_mut(&mut r.prompt.ids)[edit] ^= 1;
+                    let expected = saved
+                        .iter()
+                        .copied()
+                        .filter(|&k| k <= edit)
+                        .max()
+                        .unwrap_or(0);
+                    assert_eq!(s.choose(&r).unwrap().cached, expected);
+                }
+            }
+            let mut separate = req();
+            separate.prompt.cache_salt = Some("different".into());
+            assert_eq!(s.choose(&separate).unwrap().cached, 0);
+            let fork = q.submit(req())?;
+            assert!(s.step(&mut model, &rx));
+            assert_eq!(model.copies, [(0, 1, n)]);
+            assert_eq!(s.slots[1].checkpoints, saved);
+            assert_eq!(model.prefills.len(), calls + 1);
+            drop(q);
+            for _ in 0..=32 {
+                if !s.step(&mut model, &rx) {
+                    break;
+                }
+            }
+            assert!(s.slots.iter().all(|slot| slot.active.is_none()));
+            for (output, cached) in [(first, 0), (fork, n)] {
+                let mut generated = 0;
+                for chunk in output.rx.try_iter() {
+                    let chunk = chunk?;
+                    if generated == 0 {
+                        assert_eq!(chunk.cached_tokens, cached);
+                    }
+                    generated += chunk.ids.len();
+                    assert_eq!(chunk.finished, generated == 32);
+                }
+                assert_eq!(generated, 32);
+            }
+            #[cfg(feature = "paged-context")]
+            assert_eq!(model.released, [(0, true), (1, true)]);
+            eprintln!(
+                "offline context={} prompt={n} prefill_calls={calls} checkpoints={saved:?} fork={n} synthetic_outputs=2x32",
+                crate::CONTEXT
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -952,6 +2606,115 @@ mod tests {
             run(&mut scheduler, &mut model, request(7, hit - 1, 1)),
             99 * BLOCK
         );
+    }
+
+    #[test]
+    fn first_pair_yields_early_when_other_work_is_known() -> Result<()> {
+        for decoding in [true, false] {
+            let (q, rx) = queue();
+            let mut s = Scheduler::new(2);
+            s.tuning.gb10_first_pair = true;
+            let mut model = Mock::default();
+            let first = q.submit(request(7, 2 * BLOCK, 1))?;
+            let other = q.submit(if decoding {
+                request(8, 46, 64)
+            } else {
+                request(8, 4 * BLOCK, 1)
+            })?;
+            if decoding {
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(other.rx.try_recv()??.ids, [8]);
+                assert!(s.step(&mut model, &rx));
+                assert_eq!(model.batches.len(), 1);
+            }
+            assert!(s.step(&mut model, &rx));
+            assert!(
+                first.rx.try_recv().is_err(),
+                "joined despite competing work"
+            );
+            let slot = usize::from(decoding);
+            assert_eq!(s.slots[slot].active.as_ref().unwrap().start, BLOCK);
+            drop(other);
+            assert!(s.step(&mut model, &rx));
+            assert!(first.rx.try_recv()??.finished);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_passes_the_same_prefill_boundary_to_the_model() -> Result<()> {
+        let (queue, rx) = queue();
+        let mut scheduler = Scheduler::new(1);
+        scheduler.tuning.gb10_first_pair = true;
+        let mut model = Mock::default();
+        for (len, score, starts, cached) in [
+            (4096, false, &[0][..], 0),
+            (4096, false, &[2048], 2048),
+            (4096, true, &[0, 2048], 0),
+            (8193, false, &[0, 4096, 8192], 0),
+            (6145, false, &[0, 2048, 6144], 0),
+        ] {
+            let mut req = request(if len == 4096 { 7 } else { len as u32 }, len, 1);
+            req.score = score;
+            if cached != 0 {
+                Arc::make_mut(&mut req.prompt.ids)[cached] = 8;
+            }
+            model.prefills.clear();
+            let output = queue.submit(req)?;
+            for _ in starts {
+                scheduler.step(&mut model, &rx);
+            }
+            let chunk = output.rx.try_recv()??;
+            assert!(chunk.finished);
+            assert_eq!(chunk.cached_tokens, cached);
+            assert_eq!(chunk.scores.len(), if score { len } else { 0 });
+            assert_eq!(
+                model.prefills.iter().map(|p| p.1).collect::<Vec<_>>(),
+                starts
+            );
+        }
+        for (len, expected) in [(4096, 2048), (32768, 26624)] {
+            let mut saved = Checkpoints::default();
+            crate::engine::plan_checkpoints(&mut saved, 0, len);
+            assert_eq!(saved.into_iter().filter(|x| *x < len).max(), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_pair_preserves_all_planned_checkpoints_and_tails() {
+        for blocks in 0..crate::CONTEXT / BLOCK {
+            for tail in [0, 1, BLOCK - 1] {
+                let len = blocks * BLOCK + tail;
+                if len == 0 {
+                    continue;
+                }
+                let regular = prefill_end(0, len);
+                assert_eq!(prefill_boundary(0, len, false, false), regular);
+                assert_eq!(prefill_boundary(0, len, true, true), regular);
+                let paired = blocks > 0 && blocks.is_multiple_of(2);
+                let first = prefill_boundary(0, len, true, false);
+                assert_eq!(first, if paired { 2 * BLOCK } else { regular });
+                let mut saved = Checkpoints::default();
+                crate::engine::plan_checkpoints(&mut saved, 0, len);
+                let mut calls = 0;
+                let mut pos = 0;
+                while pos < len {
+                    let end = prefill_boundary(pos, len, true, false);
+                    assert!(end > pos && end <= len && end - pos <= 2 * BLOCK);
+                    if pos > 0 {
+                        assert_eq!(end, prefill_end(pos, len));
+                    }
+                    for at in saved.iter().filter(|&&at| pos < at && at < end) {
+                        assert!(paired && *at == pos + BLOCK && end == pos + 2 * BLOCK);
+                    }
+                    calls += 1;
+                    pos = end;
+                }
+                assert_eq!(calls, blocks.div_ceil(2) + usize::from(tail != 0));
+                assert_eq!(prefill_boundary(len, len, true, false), len);
+            }
+        }
     }
 
     #[test]
@@ -1219,6 +2982,93 @@ mod tests {
         assert!(long.rx.try_recv().is_err());
         scheduler.step(&mut model, &rx);
         assert_eq!(long.rx.try_recv().unwrap().unwrap().ids, [7]);
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_release_precedes_idle_and_preserves_only_valid_prompts() -> Result<()> {
+        let (q, rx) = queue();
+        let mut scheduler = Scheduler::new(1);
+        let mut model = Mock::default();
+        let a = q.submit(request(12, BLOCK + 1, 16))?;
+        scheduler.step(&mut model, &rx);
+        assert!(model.released.is_empty());
+        drop(a);
+        let _b = q.submit(request(7, 37, 1))?;
+        scheduler.step(&mut model, &rx);
+        assert_eq!(model.released, [(0, false)]);
+        let c = q.submit(request(7, 37, 8))?;
+        scheduler.step(&mut model, &rx);
+        assert_eq!(model.released, [(0, false), (0, true)]);
+        assert_eq!(c.rx.try_recv()??.cached_tokens, 37);
+        model.fail_decode = true;
+        scheduler.step(&mut model, &rx);
+        assert!(
+            q.metrics
+                .render()
+                .contains("\nnosia_kv_cache_used_tokens 0\n")
+        );
+        drop(q);
+        assert!(!scheduler.step(&mut model, &rx));
+        assert_eq!(model.released, [(0, false), (0, true), (0, false)]);
+        assert!(scheduler.slots[0].cache.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_reclaim_retries_without_cache_then_isolates_failed_slots() -> Result<()> {
+        for failures in [1, 2] {
+            let (q, rx) = queue_for(2);
+            let mut s = Scheduler::new(2);
+            let mut model = Mock::default();
+            let _a = q.submit(request(9, 53, 1))?;
+            s.step(&mut model, &rx);
+            model.failed_releases = failures;
+            let b = q.submit(request(9, 53, 1))?;
+            s.step(&mut model, &rx);
+            assert_eq!(model.released, [(0, true), (0, false)]);
+            assert_eq!(b.rx.try_recv()??.cached_tokens, 0);
+            assert!(
+                q.metrics
+                    .render()
+                    .contains("\nnosia_kv_cache_used_tokens 53\n")
+            );
+            // Slot 1 was never used and wins the LRU tie after the reset.
+            // Only a healthy slot 0 may take the next cold prompt.
+            assert!(s.slots[1].cache.is_some());
+            assert_eq!(s.slots[0].retired, failures == 2);
+            assert_eq!(
+                s.choose(&request(10, 12, 1)).unwrap().slot,
+                usize::from(failures == 2)
+            );
+            assert!(q.metrics.render().contains(&format!(
+                "\nnosia_paged_cache_retired_sessions {}\n",
+                usize::from(failures == 2)
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_unavailable_engine_rejects_work_instead_of_waiting() -> Result<()> {
+        let (q, rx) = queue_for(1);
+        let mut s = Scheduler::new(1);
+        let mut model = Mock::default();
+        let _a = q.submit(request(9, 53, 1))?;
+        s.step(&mut model, &rx);
+        model.failed_releases = 2;
+        let b = q.submit(request(9, 53, 1))?;
+        s.step(&mut model, &rx);
+        assert!(b.rx.try_recv()?.is_err());
+        assert!(s.choose(&request(10, 12, 1)).is_none());
+        assert!(
+            q.metrics
+                .render()
+                .contains("\nnosia_kv_cache_used_tokens 0\n")
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
+    ffi::OsStr,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
+use crate::grammar::GrammarCache;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fancy_regex::Regex;
@@ -46,15 +48,29 @@ struct File<'a> {
 
 type Ids = HashMap<Arc<[u8]>, u32>;
 
+pub(crate) fn grammar_cache_bytes(value: Option<&OsStr>) -> Result<usize> {
+    let Some(value) = value else { return Ok(0) };
+    let mib = value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n <= 256)
+        .context("NANO_GRAMMAR_CACHE_MIB must be an integer in 0..=256")?;
+    Ok(mib << 20)
+}
+
 pub struct Tekken {
     pattern: Regex,
     ids: Ids,
     pieces: Vec<Arc<[u8]>>,
-    parsers: OnceLock<Result<ParserFactory>>,
+    parsers: OnceLock<ParserFactory>,
+    parser_init: Mutex<()>,
+    pub(crate) grammar_cache: GrammarCache,
 }
 
 impl Tekken {
     pub fn load(path: &Path) -> Result<Self> {
+        let budget = grammar_cache_bytes(std::env::var_os("NANO_GRAMMAR_CACHE_MIB").as_deref())?;
         let json = std::fs::read(path).with_context(|| path.display().to_string())?;
         let file: File = serde_json::from_slice(&json)?;
         let offset = file.config.default_num_special_tokens;
@@ -85,30 +101,36 @@ impl Tekken {
             ids,
             pieces,
             parsers: OnceLock::new(),
+            parser_init: Mutex::new(()),
+            grammar_cache: GrammarCache::new(budget),
         })
     }
 
     pub(crate) fn parsers(&self) -> Result<&ParserFactory> {
-        self.parsers
-            .get_or_init(|| {
-                // Empty entries are absent from TokTrie. Never match a control ID
-                // against its printable name, even inside a JSON string.
-                let mut words = vec![vec![]; SPECIAL as usize];
-                words.extend(self.pieces[SPECIAL as usize..].iter().map(|p| p.to_vec()));
-                let trie = TokTrie::from(&TokRxInfo::new(VOCAB, crate::chat::EOS), &words);
-                drop(words);
-                // No fast-forwarding: the sampler chooses every token, including
-                // alternative BPE segmentations of bytes forced by the grammar.
-                let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
-                let mut factory = ParserFactory::new_simple(&env)?;
-                let limits = factory.quiet().limits_mut();
-                limits.max_grammar_size = 32_768;
-                limits.max_lexer_states = 16_384;
-                limits.verbose_errors = false;
-                Ok(factory)
-            })
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("could not initialize grammar tokenizer: {e}"))
+        if let Some(factory) = self.parsers.get() {
+            return Ok(factory);
+        }
+        // Only serialize the first trie build. Publish successes, never errors.
+        let _init = self.parser_init.lock().unwrap();
+        if let Some(factory) = self.parsers.get() {
+            return Ok(factory);
+        }
+        // Empty entries are absent from TokTrie. Never match a control ID
+        // against its printable name, even inside a JSON string.
+        let mut words = vec![vec![]; SPECIAL as usize];
+        words.extend(self.pieces[SPECIAL as usize..].iter().map(|p| p.to_vec()));
+        let trie = TokTrie::from(&TokRxInfo::new(VOCAB, crate::chat::EOS), &words);
+        drop(words);
+        // No fast-forwarding: the sampler chooses every token, including
+        // alternative BPE segmentations of bytes forced by the grammar.
+        let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+        let mut factory =
+            ParserFactory::new_simple(&env).context("could not initialize grammar tokenizer")?;
+        let limits = factory.quiet().limits_mut();
+        limits.max_grammar_size = 32_768;
+        limits.max_lexer_states = 16_384;
+        limits.verbose_errors = false;
+        Ok(self.parsers.get_or_init(|| factory))
     }
 
     pub fn chat(&self, user: &str) -> Result<Vec<u32>> {
@@ -183,6 +205,19 @@ fn bpe(bytes: &[u8], ids: &Ids, out: &mut Vec<u32>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grammar_cache_budget_is_opt_in_and_bounded() -> Result<()> {
+        assert_eq!(grammar_cache_bytes(None)?, 0);
+        for n in [0, 1, 16, 256] {
+            assert_eq!(grammar_cache_bytes(Some(n.to_string().as_ref()))?, n << 20);
+        }
+        for bad in ["", "-1", "257", "4.5", " 4", "4MiB", "18446744073709551616"] {
+            let err = grammar_cache_bytes(Some(bad.as_ref())).unwrap_err();
+            assert!(err.to_string().contains("NANO_GRAMMAR_CACHE_MIB"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn merges_by_rank_then_leftmost_position() -> Result<()> {

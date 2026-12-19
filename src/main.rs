@@ -1,9 +1,13 @@
+mod access;
 mod chat;
+mod drain;
 mod engine;
 mod generation;
 #[cfg(test)]
 mod gpu_tests;
 mod grammar;
+#[cfg(test)]
+mod memory_probe;
 mod metrics;
 mod responses;
 mod scheduler;
@@ -25,24 +29,101 @@ use std::{
 use tokenizer::Tekken;
 use weights::Plan;
 
-pub const CONTEXT: usize = if cfg!(feature = "long-context") {
+pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
+    1_048_576
+} else if cfg!(feature = "long-context") {
     524_288
 } else {
     270_336
 };
 const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
 
+// Read the performance switches once, before allocating a model or starting workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tuning {
+    pairs: bool,
+    sparse_draft: bool,
+    partial: bool,
+    fast_top_k: bool,
+    fused_prefill: bool,
+    native_expert: bool,
+    gb10_kernels: bool,
+    shared_int4: bool,
+    gb10_pipeline: bool,
+    gb10_fusion: bool,
+    gb10_projections: bool,
+    gb10_first_pair: bool,
+    gb10_decode_attention: bool,
+    parallel: bool,
+    last_only: bool,
+    grammar_cache_mib: usize,
+}
+
+static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
+
+fn tuning() -> Tuning {
+    TUNING.get().copied().unwrap_or_default()
+}
+
+impl Tuning {
+    fn parse(read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let flag = |name| match read(name).as_deref() {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => bail!("expected 0 or 1 for {name}"),
+        };
+        let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
+        ensure!(
+            !sparse_draft || pairs,
+            "NANO_SPARSE_DRAFT requires NANO_CONSTRAINED_MTP=1"
+        );
+        Ok(Self {
+            grammar_cache_mib: tokenizer::grammar_cache_bytes(
+                read("NANO_GRAMMAR_CACHE_MIB")
+                    .as_deref()
+                    .map(std::ffi::OsStr::new),
+            )? >> 20,
+            pairs,
+            sparse_draft,
+            partial: flag("NANO_PARTIAL_TOP_K")?,
+            fast_top_k: flag("NANO_FAST_TOP_K")?,
+            fused_prefill: flag("NANO_FUSED_PREFILL")?,
+            native_expert: flag("NANO_NATIVE_EXPERT")?,
+            gb10_kernels: flag("NANO_GB10_KERNELS")?,
+            shared_int4: flag("NANO_SHARED_INT4")?,
+            gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
+            gb10_fusion: flag("NANO_GB10_FUSION")?,
+            gb10_projections: flag("NANO_GB10_PROJECTIONS")?,
+            gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
+            gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
+            parallel: flag("NANO_PARALLEL_MASKS")?,
+            last_only: match read("NANO_PREFIX_POLICY").as_deref() {
+                None | Some("adaptive") => false,
+                Some("last") => true,
+                _ => bail!("expected last or adaptive for NANO_PREFIX_POLICY"),
+            },
+        })
+    }
+
+    fn banks(self) -> usize {
+        if self.last_only { 2 } else { 6 }
+    }
+}
+
 fn server_sessions(value: Option<&str>) -> Result<usize> {
-    let max = if cfg!(feature = "long-context") {
-        4
+    let (min, max) = if cfg!(feature = "paged-context") {
+        (1, 2)
+    } else if cfg!(feature = "long-context") {
+        (2, 4)
     } else {
-        engine::SLOTS
+        (2, engine::SLOTS)
     };
     let Some(value) = value else { return Ok(max) };
     let n: usize = value.parse().context("invalid NANO_SESSIONS")?;
     ensure!(
-        (2..=max).contains(&n),
-        "expected NANO_SESSIONS in 2..={max}"
+        (min..=max).contains(&n),
+        "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
 }
@@ -278,6 +359,10 @@ fn run(
 }
 
 fn main() -> Result<()> {
+    let flags = Tuning::parse(|name| env::var_os(name).map(|s| s.to_string_lossy().into_owned()))?;
+    TUNING
+        .set(flags)
+        .expect("configuration already initialized");
     let mut args = env::args().skip(1);
     let dir = PathBuf::from(args.next().context(HELP)?);
     let cmd = args.next().context(HELP)?;
@@ -287,6 +372,14 @@ fn main() -> Result<()> {
             "72 sublayers + MTP, {:.3} GiB checkpoint tensors + Q8 and workspace, {CONTEXT} positions",
             plan.bytes as f64 / 1073741824.
         );
+        #[cfg(feature = "paged-context")]
+        for sessions in 1..=2 {
+            println!(
+                "{}",
+                json!({"experimental":true,"sessions":sessions,"context":CONTEXT,
+                                "budget":engine::memory_budget(&plan,sessions)?})
+            );
+        }
         return Ok(());
     }
     let tok = Tekken::load(&dir.join("tekken.json"))?;
@@ -298,14 +391,14 @@ fn main() -> Result<()> {
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
-        let access = server::Access::from_env()?;
         let sessions = match env::var("NANO_SESSIONS") {
             Ok(value) => server_sessions(Some(&value))?,
             Err(env::VarError::NotPresent) => server_sessions(None)?,
             Err(e) => return Err(e.into()),
         };
-        // Standard sessions grow on demand. In long mode all caches must fit at startup.
-        let reserved = if cfg!(feature = "long-context") {
+        let access = access::Access::from_env()?;
+        // Check the full long-context budget at startup even for lazy VMM mappings.
+        let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
             sessions
         } else {
             1
@@ -440,7 +533,9 @@ mod tests {
         assert!(validate(&[1; 2047], 1).is_ok());
         assert!(validate(&[1; 2047], 2).is_ok());
         assert!(validate(&vec![1; 262144], 8192).is_ok());
-        let expected = if cfg!(feature = "long-context") {
+        let expected = if cfg!(feature = "paged-context") {
+            1_048_576
+        } else if cfg!(feature = "long-context") {
             524_288
         } else {
             270_336
@@ -454,13 +549,53 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "paged-context")]
+    #[ignore = "set NANO_TEST_DIR to the local checkpoint"]
+    fn model_budget_includes_physical_pages_and_margin() -> Result<()> {
+        let Some(dir) = env::var_os("NANO_TEST_DIR") else {
+            return Ok(());
+        };
+        let plan = Plan::load(&PathBuf::from(dir))?;
+        let budget = |sessions| engine::memory_budget(&plan, sessions);
+        assert!(budget(0).is_err() && budget(3).is_err());
+        let one = budget(1)?;
+        let two = budget(2)?;
+        assert_eq!(one.cache_bytes, 12079595520);
+        assert_eq!(two.cache_bytes, 2 * one.cache_bytes);
+        assert_eq!(
+            two.required_bytes - one.required_bytes,
+            one.cache_bytes + one.session_bytes
+        );
+        assert_eq!(two.margin_bytes, 4 << 30);
+        assert_eq!(
+            two.required_bytes,
+            two.cache_bytes + two.session_bytes + two.margin_bytes + two.fixed_bytes
+        );
+        assert!(two.required_bytes < 120 << 30);
+        assert_eq!(engine::paged_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "paged-context")]
+    fn paged_gpu_validation_respects_the_server_limit() {
+        assert_eq!(gpu_tests::validation_widths(), [1, 2]);
+    }
+
+    #[test]
     fn session_limits_match_the_build() {
-        let max = if cfg!(feature = "long-context") { 4 } else { 8 };
+        let (min, max) = if cfg!(feature = "paged-context") {
+            (1, 2)
+        } else if cfg!(feature = "long-context") {
+            (2, 4)
+        } else {
+            (2, 8)
+        };
         assert_eq!(server_sessions(None).unwrap(), max);
         for n in 0..=9 {
             assert_eq!(
                 server_sessions(Some(&n.to_string())).is_ok(),
-                (2..=max).contains(&n)
+                (min..=max).contains(&n)
             );
         }
         assert!(server_sessions(Some("invalid")).is_err());
@@ -491,5 +626,147 @@ mod tests {
             assert!(!reply.text.contains('\u{fffd}'));
         }
         assert_eq!(reply.text, "é");
+    }
+    #[test]
+    fn decode_attention_is_an_explicit_server_option() -> Result<()> {
+        let parse =
+            |v: &str| Tuning::parse(|k| (k == "NANO_GB10_DECODE_ATTENTION").then(|| v.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_decode_attention: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "false", "-1", " 1"] {
+            assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_pair_is_an_explicit_server_option() -> Result<()> {
+        let parse =
+            |v: &str| Tuning::parse(|k| (k == "NANO_GB10_FIRST_PAIR").then(|| v.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_first_pair: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projections_require_an_independent_opt_in() -> Result<()> {
+        let parse =
+            |s: &str| Tuning::parse(|k| (k == "NANO_GB10_PROJECTIONS").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_projections: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_fusion_defaults_off_and_rejects_non_binary_values() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_FUSION").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_fusion: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_requires_an_explicit_flag() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_PIPELINE").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                gb10_pipeline: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_int4_is_independent_and_default_off() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_SHARED_INT4").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let selected = parse("1")?;
+        assert!(selected.shared_int4);
+        assert!(!selected.gb10_kernels && !selected.native_expert && !selected.pairs);
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_kernels_are_explicit_and_independent() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_GB10_KERNELS").then(|| s.to_owned()));
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse("0")?, Tuning::default());
+        let changed = parse("1")?;
+        assert!(changed.gb10_kernels);
+        assert!(!changed.native_expert && !changed.fused_prefill && !changed.pairs);
+        Ok(())
+    }
+
+    #[test]
+    fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
+        assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
+        assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
+        let all = Tuning::parse(|k| {
+            Some(
+                if k == "NANO_PREFIX_POLICY" {
+                    "last"
+                } else {
+                    "1"
+                }
+                .to_owned(),
+            )
+        })?;
+        assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
+        assert!(all.fused_prefill);
+        assert!(all.native_expert);
+        assert!(all.sparse_draft && !tuning().sparse_draft);
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
+        assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());
+        assert!(!tuning().native_expert);
+        assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
+        assert!(!tuning().fused_prefill);
+        assert!(Tuning::parse(|k| (k == "NANO_FUSED_PREFILL").then(|| "2".into())).is_err());
+        assert_eq!(all.banks(), 2);
+        assert_eq!(Tuning::default().banks(), 6);
+        Ok(())
     }
 }

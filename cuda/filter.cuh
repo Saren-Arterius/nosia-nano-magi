@@ -1,5 +1,6 @@
 #pragma once
 #include "sampling.cuh"
+#include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 
@@ -22,16 +23,108 @@ struct Filters {
 constexpr int tile = 1024, tiles = VOCAB / tile;
 static_assert(tiles == 256);
 
+__device__ inline float filter_key(float value, int id, bool mask_eos) {
+    // The draw still checks every original logit for errors.
+    if (!isfinite(value) || (id == 2 && mask_eos))
+        return -INFINITY;
+    return value == 0.f ? 0.f : value;
+}
+
 __global__ void prepare_keys(Filters *ws, const float *logits) {
     int row = blockIdx.y, id = blockIdx.x * blockDim.x + threadIdx.x;
     if (!row)
         ws->ids[id] = id;
-    float value = logits[row * VOCAB + id];
-    // The draw still checks every original logit for errors.
-    if (!isfinite(value) || (id == 2 && ws->rows[row].mask_eos))
-        value = -INFINITY;
-    ws->keys[row][id] = value == 0.f ? 0.f : value;
+    ws->keys[row][id] = filter_key(logits[row * VOCAB + id], id, ws->rows[row].mask_eos);
 }
+
+constexpr int max_partial = 64;
+namespace partial_top_k {
+constexpr int fanout = 16, groups = max_partial * fanout;
+static_assert(groups == 256 * 4 && groups * fanout * fanout == VOCAB);
+
+__device__ inline float max16(float x, unsigned mask) {
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        x = fmaxf(x, __shfl_xor_sync(mask, x, d));
+    return x;
+}
+
+// Summarize contiguous groups of 256 and 16 in the existing row scratch.
+// Each group is represented by its best score; earlier groups win ties.
+// The advanced sampler supplies one already-masked row in keys[0]. Keep
+// that row intact for the draw and logprob denominator, using keys[1] instead.
+template <bool Adjusted = false> __global__ void maxima(Filters *ws, const float *logits) {
+    int row = blockIdx.y, group = blockIdx.x, t = threadIdx.x;
+    if (!Adjusted && !ws->rows[row].options.filtered())
+        return;
+    int id = group * 256 + t;
+    float x =
+        Adjusted ? logits[id] : filter_key(logits[row * VOCAB + id], id, ws->rows[row].mask_eos);
+    auto *summary = ws->keys[Adjusted ? 1 : row];
+    __shared__ float peaks[fanout];
+    x = max16(x, ~0u);
+    if (!(t % fanout))
+        peaks[t / fanout] = x;
+    __syncthreads();
+    if (t < fanout) {
+        float peak = peaks[t];
+        summary[groups + group * fanout + t] = peak;
+        peak = max16(peak, 0xffffu);
+        if (!t)
+            summary[group] = peak;
+    }
+}
+
+// A discarded group has 64 tokens ahead of it in 64 distinct groups.
+// Expand only the winning groups at each level: 1024 coarse maxima, then
+// 1024 fine maxima, then 1024 individual scores, irrespective of tie density.
+template <bool Adjusted = false> __global__ void rank(Filters *ws, const float *logits) {
+    int row = blockIdx.x, t = threadIdx.x;
+    if (!Adjusted && !ws->rows[row].options.filtered())
+        return;
+    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
+    __shared__ typename Sort::TempStorage storage;
+    __shared__ int selected[max_partial], ordered[max_partial];
+    int base = 4 * t;
+#pragma unroll 1
+    for (int level = 0; level < 3; ++level) {
+        auto *values =
+            level == 2 ? logits + row * VOCAB : ws->keys[Adjusted ? 1 : row] + level * groups;
+        float keys[4];
+        int ids[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int id = base + j;
+            ids[j] = id;
+            keys[j] = !Adjusted && level == 2 ? filter_key(values[id], id, ws->rows[row].mask_eos)
+                                              : values[id];
+        }
+        Sort(storage).SortDescendingBlockedToStriped(keys, ids);
+        if (level == 2) {
+            if (t < max_partial) {
+                ws->sorted[row][t] = keys[0];
+                ws->ranks[row][t] = ids[0];
+            }
+            return;
+        }
+        // Restore vocabulary order before the next stable sort: tied children
+        // can belong to parents with different peaks. Four lanes rank each ID.
+        if (t < max_partial)
+            selected[t] = ids[0];
+        __syncthreads();
+        int parent = selected[t / 4], pos = 0;
+#pragma unroll
+        for (int j = 0; j < max_partial; j += 4)
+            pos += selected[j + t % 4] < parent;
+        pos += __shfl_xor_sync(~0u, pos, 1);
+        pos += __shfl_xor_sync(~0u, pos, 2);
+        if (!(t % 4))
+            ordered[pos] = parent;
+        __syncthreads();
+        base = ordered[t / 4] * fanout + 4 * (t % 4);
+    }
+}
+} // namespace partial_top_k
 
 // Only the first K scores contribute to the nucleus. Accumulate in double
 // so that long, low-probability tails survive the prefix sum.
@@ -106,10 +199,20 @@ __global__ void find_cut(Filters *ws) {
         ws->cuts[row] = {ws->sorted[row][rank], ws->ranks[row][rank]};
 }
 
-inline cudaError_t filter(Filters *ws, size_t bytes, const float *logits, int rows) {
+// A partial graph requires 1 <= top_k <= max_partial on every filtered
+// row at every replay. Unfiltered and greedy rows may be interleaved freely.
+inline cudaError_t filter(Filters *ws, size_t bytes, const float *logits, int rows,
+                          bool partial = false) {
     constexpr size_t offset = (sizeof(Filters) + 255) & ~size_t(255);
     if (bytes <= offset || rows < 1 || rows > SLOTS)
         return cudaErrorInvalidValue;
+    if (partial) {
+        partial_top_k::maxima<<<dim3(partial_top_k::groups, rows), 256>>>(ws, logits);
+        partial_top_k::rank<<<rows, 256>>>(ws, logits);
+        tile_mass<<<dim3(1, rows), 256>>>(ws);
+        find_cut<<<rows, 256>>>(ws);
+        return cudaGetLastError();
+    }
     auto *temp = reinterpret_cast<char *>(ws) + offset;
     prepare_keys<<<dim3(VOCAB / 256, rows), 256>>>(ws, logits);
     for (int i = 0; i < rows; ++i) {

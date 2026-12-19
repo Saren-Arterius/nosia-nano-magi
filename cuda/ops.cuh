@@ -9,7 +9,11 @@
 
 using BF = __nv_bfloat16;
 constexpr int D = 3072, VOCAB = 262144, WINDOW = 2048;
-#ifdef NANO_LONG_CONTEXT
+#if defined(NANO_PAGED_CONTEXT) && defined(NANO_LONG_CONTEXT)
+#error "select only one context profile"
+#elif defined(NANO_PAGED_CONTEXT)
+constexpr int CONTEXT = 1048576;
+#elif defined(NANO_LONG_CONTEXT)
 constexpr int CONTEXT = 524288;
 #else
 constexpr int CONTEXT = 270336;
@@ -125,8 +129,9 @@ template <class T> __global__ void embed(const BF *table, T *streams, const uint
 
 // For routed latent vectors pass nullptr for read. Otherwise mix all three
 // independent residuals *before* taking the norm.
-template <int N, bool MX = false, class In, class Out>
-__global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) {
+template <int N, class In, class Out>
+__device__ __forceinline__ void norm_row(const In *src, const BF *read, const BF *weight, Out *dst,
+                                         bool mx) {
     src += blockIdx.x * (read ? 3 * N : N);
     dst += blockIdx.x * N;
     float x[N / 256], sum = 0;
@@ -148,8 +153,22 @@ __global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) 
     for (int j = 0; j < N / 256; j++) {
         int i = threadIdx.x + 256 * j;
         float result = bf(x[j] * inv * float(weight[i]));
-        dst[i] = Out(MX ? warp_mx(result) : result);
+        dst[i] = Out(mx ? warp_mx(result) : result);
     }
+}
+
+template <int N, bool MX = false, class In, class Out>
+__global__ void norm(const In *src, const BF *read, const BF *weight, Out *dst) {
+    norm_row<N>(src, read, weight, dst, MX);
+}
+
+// Both readers see the streams as they were before the paired mixer.
+// The shortcut always feeds full BF16 projections, even for an MXFP8 main input.
+__global__ void norm_pair(const float *src, const BF *read, const BF *weight, float *dst, bool mx,
+                          const BF *route, const BF *other, float *shortcut) {
+    bool side = blockIdx.y != 0;
+    norm_row<D>(src, side ? route : read, side ? other : weight, side ? shortcut : dst,
+                mx && !side);
 }
 
 template <class T>
@@ -681,11 +700,22 @@ template <int Cols> __global__ void pack_experts(uint8_t *w, uint8_t *scales) {
         memcpy(__builtin_assume_aligned(scales + 4 * t, 4), &factors[(t % 8) * stripes + t / 8], 4);
 }
 
+// All E2M1 values, including signed zeros, are exactly representable in half.
+__device__ inline float2 native_pair(uint8_t pair) {
+    __half2 h = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+    return __half22float2(h);
+}
+template <bool Routed> __device__ inline float activation(float x);
+
 // The expert id selects a matrix on device. No expansion of the 512 banks
 // to BF16 and no host/device round trip for routing.
-template <bool Second>
+template <bool Second, bool Native = false>
 __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *x,
                           const Route *route, float *y, int rows, int cols) {
+    if constexpr (Native) {
+        rows = Second ? 768 : 4096;
+        cols = Second ? 4096 : 768;
+    }
     int slot = blockIdx.y, r = (blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32,
         lane = threadIdx.x & 31;
     int row = route[slot / 10].id[slot % 10] * rows + r;
@@ -706,15 +736,18 @@ __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *
         float dot = 0;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            float2 f = __bfloat1622float2(fp4_pair(bits >> (8 * j)));
+            uint8_t byte = bits >> (8 * j);
+            float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
             dot = fmaf(f.x, act[2 * j], dot);
             dot = fmaf(f.y, act[2 * j + 1], dot);
         }
         acc = fmaf(dot, coeff, acc);
     }
     acc = warp_sum(acc);
-    if (!lane)
-        y[slot * rows + r] = bf(acc);
+    if (!lane) {
+        // Preserve the projection's BF16 rounding before the routed activation.
+        y[slot * rows + r] = Native && !Second ? activation<true>(bf(acc)) : bf(acc);
+    }
 }
 
 template <bool Routed> __device__ inline float activation(float x) {

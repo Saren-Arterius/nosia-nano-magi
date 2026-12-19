@@ -1,13 +1,29 @@
 #include "mtp.cuh"
+#include "suffix.cuh"
+#include "sparse_draft.cuh"
 #include "prefill.cuh"
 #include "q8.cuh"
+#include "fused_q8.cuh"
 #include "low.cuh"
+#include "shared_int4.cuh"
 #include "head.cuh"
+#include "head_projection.cuh"
+#include "decode_heads.cuh"
+#include "mixer_decode.cuh"
 #include "filter.cuh"
 #include "advanced.cuh"
 #include "long.cuh"
 #include "select.cuh"
 #include "sparse.cuh"
+#ifdef NANO_PAGED_CONTEXT
+#include "pages.cuh"
+#endif
+#include "batched_bf16.cuh"
+#include "routing.cuh"
+#include "pack_lanes.cuh"
+#include "gate_packing.cuh"
+#include "route_tiles.cuh"
+#include "latent.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -25,7 +41,17 @@ constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
 constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
-constexpr int GRAPH_SETS = 4; // dense/sparse attention × unfiltered/filtered target
+constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
+// The strongest requirement in a batch wins. A single filtered row with
+// k > 64 needs the full sort even if all other rows can take the shortcut.
+enum class Filter { Off, Partial, Full };
+constexpr int GRAPH_SETS = 6; // dense/sparse attention × three filter paths
+static Filter filter_kind(sampling::Options opt, bool partial) {
+    if (!opt.filtered())
+        return Filter::Off;
+    return partial && opt.top_k >= 1 && opt.top_k <= sampling::max_partial ? Filter::Partial
+                                                                           : Filter::Full;
+}
 static_assert(VERIFY <= SLOTS);
 struct Workspace {
     // Bank zero holds live state. The remaining banks allow partial acceptance.
@@ -48,6 +74,7 @@ struct Workspace {
     struct Result {
         int token[SLOTS], committed;
         int lengths[SLOTS / 2];
+        uint32_t proposals[SLOTS / 2];
     } result;
     uint32_t proposal;
     alignas(16) float paired_hidden[SLOTS / 2 * D];
@@ -60,6 +87,7 @@ struct Workspace {
     DraftList list;
     sampling::Options sampling;
     sampling::Candidate draws[SLOTS * sampling::blocks];
+    SparseDraft sparse;
 };
 struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
@@ -69,17 +97,30 @@ struct Snapshot {
 // four intermediate checkpoints and the last complete window.
 constexpr int SNAPSHOTS = 6;
 static_assert(sizeof(Snapshot) <= (32ULL << 20));
+#ifdef NANO_PAGED_CONTEXT
+static constexpr size_t MAX_SESSIONS = 2;
+extern "C" size_t nc_paged_bytes() { return PagedCache::total_bytes(); }
+static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
+#else
+static constexpr size_t MAX_SESSIONS = SLOTS;
+#endif
 struct Session {
+#ifdef NANO_PAGED_CONTEXT
+    PagedCache pages;
+
+#endif
     Workspace *ws = nullptr;
     BF *data = nullptr;
     Snapshot *saved = nullptr;
     size_t lengths[SNAPSHOTS]{};
+    int banks = SNAPSHOTS;
     std::unique_ptr<uint32_t[]> ids;
-    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS]{};
+    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 1]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
-    bool ready = false, filtered = false;
+    bool ready = false;
+    Filter filter = Filter::Off;
     int bank(size_t length) const {
-        for (int i = 0; i < SNAPSHOTS; ++i)
+        for (int i = 0; i < banks; ++i)
             if (lengths[i] == length && length)
                 return i;
         return -1;
@@ -111,11 +152,13 @@ __global__ void sample_target(Workspace *s, const sampling::Candidate *cuts) {
                          s->draws + row * sampling::blocks, s->result.token + row,
                          cuts ? cuts + row : nullptr);
 }
-template <int Batch, bool Multi = false> static cudaError_t sample(Workspace *s, void *scratch) {
-    auto *filters = static_cast<sampling::Filters *>(scratch);
+template <int Batch, bool Multi = false>
+static cudaError_t sample(Workspace *s, void *scratch, Filter kind) {
+    auto *filters = kind == Filter::Off ? nullptr : static_cast<sampling::Filters *>(scratch);
     if (filters) {
         filter_rows<Multi><<<1, Batch>>>(s, filters);
-        auto rc = sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch);
+        auto rc =
+            sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch, kind == Filter::Partial);
         if (rc != cudaSuccess)
             return rc;
     }
@@ -143,9 +186,23 @@ __global__ void prepare_lanes(Workspace *s) {
     if (!i)
         lane.workspace->list.remember(s->step.ids[row], lane.position);
 }
-__global__ void commit_pairs(Workspace *s) {
+// A constrained target must be sampled by Rust/CUDA before committing. The
+// provisional MTP K/V row is beyond the causal prefix on rejection. The next
+// real input overwrites it before it can be read.
+__global__ void stage_pairs(Workspace *s) {
+    int pair = blockIdx.x, first = pair * 2;
+    if (!threadIdx.x) {
+        s->result.proposals[pair] = s->step.ids[first + 1];
+        s->paired_ids[pair] = s->step.ids[first + 1];
+        s->paired_lanes[pair] = s->step.lanes[first + 1];
+    }
+    for (int i = threadIdx.x; i < D; i += blockDim.x)
+        s->paired_hidden[pair * D + i] = s->hidden[first * D + i];
+}
+template <bool Deferred = false> __global__ void commit_pairs(Workspace *s) {
     int pair = threadIdx.x, first = pair * 2;
-    int n = accepted_rows(s->step.ids + first, s->result.token + first, 2);
+    int n = Deferred ? s->result.lengths[pair]
+                     : accepted_rows(s->step.ids + first, s->result.token + first, 2);
     s->result.lengths[pair] = n;
     s->paired_ids[pair] = s->step.ids[first + 1];
     s->paired_lanes[pair] = s->step.lanes[first + 1];
@@ -254,11 +311,26 @@ struct Engine {
     BF *keys = nullptr;
     int capacity = CONTEXT;
     Session sessions[SLOTS];
-    cudaGraphExec_t multi[GRAPH_SETS][SLOTS + 1 + SLOTS / 2]{};
+    size_t session_limit = MAX_SESSIONS;
+#ifdef NANO_PAGED_CONTEXT
+    Session *bound = nullptr;
+#endif
+    cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
+    size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
-    bool dense_only = false, filtered = false;
+    bool dense_only = false, fast_top_k = false, fused_prefill = false;
+    bool native_expert = false;
+    bool gb10_kernels = false;
+    bool shared_int4 = false;
+    bool pipeline = false;
+    bool gb10_fusion = false;
+    bool gb10_projections = false;
+    bool gb10_decode_attention = false;
+    bool parallel_suffix = false;
+    int group_trial = 0;
+    Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
-    int graph_set() const { return int(dense_only) + 2 * int(filtered); }
+    int graph_set() const { return int(dense_only) + 2 * int(filter); }
     void *scratch = nullptr;
     GdpStream gdp;
     cublasHandle_t handle = nullptr;
@@ -278,13 +350,16 @@ struct Engine {
     uint64_t top[9];
     int position = 0;
     void bind(Session &seq, bool short_prefix = false) {
+#ifdef NANO_PAGED_CONTEXT
+        bound = &seq;
+#endif
         s = seq.ws;
         cache = seq.data;
         keys = seq.keys();
         capacity = seq.capacity;
         position = seq.pos;
         dense_only = short_prefix;
-        filtered = seq.filtered;
+        filter = seq.filter;
         graph = seq.graphs[graph_set()];
     }
     BF *weight(uint64_t a) const { return reinterpret_cast<BF *>(base + a); }
@@ -377,6 +452,14 @@ struct Engine {
                 ::low::gemv<true, Batch>(vocab, s->input, s->scales, s->logits, VOCAB, D);
                 ::head::select<<<dim3(::head::buckets / 128, Batch), 128>>>(
                     s->logits, s->candidates, s->errors.target);
+                // The sampling scratch is available until the subsequent draw.
+                if (gb10_projections && head_projection::mode(Batch)) {
+                    head_projection::launch(head_projection::mode(Batch), Batch, weight(top[3]),
+                                            hidden, s->logits, s->candidates, s->errors.target,
+                                            s->result.token, &s->step.position, &s->allow_eos,
+                                            Multi ? s->step.lanes : nullptr, s->draws);
+                    return;
+                }
                 ::head::rescore<<<dim3(::head::count / 8, Batch), 256>>>(weight(top[3]), hidden,
                                                                          s->logits, s->candidates);
                 ::head::choose<<<Batch, 256>>>(s->logits, s->candidates, s->errors.target,
@@ -393,9 +476,26 @@ struct Engine {
         argmax<true><<<dim3(1, Batch), 256>>>(s);
     }
 
-    template <int Batch = 1>
-    void compressed_mv(Packed matrix, const float *x, float *y, int rows, int width) {
-        quant_q8(x, s->input, s->scales, width * Batch, cudaStreamPerThread);
+    // The compressed down projections consume only the packed representation.
+    // Keep both original MXFP8 groups and the single FP32 scale per 64 values.
+    template <bool Activate> void mx_input(float *x, int size) {
+        if (pipeline)
+            fused_q8::launch<Activate>(Activate ? 3 : 1, x, s->input, s->scales, size);
+        else {
+            if constexpr (Activate)
+                relu2<false><<<size / 256, 256>>>(x);
+            dynamic_mx<<<size / 128, 128>>>(x);
+            quant_q8(x, s->input, s->scales, size, cudaStreamPerThread);
+        }
+    }
+
+    template <int Batch = 1, bool MX = false, bool Activate = false>
+    void compressed_mv(Packed matrix, float *x, float *y, int rows, int width) {
+        static_assert(!Activate || MX);
+        if constexpr (MX)
+            mx_input<Activate>(x, width * Batch);
+        else
+            quant_q8(x, s->input, s->scales, width * Batch, cudaStreamPerThread);
         gemv_q8<false, Batch>(matrix.data, matrix.peaks, s->input, s->scales, y, rows, width,
                               cudaStreamPerThread);
     }
@@ -414,12 +514,25 @@ struct Engine {
             index_norm<128>
                 <<<n, 128>>>(dsa->projected, weight(w[13]), weight(w[14]), dsa->projected);
             index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
-            if (!query || !position)
+            if (!query || (!position && n <= WINDOW))
                 return;
-            g.project(weight(w[19]), nullptr, 4, D, false, dsa->weights, dsa->normed);
-            index_norm<D><<<n, 256>>>(dsa->normed, weight(w[15]), weight(w[16]), dsa->input);
-            g.project(weight(w[17]), nullptr, 512, D, false, dsa->query, dsa->input);
+            // The first window remains dense. Compute queries and the causal
+            // selection only for the subsequent rows, with their real offset.
+            int skip = position ? 0 : WINDOW;
+            n -= skip;
+            Gemm tail = g;
+            tail.n = n;
+            auto *normed = dsa->normed + skip * D;
+            tail.project(weight(w[19]), nullptr, 4, D, false, dsa->weights, normed);
+            index_norm<D><<<n, 256>>>(normed, weight(w[15]), weight(w[16]), dsa->input);
+            tail.project(weight(w[17]), nullptr, 512, D, false, dsa->query, dsa->input);
+            g.status = tail.status;
+            if (g.status != CUBLAS_STATUS_SUCCESS)
+                return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
+            select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position + skip,
+                       index, lanes, slot, pipeline);
+            return;
         } else {
             // These scratch rows are dead at attention entry. The main
             // projections still use r->x and their own Q8 scale buffer.
@@ -463,8 +576,8 @@ struct Engine {
         Gemm gemm{handle, prompt, n};
         join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
                                    r->ff);
-        dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
         if constexpr (Capacity == CHUNK) {
+            dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
             gemm.input(r->ff, 2 * D);
             gemm.project(weight(top[6]), nullptr, D, 2 * D);
             index_rows(gemm, r, prompt->result, w, 8, index, query);
@@ -472,7 +585,7 @@ struct Engine {
             gemm.project(weight(w[5]), r->k, 256, D);
             gemm.project(weight(w[6]), r->v, 256, D);
         } else {
-            compressed_mv<Batch>(fusion, r->ff, r->streams, D, 2 * D);
+            compressed_mv<Batch, true>(fusion, r->ff, r->streams, D, 2 * D);
             index_rows(gemm, r, r->streams, w, 8, index, query, lanes);
             norm<D, true><<<n, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
             matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
@@ -483,46 +596,102 @@ struct Engine {
         return gemm.status;
     }
 
-    void propose(int i) {
+    // The full decoder and single-row draft use the same packed expert panels.
+    // Keep the original launch grids for each so the reference is unchanged.
+    void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
+                     float *bank, int batch, bool draft) {
+        dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
+        dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
+        if (native_expert) {
+            expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
+                                                intermediate, 4096, 768);
+            expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
+                                                 bank, 768, 4096);
+        } else {
+            expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
+                                          intermediate, 4096, 768);
+            relu2<true><<<160 * batch, 256>>>(intermediate);
+            expert_mv<true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes, bank,
+                                           768, 4096);
+        }
+    }
+
+    // The router and the 768-row projection read the same normalized shortcut.
+    // For eight rows, two four-input tiles cut register pressure on GB10.
+    template <int Batch, int Capacity>
+    void decode_route(const uint64_t *w, Rows<Capacity> *r, int *invalid, bool tuned) {
+        if (tuned) {
+            batched_bf16::launch<Batch, Batch == 8 ? 4 : Batch, false>(
+                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent);
+            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1);
+        } else {
+            matvec<true><<<dim3(64, Batch), 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
+            top10<<<Batch, 512>>>(r->router, scales(w[11]), r->route, invalid, Batch > 1);
+            matvec<<<dim3(96, Batch), 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
+        }
+    }
+
+    template <int Batch, int Capacity>
+    void decode_expand(const uint64_t *w, Rows<Capacity> *r, bool tuned) {
+        if (tuned)
+            batched_bf16::launch<Batch, Batch == 8 ? 4 : Batch, true>(weight(w[14]), nullptr,
+                                                                      r->latent, r->extra, nullptr);
+        else
+            matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
+    }
+
+    void attend_step(const float *query, const BF *kv, float *out, int n, const int *index,
+                     const Lane *lanes = nullptr, int slot = 0) {
+        if (gb10_decode_attention && (index || lanes))
+            decode_heads::launch(decode_heads::mode(dense_only, n), dense_only, query, kv, out,
+                                 prompt->scores, n, index, dsa->selected, lanes, slot);
+        else
+            decode_attention(query, kv, out, prompt->scores, n, position + 1, index, dsa->selected,
+                             lanes, slot);
+    }
+
+    void propose(int i, bool sparse = false) {
         auto *r = &s->row;
         auto *index = s->step.draft_position + i;
         draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
         compressed_mv(packed[72][4], r->x, r->q, 4096, D);
-        decode_attention(r->q, cache + kv_offset(8, capacity), r->mixed, prompt->scores, 1, 0, index,
-                         dsa->selected);
-        dynamic_mx<<<4096 / 128, 128>>>(r->mixed);
-        compressed_mv(packed[72][7], r->mixed, r->update, D, 4096);
+        attend_step(r->q, cache + kv_offset(8, capacity), r->mixed, 1, index);
+        compressed_mv<1, true>(packed[72][7], r->mixed, r->update, D, 4096);
 
         auto *w = layer[73].w;
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
         add_residual<<<D / 256, 256>>>(r->streams, r->update);
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
-        dynamic_mx<<<D / 128, 128>>>(r->x);
-        compressed_mv(packed[73][4], r->x, r->ff, 4096, D);
-        relu2<false><<<16, 256>>>(r->ff);
-        dynamic_mx<<<4096 / 128, 128>>>(r->ff);
-        compressed_mv(packed[73][5], r->ff, r->update, D, 4096);
-        matvec<true><<<64, 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
-        top10<<<1, 512>>>(r->router, scales(w[11]), r->route, &s->errors.draft);
-        matvec<<<96, 256>>>(weight(w[12]), r->shortcut, r->latent, 768, D);
-        expert_mv<false><<<dim3(512, 10), 256>>>(base + w[15], base + w[16], r->latent, r->route,
-                                                 r->intermediate, 4096, 768);
-        relu2<true><<<160, 256>>>(r->intermediate);
-        expert_mv<true><<<dim3(96, 10), 256>>>(base + w[17], base + w[18], r->intermediate,
-                                               r->route, r->bank, 768, 4096);
-        combine<<<3, 256>>>(r->bank, r->route, r->latent);
-        norm<768><<<1, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
-        matvec<<<D / 8, 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
+        compressed_mv<1, true>(packed[73][4], r->x, r->ff, 4096, D);
+        compressed_mv<1, true, true>(packed[73][5], r->ff, r->update, D, 4096);
+        decode_route<1>(w, r, &s->errors.draft, gb10_kernels);
+        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, 1, true);
+        decode_latent(r->bank, r->route, weight(w[13]), r->latent, 1, gb10_fusion);
+        decode_expand<1>(w, r, gb10_kernels);
         add_residual<<<D / 256, 256>>>(r->streams, r->update, r->extra);
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
 
         quant_q8(s->last, s->input, s->scales, D, cudaStreamPerThread);
+        if (sparse) {
+            // Staged verification consumes a single proposal via gather_proposals.
+            // Neither draft confidence nor the ordinary suffix bonus is needed.
+            q8::gemv<true, D, 1, true><<<64, 128>>>(classifier.data, classifier.peaks, s->input,
+                                                    s->scales, s->logits, 256, D, s->sparse.ids);
+            sparse_proposal<<<1, 256>>>(&s->sparse, s->logits, &s->proposal);
+            return;
+        }
         gemv_q8<true>(classifier.data, classifier.peaks, s->input, s->scales, s->logits, COMMON, D,
                       cudaStreamPerThread);
         q8::gemv<true, D, 1, true><<<GATHER / 4, 128>>>(classifier.data, classifier.peaks, s->input,
                                                         s->scales, s->logits + COMMON, GATHER, D,
                                                         s->list.ids);
-        suffix_bonus<<<1, 256>>>(s->logits, &s->list, s->step.ids + i, index);
+        // The following two argmax launches overwrite the winner scratch
+        // before reading it. Keep the dense (short-prefix) graphs unchanged.
+        static_assert(suffix::blocks <= 256);
+        if (parallel_suffix && !dense_only)
+            suffix::apply(s->logits, &s->list, s->step.ids + i, index, s->winners);
+        else
+            suffix_bonus<<<1, 256>>>(s->logits, &s->list, s->step.ids + i, index);
         constexpr int blocks = (COMMON + GATHER) / 1024;
         argmax<false><<<blocks, 256>>>(s);
         argmax<true><<<1, 256>>>(s, blocks, s->step.ids + i + 1, s->list.ids);
@@ -545,43 +714,63 @@ struct Engine {
         forward<Batch, true>(&s->verify, Batch, s->step.ids, true, true);
         update_lanes<<<dim3(BUCKETS, Batch), 256>>>(s);
     }
-    template <int Batch> void pairs() {
+    template <int Batch, bool Deferred = false> void pairs() {
         static_assert(2 * Batch <= SLOTS);
         gather_proposals<<<1, Batch>>>(s);
         forward<2 * Batch, true, 2>(&s->verify, 2 * Batch, s->step.ids, true, true);
-        commit_pairs<<<1, Batch>>>(s);
-        update_lanes<true><<<dim3(BUCKETS, Batch), 256>>>(s);
+        if constexpr (Deferred) {
+            stage_pairs<<<Batch, 256>>>(s);
+        } else {
+            commit_pairs<><<<1, Batch>>>(s);
+            update_lanes<true><<<dim3(BUCKETS, Batch), 256>>>(s);
+        }
         // Pair each proposed input with its true preceding hidden row.
         // Rejected rows are overwritten before the next causal read.
         draft_cache<Batch>(&s->verify, s->paired_ids, s->paired_hidden, Batch, nullptr, false,
                            s->paired_lanes);
     }
 
+    static void decode_latent(const float *bank, const Route *route, const BF *weight,
+                              float *latent, int n, bool fused) {
+        if (fused)
+            latent_norm::wide<false><<<n, 768>>>(bank, route, weight, latent, nullptr);
+        else {
+            combine<<<dim3(3, n), 256>>>(bank, route, latent);
+            norm<768><<<n, 256>>>(latent, nullptr, weight, latent);
+        }
+    }
+
     // Both the router and the down projection read the same pre-mixer
     // shortcut. Save the combined latent until the shared FFN has run.
-    void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr) {
+    void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr,
+                        float *mid = nullptr) {
         int n = gemm.n;
         auto *r = &prompt->rows;
         auto *g = &prompt->groups;
         gemm.project(weight(w[10]), r->router, 512, D, true, nullptr, prompt->shortcut);
-        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target);
+        if (gb10_kernels && fast && n >= 2048)
+            routing::launch(32, n, r->router, scales(w[11]), r->route, s->errors.target, false);
+        else
+            top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target);
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
-        group_routes<<<1, 512>>>(r->route, g, n);
+        int grouping = fast && gb10_fusion && !group_trial ? route_tiles::mode(n) : 0;
+        if (grouping)
+            // The input to W1 is packed into low only after the scatter has finished.
+            route_tiles::launch(grouping, n, r->route, g, reinterpret_cast<int *>(prompt->low));
+        else
+            group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
-        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n)) {
+        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            // Interleave W1 at 256 output rows to improve reuse across groups.
-            grouped_fp4<false><<<dim3(4, group_limit(n), 16), 128>>>(
-                base + w[15], base + w[16], prompt->low, g, bytes, 4096, 768);
-            grouped_fp4<true><<<dim3(12, group_limit(n)), 128>>>(base + w[17], base + w[18], bytes,
-                                                                 g, prompt->result, 768, 4096);
+            prefill_trial::project(group_trial, n, base + w[15], base + w[16], base + w[17],
+                                   base + w[18], prompt->low, g, bytes, prompt->result);
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
@@ -589,19 +778,30 @@ struct Engine {
             grouped_mv<true><<<dim3(12, group_limit(n)), 128>>>(
                 base + w[17], base + w[18], r->intermediate, g, prompt->result, 768, 4096);
         }
-        combine<<<dim3(3, n), 256>>>(prompt->result, r->route, r->latent);
+        if (fast && gb10_fusion && n >= 256) {
+            // W2 consumed the intermediate bank. It remains free through the
+            // mixer and shared FFN, unlike prompt->input and prompt->result.
+            if (n >= 2048)
+                latent_norm::wide<false>
+                    <<<n, 768>>>(prompt->result, r->route, weight(w[13]), r->intermediate, nullptr);
+            else
+                latent_norm::fused<2, false>
+                    <<<n, 128>>>(prompt->result, r->route, weight(w[13]), r->intermediate, nullptr);
+        } else
+            combine<<<dim3(3, n), 256>>>(prompt->result, r->route, r->latent);
         if (state && gdp.join())
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
     }
 
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
-                           bool predict) {
+                           bool predict, Snapshot *mid = nullptr) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
         Gemm gemm{handle, prompt, n};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
+        const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
         embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
         for (int i = 0; i < 72; i++) {
@@ -609,7 +809,17 @@ struct Engine {
             const auto *w = l.w;
             const float *src = nullptr;
             int width = 0;
-            auto input = [&](float *x, int k, bool mx = false) {
+            auto input = [&](float *x, int k, bool mx = false, bool activate = false) {
+                if (!block && compressed && mx && packed[i][l.kind == '*' ? 7 : 5].data) {
+                    width = k;
+                    if (activate)
+                        mx_input<true>(x, Batch * k);
+                    else
+                        mx_input<false>(x, Batch * k);
+                    return;
+                }
+                if (activate)
+                    relu2<false><<<n * k / 256, 256>>>(x);
                 if (mx)
                     dynamic_mx<<<n * k / 128, 128>>>(x);
                 src = x;
@@ -636,8 +846,8 @@ struct Engine {
                                 : (l.kind == 'M' && j <= 6)      ? 4
                                                                  : 8;
                     if (variant & group)
-                        ::low::gemv<false, Batch>(compact[i][j], s->input, s->scales, y, rows,
-                                                  width);
+                        ::low::decode<Batch>(shared_int4, l.kind, j, compact[i][j], s->input,
+                                             s->scales, y, rows, width);
                     else
                         gemv_q8<false, Batch>(q.data, q.peaks, s->input, s->scales, y, rows, width,
                                               cudaStreamPerThread);
@@ -653,33 +863,39 @@ struct Engine {
                 else
                     norm<D, true><<<n, 256>>>(r->streams, weight(w[0]), weight(w[1]), dst);
             };
+            const auto *shortcut =
+                i + 1 < 72 && layer[i + 1].kind == 'E' ? layer[i + 1].w : nullptr;
             if constexpr (block) {
                 if (!i)
                     normalize(prompt->input);
                 width = D;
-                if (fast)
+                if (fast && (!i || !fuse))
                     gemm.quantize(D);
-            } else {
-                normalize(r->x);
-                input(r->x, D);
-            }
-            // Shortcut routing observes the streams BEFORE the paired mixer.
-            if ((!block || !i) && i + 1 < 72 && layer[i + 1].kind == 'E') {
-                const auto *next = layer[i + 1].w;
-                if constexpr (block)
-                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]),
+                if (!i && shortcut)
+                    norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
                                         prompt->shortcut);
+            } else {
+                bool paired = shortcut && compressed && gb10_fusion;
+                if (paired)
+                    norm_pair<<<dim3(n, 2), 256>>>(r->streams, weight(w[0]), weight(w[1]), r->x,
+                                                   l.kind != 'M', weight(shortcut[8]),
+                                                   weight(shortcut[9]), r->shortcut);
                 else
-                    norm<D><<<n, 256>>>(r->streams, weight(next[8]), weight(next[9]), r->shortcut);
+                    normalize(r->x);
+                input(r->x, D);
+                if (shortcut && !paired)
+                    norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
+                                        r->shortcut);
             }
             if (l.kind == 'M') {
-                project(11, r->beta, 72);
-                project(12, r->dt, 24);
                 auto convolve = [&](float *x, int offset, int cols, int slot) {
                     float *h = s->history + l.slot * TAPS + offset;
                     if constexpr (block) {
                         const float *prev = position ? h + TAP_BANK : nullptr;
                         project(slot, nullptr, cols);
+                        if (mid)
+                            save_taps<<<dim3(cols / 256, 3), 256>>>(
+                                prompt->result, mid->history + l.slot * TAPS + offset, cols);
                         if (slot == 4)
                             gdp_conv<true><<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n,
                                                            r->dt, weight(w[13]), weight(w[14]),
@@ -699,21 +915,44 @@ struct Engine {
                             l.slot * TAPS + offset);
                     }
                 };
-                convolve(r->q, 0, Q, 4);
-                convolve(r->k, Q, K, 5);
-                convolve(r->v, Q + K, V, 6);
-                project(15, r->gate, 1536);
+                // Q/K/V use bit 4 and the gate uses bit 8. Leave partial INT4,
+                // Q8 and the prompt path on the original sequence of launches.
+                bool grouped = !block && gb10_projections && compressed && (variant & 12) == 12;
+                if (grouped) {
+                    const auto *m = compact[i];
+                    mixer_decode::launch<Batch>(
+                        mixer_decode::mode(Batch), {m[4], m[5], m[6], m[15]},
+                        {weight(w[11]), weight(w[12]), weight(w[8]), weight(w[9]), weight(w[10])},
+                        r->x, s->input, s->scales, {r->q, r->k, r->v, r->gate, r->beta, r->dt},
+                        s->history + l.slot * TAPS, lanes, Multi ? Span : n, l.slot * TAPS);
+                } else {
+                    project(11, r->beta, 72);
+                    project(12, r->dt, 24);
+                    convolve(r->q, 0, Q, 4);
+                    convolve(r->k, Q, K, 5);
+                    convolve(r->v, Q + K, V, 6);
+                    project(15, r->gate, 1536);
+                }
                 float *state = s->recurrent_state + l.slot * GDP_SIZE;
                 if constexpr (block) {
+                    float *saved = mid ? mid->state + l.slot * GDP_SIZE : nullptr;
                     if (layer[i + 1].kind == 'E') {
-                        prompt_experts(gemm, layer[i + 1].w, fast, state);
+                        prompt_experts(gemm, layer[i + 1].w, fast, state, saved);
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
-                    } else
-                        prompt_recurrent<<<dim3(8, 24), 64>>>(prompt->gdp, r->v, prompt->coeff,
-                                                              state, r->mixed, n);
-                    prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
-                                                prompt->input);
+                    } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
+                                                  n, saved, cudaStreamPerThread))
+                        return CUBLAS_STATUS_EXECUTION_FAILED;
+                    int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
+                    if (packing)
+                        gemm.low_input = gate_packing::launch(packing, n, r->mixed, prompt->update,
+                                                              weight(w[16]), prompt->low);
+                    else {
+                        prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
+                                                    prompt->input);
+                        if (fast)
+                            gemm.quantize(1536);
+                    }
                     width = 1536;
                 } else {
                     recurrent<<<dim3(8, 24, Multi ? Batch / Span : 1), 256>>>(
@@ -723,8 +962,6 @@ struct Engine {
                     gate_norm<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]));
                     input(r->mixed, 1536);
                 }
-                if (fast)
-                    gemm.quantize(1536);
                 project(7, r->update, D);
             } else if (l.kind == '*') {
                 const int *index = block || Multi ? nullptr : &s->step.position;
@@ -739,18 +976,23 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     if (position)
-                        fast_attend(gemm, kv, dsa->selected);
+                        fast_attend(gemm, kv, dsa->selected, gb10_kernels,
+                                    stage_queries(pipeline, position + n));
+                    else if (n == CHUNK)
+                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
-                    gemm.low_input = pack_fp4<4, true>(prompt->input, prompt->low, n, width);
+                    gemm.low_input =
+                        gb10_kernels && n >= 2048
+                            ? packing::launch<2, true, false>(prompt->input, prompt->low, n, width)
+                            : pack_fp4<4, true>(prompt->input, prompt->low, n, width);
                 } else {
                     if constexpr (block)
                         attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,
                                                           dsa->selected);
                     else
-                        decode_attention(r->q, kv, r->mixed, prompt->scores, n, position + 1,
-                                         index, dsa->selected, lanes, l.slot);
+                        attend_step(r->q, kv, r->mixed, n, index, lanes, l.slot);
                     input(r->mixed, 4096, true);
                 }
                 project(7, r->update, D);
@@ -761,43 +1003,40 @@ struct Engine {
                     width = hidden;
                     if (fast)
                         gemm.low_input =
-                            pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
+                            gb10_kernels && n >= 2048
+                                ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
+                                                                 hidden)
+                                : pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
                     else
                         prompt_activation<<<n * hidden / 128, 128>>>(prompt->result, prompt->input);
                     project(5, r->update, D);
                 } else {
                     project(4, r->ff, hidden);
-                    relu2<false><<<n * hidden / 256, 256>>>(r->ff);
-                    input(r->ff, hidden, true);
+                    input(r->ff, hidden, true, true);
                     project(5, r->update, D);
                 }
                 if (l.kind == 'E') {
                     if constexpr (block) {
                         if (layer[i - 1].kind != 'M')
                             prompt_experts(gemm, w, fast);
-                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
-                        width = 768;
+                        if (fast && gb10_fusion && n >= 256)
+                            gemm.project(weight(w[14]), nullptr, D, 768, false, prompt->result,
+                                         r->intermediate);
+                        else {
+                            norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), prompt->input);
+                            width = 768;
+                            project(14, r->extra, D);
+                        }
                     } else {
-                        input(r->shortcut, D);
-                        project(10, r->router, 512, true);
-                        top10<<<n, 512>>>(r->router, scales(w[11]), r->route, s->errors.target,
-                                          Batch > 1);
-                        project(12, r->latent, 768);
+                        decode_route<Batch>(w, r, s->errors.target, gb10_kernels && compressed);
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
-                        expert_mv<false><<<dim3(32, 10 * Batch, 16), 256>>>(
-                            base + w[15], base + w[16], r->latent, r->route, r->intermediate, 4096,
-                            768);
-                        relu2<true><<<160 * Batch, 256>>>(r->intermediate);
-                        expert_mv<true><<<dim3(4, 10 * Batch, 24), 256>>>(
-                            base + w[17], base + w[18], r->intermediate, r->route, r->bank, 768,
-                            4096);
-                        combine<<<dim3(3, n), 256>>>(r->bank, r->route, r->latent);
-                        norm<768><<<n, 256>>>(r->latent, nullptr, weight(w[13]), r->latent);
-                        input(r->latent, 768);
+                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
+                        decode_latent(r->bank, r->route, weight(w[13]), r->latent, n,
+                                      compressed && gb10_fusion);
+                        decode_expand<Batch>(w, r, gb10_kernels && compressed);
                     }
-                    project(14, r->extra, D);
                 }
             }
             if (gemm.status != CUBLAS_STATUS_SUCCESS)
@@ -808,12 +1047,12 @@ struct Engine {
                 // before the mixer modifies the residuals.
                 const auto *route =
                     i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
-                prompt_stream<<<n, 256>>>(r->streams, weight(w[2]), weight(w[3]), prompt->update,
-                                          l.kind == 'E' ? prompt->result : nullptr,
-                                          i < 71 ? weight(next.w[0]) : nullptr,
-                                          i < 71 ? weight(next.w[1]) : nullptr, prompt->input,
-                                          next.kind != 'M', route ? weight(route[8]) : nullptr,
-                                          route ? weight(route[9]) : nullptr, prompt->shortcut);
+                gemm.low_input = prepare_prompt_stream(
+                    n, r->streams, weight(w[2]), weight(w[3]), prompt->update,
+                    l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
+                    i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
+                    route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
+                    prompt->shortcut, fuse ? prompt->low : nullptr);
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -822,7 +1061,7 @@ struct Engine {
         }
         if (predict) {
             head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
-            sampling_error = sample<Batch, Multi>(s, filtered ? scratch : nullptr);
+            sampling_error = sample<Batch, Multi>(s, scratch, filter);
             if (sampling_error != cudaSuccess)
                 return CUBLAS_STATUS_EXECUTION_FAILED;
         }
@@ -838,9 +1077,68 @@ struct Engine {
         if (rc != cudaSuccess)                                                                     \
             return cudaGetErrorString(rc);                                                         \
     } while (0)
+extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
+struct MemoryBudget {
+    uint64_t fixed_bytes, session_bytes, cache_bytes, margin_bytes, required_bytes;
+};
+static_assert(sizeof(MemoryBudget) == 40);
+
+static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t sessions, int banks) {
+    size_t fixed = bytes + sizeof(Prompt) + extra + fp4 + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    size_t session = sessions * (sizeof(Workspace) + banks * sizeof(Snapshot) + CONTEXT * sizeof(uint32_t));
+    size_t cache = sessions * cache_bytes(CONTEXT);
+    constexpr size_t margin = 4ULL << 30;
+    return {fixed, session, cache, margin, fixed + session + cache + margin};
+}
+
+#ifdef NANO_PAGED_CONTEXT
+// Host-only estimate from validated tensor metadata. Neither sizing pass
+// launches a kernel before the corresponding destination has been allocated.
+extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
+                                        MemoryBudget *out) {
+    if (!sessions || sessions > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
+        return "invalid cache configuration";
+    Engine sizes{};
+    std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
+    *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks);
+    return nullptr;
+}
+
+static const char *init_pages(Session &seq) {
+    if (auto *error = seq.pages.open())
+        return error;
+    seq.capacity = CONTEXT; // Fixed virtual stride, independent of mapped rows.
+    seq.data = seq.pages.data();
+    return nullptr;
+}
+
+// Called only by the scheduler, once a slot goes idle. A successful request
+// keeps its immutable prompt. An incomplete prefill or failed request keeps none.
+extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
+    if (slot >= e->session_limit || e->pending)
+        return "invalid cache release";
+    auto &seq = e->sessions[slot];
+    if (cached && (!seq.ready || seq.exact < 1))
+        return "missing prompt for cache release";
+    seq.pos = -1;
+    if (!cached) {
+        seq.ready = false;
+        seq.cloned = seq.exact = seq.prompt_length = 0;
+        std::fill_n(seq.lengths, SNAPSHOTS, 0);
+    }
+    auto *err = seq.pages.trim(seq.exact);
+    if (err)
+        seq.ready = false;
+    return err;
+}
+#endif
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
-                               const uint64_t *top, size_t context, size_t reserved) {
-    if (context != CONTEXT || !reserved || reserved > SLOTS)
+                               const uint64_t *top, size_t context, size_t reserved, int banks,
+                               bool fast_top_k, bool fused_prefill, bool native_expert,
+                               bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
+                               bool gb10_projections, bool gb10_decode_attention) {
+    if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
+        (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
@@ -852,16 +1150,27 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     if (!e)
         return "cannot allocate engine";
     e->bytes = bytes;
+#ifdef NANO_PAGED_CONTEXT
+    e->session_limit = reserved;
+#endif
+    e->fast_top_k = fast_top_k;
+    e->fused_prefill = fused_prefill;
+    e->native_expert = native_expert;
+    e->gb10_kernels = gb10_kernels;
+    e->shared_int4 = shared_int4;
+    e->pipeline = e->parallel_suffix = pipeline;
+    e->gb10_fusion = gb10_fusion;
+    e->gb10_projections = gb10_projections;
+    e->gb10_decode_attention = gb10_decode_attention;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
     // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
     // can otherwise be refused solely because the checkpoint is cached.
     auto fp4 = e->dense_layout();
-    size_t per_session = sizeof(Workspace) + cache_bytes(CONTEXT) + SNAPSHOTS * sizeof(Snapshot) +
-                         CONTEXT * sizeof(uint32_t);
-    size_t required = bytes + reserved * per_session + sizeof(Prompt) + extra + fp4 +
-                      (4ULL << 30) + sizeof(IndexBuffers) + SCRATCH_BYTES;
+    for (auto &seq : e->sessions)
+        seq.banks = banks;
+    size_t required = memory_budget(bytes, extra, fp4, reserved, banks).required_bytes;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -881,9 +1190,14 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
         auto &seq = e->sessions[i];
         seq.capacity = CONTEXT;
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
+#ifdef NANO_PAGED_CONTEXT
+        if (auto *error = init_pages(seq))
+            return error;
+#else
         TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT)));
+#endif
         if (reserved > 1)
-            TRY(cudaMalloc(&seq.saved, SNAPSHOTS * sizeof(Snapshot)));
+            TRY(cudaMalloc(&seq.saved, seq.banks * sizeof(Snapshot)));
     }
     TRY(cudaMalloc(&e->prompt, sizeof(Prompt)));
     TRY(cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
@@ -931,7 +1245,8 @@ extern "C" const char *nc_prepare(Engine *e) {
 }
 
 static const char *solo_graphs(Engine *e, int first) {
-    for (int q = first; q < GRAPHS; q++) {
+    const int end = first == SPARSE_DRAFT_GRAPH ? GRAPHS + 1 : GRAPHS;
+    for (int q = first; q < end; q++) {
         if (e->graph[q])
             continue;
         cudaGraph_t graph = nullptr;
@@ -949,6 +1264,8 @@ static const char *solo_graphs(Engine *e, int first) {
             e->verify<5>();
         else if (q == 6)
             e->verify<6>();
+        else if (q == SPARSE_DRAFT_GRAPH)
+            e->propose(0, true);
         else
             e->propose(q - DRAFT_GRAPH);
         TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
@@ -973,6 +1290,70 @@ static void release_graphs(Session &seq) {
             }
 }
 extern "C" int nc_variant(Engine *e) { return e->variant; }
+// Test-only, between requests. The draft graphs capture this setting. All
+// verifier graphs and every saved prefix can be kept across the comparison.
+extern "C" const char *nc_suffix_trial(Engine *e, bool parallel) {
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    if (e->parallel_suffix != parallel) {
+        for (auto &seq : e->sessions)
+            for (auto &set : seq.graphs)
+                for (int q = DRAFT_GRAPH; q < GRAPHS; ++q)
+                    if (set[q]) {
+                        TRY(cudaGraphExecDestroy(set[q]));
+                        set[q] = nullptr;
+                    }
+        e->parallel_suffix = parallel;
+    }
+    e->bind(e->sessions[0]);
+    return solo_graphs(e, 1);
+}
+// Test-only settings between cold prompts. The prefill kernels are not
+// captured in the verifier graphs and have no persistent layout changes.
+extern "C" const char *nc_group_trial(Engine *e, int v) {
+    if (e->pending || v < 0 || size_t(v) >= std::size(prefill_trial::grid) ||
+        prefill_trial::width(v) != 16)
+        return "invalid prefill grid";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->group_trial = v;
+    return nullptr;
+}
+extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count) {
+    const auto &seq = e->sessions[0];
+    if (e->pending || !seq.ready || e->s != seq.ws || seq.pos != seq.exact || count != VOCAB)
+        return "unavailable prefill logits";
+    TRY(cudaMemcpy(out, seq.ws->logits, VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+    return nullptr;
+}
+// Offline comparison only, between complete, cold sets of requests.
+extern "C" const char *nc_configure(Engine *e, int variant);
+extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
+                                 bool gb10_kernels, bool shared_int4, bool pipeline,
+                                 bool gb10_fusion, bool gb10_projections,
+                                 bool gb10_decode_attention) {
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->fast_top_k = fast_top_k;
+    e->fused_prefill = fused_prefill;
+    if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
+        e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
+        e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion ||
+        e->gb10_projections != gb10_projections ||
+        e->gb10_decode_attention != gb10_decode_attention) {
+        // The graph set includes verifier and draft kernels.
+        e->native_expert = native_expert;
+        e->gb10_kernels = gb10_kernels;
+        e->shared_int4 = shared_int4;
+        e->pipeline = e->parallel_suffix = pipeline;
+        e->gb10_fusion = gb10_fusion;
+        e->gb10_projections = gb10_projections;
+        e->gb10_decode_attention = gb10_decode_attention;
+        return nc_configure(e, e->variant);
+    }
+    return nullptr;
+}
 extern "C" const char *nc_pair_limit(Engine *e, int limit) {
     if (limit < 0 || limit > SLOTS / 2)
         return "invalid paired batch limit";
@@ -1001,6 +1382,10 @@ extern "C" const char *nc_configure(Engine *e, int variant) {
 // rows, including the immutable prefix. Shared batch graphs read addresses
 // from the step descriptor, so only this slot's solo graphs need rebuilding.
 static const char *reserve(Session &seq, int needed, int keep) {
+#ifdef NANO_PAGED_CONTEXT
+    if (!seq.pages.covers(keep) || keep > needed || needed > CONTEXT)
+        return "invalid paged cache range";
+#endif
     if (!seq.ids) {
         seq.ids.reset(new (std::nothrow) uint32_t[CONTEXT]);
         if (!seq.ids)
@@ -1009,7 +1394,14 @@ static const char *reserve(Session &seq, int needed, int keep) {
     if (!seq.ws)
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
     if (!seq.saved)
-        TRY(cudaMalloc(&seq.saved, SNAPSHOTS * sizeof(Snapshot)));
+        TRY(cudaMalloc(&seq.saved, seq.banks * sizeof(Snapshot)));
+#ifdef NANO_PAGED_CONTEXT
+    // Replacing a long prompt must not hold its evicted suffix throughout
+    // the next generation. Only shrink at a tile boundary.
+    if (seq.pages.mapped() - needed >= seq.pages.tile())
+        return seq.pages.trim(needed);
+    return seq.pages.grow(needed);
+#else
     if (seq.capacity >= needed)
         return nullptr;
     int capacity = std::min(CONTEXT, std::max({16384, 2 * seq.capacity, needed + 8192}));
@@ -1035,8 +1427,10 @@ static const char *reserve(Session &seq, int needed, int keep) {
     seq.data = data;
     seq.capacity = capacity;
     return nullptr;
+#endif
 }
 
+constexpr int DEFERRED = SLOTS + SLOTS / 2;
 static const char *batch_graph(Engine *e, int batch) {
     auto &exec = e->multi[e->graph_set()][batch];
     if (exec)
@@ -1075,6 +1469,18 @@ static const char *batch_graph(Engine *e, int batch) {
     case SLOTS + 4:
         e->pairs<4>();
         break;
+    case DEFERRED + 1:
+        e->pairs<1, true>();
+        break;
+    case DEFERRED + 2:
+        e->pairs<2, true>();
+        break;
+    case DEFERRED + 3:
+        e->pairs<3, true>();
+        break;
+    case DEFERRED + 4:
+        e->pairs<4, true>();
+        break;
     }
     TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
     if (e->sampling_error != cudaSuccess) {
@@ -1108,8 +1514,12 @@ extern "C" const char *nc_full_score(Engine *e, uint32_t token, int *best, float
     return prediction(e, best);
 }
 extern "C" const char *nc_step(Engine *e, uint32_t token, int *result) {
-    if (token >= VOCAB || e->position >= CONTEXT)
+    if (token >= VOCAB || e->position < 0 || e->position >= CONTEXT)
         return "token or position out of range";
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = e->bound->pages.grow(e->position + 1))
+        return err;
+#endif
     Workspace::Step step{{token}, e->position++, {}};
     TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
     if (e->mode == Reference || e->mode == Eager) {
@@ -1130,6 +1540,10 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     if (token >= VOCAB || pos < 1 || batch < 2 || batch > VERIFY || pos + batch > CONTEXT ||
         e->mode < Mtp1 || (e->mode != Mtp && batch > e->mode - Mtp1 + 2))
         return "invalid speculation request";
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = e->bound->pages.grow(pos + batch))
+        return err;
+#endif
     Workspace::Step step{{token}, pos};
     for (int i = 0; i < batch - 1; ++i)
         step.draft_position[i] = pos - 1 + i;
@@ -1221,7 +1635,7 @@ static int replacement_bank(const size_t *lengths, size_t end) {
 // This host-only planner is also used by the scheduler's model-free tests.
 // Retain actual banks from the verified prefix; never invent snapshots for
 // windows skipped by a previous prefill or a resume.
-extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n) {
+static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks) {
     if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
         (start != n && start % WINDOW))
         return false;
@@ -1230,6 +1644,11 @@ extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start,
             lengths[i] = 0;
     lengths[0] = n % WINDOW ? n : 0;
     size_t aligned = n / WINDOW * WINDOW;
+    if (banks == 2) {
+        lengths[1] = aligned;
+        std::fill_n(lengths + 2, SNAPSHOTS - 2, 0);
+        return true;
+    }
     bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * CHUNK;
     for (size_t pos = start; pos < aligned;) {
         size_t end = pos + prefill_span(int(pos), int(n - pos));
@@ -1240,30 +1659,79 @@ extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start,
     }
     return true;
 }
+extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n) {
+    return plan_checkpoints(lengths, count, start, n, SNAPSHOTS);
+}
 
 extern "C" const char *nc_checkpoints(Engine *e, size_t slot, size_t *lengths, size_t count) {
-    if (slot >= SLOTS || count != SNAPSHOTS || !e->sessions[slot].ready)
+    if (slot >= e->session_limit || count != SNAPSHOTS || !e->sessions[slot].ready)
         return "unavailable prefix checkpoints";
+#ifdef NANO_PAGED_CONTEXT
+    const auto &seq = e->sessions[slot];
+    if (!seq.pages.covers(seq.exact))
+        return "unmapped prefix checkpoints";
+#endif
     std::copy_n(e->sessions[slot].lengths, SNAPSHOTS, lengths);
     return nullptr;
 }
 
+#ifdef NANO_PAGED_CONTEXT
+// cudaMemcpy2D validates the whole pitched extent including the unmapped
+// space between layers. Copy only live rows, across tile boundaries.
+__global__ void copy_prefix_rows(uint4 *dst, const uint4 *src, size_t length, size_t width) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < (length - (blockIdx.y == 8)) * width) {
+        size_t at = size_t(blockIdx.y) * CONTEXT * width + i;
+        dst[at] = src[at];
+    }
+}
+#endif
+
 // Called only after the scheduler has checked the salt and prompt IDs. Never
 // copy mutable decode state or the MTP pair that depends on the next token.
-extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n) {
-    if (from >= SLOTS || to >= SLOTS || from == to || !length || length > n || n >= CONTEXT ||
+extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n,
+                                       float *ms = nullptr) {
+    if (from >= e->session_limit || to >= e->session_limit || from == to || !length || length > n || n >= CONTEXT ||
         (length != n && length % WINDOW))
         return "invalid prefix copy";
     auto &src = e->sessions[from];
     auto &dst = e->sessions[to];
-    if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact))
+    if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact) || src.banks != dst.banks)
         return "unavailable source checkpoint";
+#ifdef NANO_PAGED_CONTEXT
+    if (!src.pages.covers(int(length)))
+        return "unmapped source checkpoint";
+#endif
     dst.ready = false;
     dst.cloned = 0;
     dst.pos = -1;
+#ifdef NANO_PAGED_CONTEXT
+    if (auto *err = reserve(dst, int(length), 0))
+#else
     if (auto *err = reserve(dst, int(n), 0))
+#endif
         return err;
+    struct Timer {
+        cudaEvent_t start = nullptr, end = nullptr;
+        ~Timer() {
+            if (start)
+                cudaEventDestroy(start);
+            if (end)
+                cudaEventDestroy(end);
+        }
+    } t;
+    if (ms) {
+        TRY(cudaEventCreate(&t.start));
+        TRY(cudaEventCreate(&t.end));
+        TRY(cudaEventRecord(t.start, cudaStreamPerThread));
+    }
     auto copy = [&](BF *out, const BF *in, size_t cols) -> cudaError_t {
+#ifdef NANO_PAGED_CONTEXT
+        size_t width = cols * sizeof(BF) / sizeof(uint4);
+        copy_prefix_rows<<<dim3((length * width + 255) / 256, 9), 256>>>(
+            reinterpret_cast<uint4 *>(out), reinterpret_cast<const uint4 *>(in), length, width);
+        return cudaGetLastError();
+#else
         size_t dp = dst.capacity * cols * sizeof(BF), sp = src.capacity * cols * sizeof(BF);
         auto rc = cudaMemcpy2DAsync(out, dp, in, sp, length * cols * sizeof(BF), 8,
                                     cudaMemcpyDeviceToDevice, cudaStreamPerThread);
@@ -1271,11 +1739,12 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
             return rc;
         return cudaMemcpyAsync(out + 8 * dst.capacity * cols, in + 8 * src.capacity * cols,
                                (length - 1) * cols * sizeof(BF), cudaMemcpyDeviceToDevice,
-                               cudaStreamPerThread);
+                                cudaStreamPerThread);
+#endif
     };
     TRY(copy(dst.data, src.data, 512));
     TRY(copy(dst.keys(), src.keys(), 128));
-    for (int i = 0; i < SNAPSHOTS; ++i) {
+    for (int i = 0; i < src.banks; ++i) {
         size_t at = src.lengths[i];
         dst.lengths[i] = at <= length ? at : 0;
         if (dst.lengths[i]) {
@@ -1283,6 +1752,11 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
             TRY(cudaMemcpyAsync(dst.saved + i, src.saved + i, bytes, cudaMemcpyDeviceToDevice,
                                 cudaStreamPerThread));
         }
+    }
+    if (ms) {
+        TRY(cudaEventRecord(t.end, cudaStreamPerThread));
+        TRY(cudaEventSynchronize(t.end));
+        TRY(cudaEventElapsedTime(ms, t.start, t.end));
     }
     std::copy_n(src.ids.get(), length, dst.ids.get());
     dst.exact = length == size_t(src.exact) ? src.exact : 0;
@@ -1311,12 +1785,13 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 }
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
-                                bool speculative, float *logprobs, bool checkpoint) {
+                                bool speculative, float *logprobs, bool checkpoint,
+                                Snapshot *mid = nullptr) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final);
+    auto status = e->forward(r, rows, block, false, final, mid);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -1330,6 +1805,9 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     }
     if (speculative && pairs) {
         norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
+        if (mid)
+            TRY(cudaMemcpyAsync(mid->last, r->extra + (WINDOW - 1) * D, D * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
@@ -1353,7 +1831,12 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
             return "invalid token";
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
-    e->sessions[0].filtered = sampling.filtered();
+    e->sessions[0].filter = filter_kind(sampling, e->fast_top_k);
+#ifdef NANO_PAGED_CONTEXT
+    auto &primary = e->sessions[0];
+    if (auto *err = primary.pages.trim(0))
+        return err;
+#endif
     e->bind(e->sessions[0]);
     if (!e->graph[0])
         if (auto *err = solo_graphs(e))
@@ -1387,6 +1870,10 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
         logprobs[0] = 0;
     for (int start = 0; start < int(n);) {
         int rows = prefill_span(start, int(n) - start);
+#ifdef NANO_PAGED_CONTEXT
+        if (auto *err = primary.pages.grow(start + rows))
+            return err;
+#endif
         bool final = start + rows == int(n);
         e->position = start;
         if (auto *err =
@@ -1406,12 +1893,15 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 // between calls: other prefills and decoding steps can run between chunks.
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
-                               float temperature, uint64_t seed, int top_k, double top_p) {
-    if (slot >= SLOTS || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
+                               float temperature, uint64_t seed, int top_k, double top_p,
+                               size_t stop) {
+    if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
-    int start = int(offset), end = start + prefill_span(start, int(n) - start);
+    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr))
+        return "invalid prefix boundary";
+    int start = int(offset), end = int(stop);
     bool final = end == int(n);
     *out = -1;
     if (resume) {
@@ -1427,11 +1917,21 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         for (size_t i = 0; i < n; ++i)
             if (ids[i] >= VOCAB)
                 return "invalid token";
+#ifndef NANO_PAGED_CONTEXT
         if (auto *err = reserve(seq, int(n), start))
             return err;
+#endif
         seq.ready = false;
         seq.cloned = 0;
         seq.pos = -1;
+    }
+#ifdef NANO_PAGED_CONTEXT
+    // Validate the request and retire old checkpoints before reserve can
+    // shrink their mappings. A failed trim must leave no shareable prefix.
+    if (auto *err = reserve(seq, end, start))
+        return err;
+#endif
+    if (!start || resume) {
         seq.allow = int(n + minimum) - 1;
         if (resume) {
             if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
@@ -1442,7 +1942,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             if (scores)
                 scores[0] = 0;
         }
-        if (!nc_plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n))
+        if (!plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n, seq.banks))
             return "invalid prefix plan";
         seq.prompt_length = int(n);
         std::copy_n(ids, n, seq.ids.get());
@@ -1456,7 +1956,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         return "prefix exceeds reservation";
     int last = int(n) - 1;
     sampling::Options sampling{seed, temperature, last, top_k, top_p};
-    seq.filtered = sampling.filtered();
+    seq.filter = filter_kind(sampling, e->fast_top_k);
     seq.pos = start;
     e->bind(seq);
     seq.pos = -1; // An errored block cannot be continued or shared.
@@ -1478,7 +1978,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         argmax<false><<<256, 256>>>(s);
         argmax<true><<<1, 256>>>(s);
-        TRY(sample<1>(s, seq.filtered ? e->scratch : nullptr));
+        TRY(sample<1>(s, e->scratch, seq.filter));
     } else {
         auto *block = s->list.prefix + start;
         if (resume) {
@@ -1491,7 +1991,9 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             e->position = start;
         }
         bool save = seq.bank(end) >= 0;
-        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save))
+        int middle = end - start == CHUNK ? seq.bank(start + WINDOW) : -1;
+        Snapshot *mid = middle < 0 ? nullptr : seq.saved + middle;
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))
@@ -1514,28 +2016,79 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     return nullptr;
 }
 
+struct Staged {
+    uint32_t proposal;
+    int first, second, sparse;
+};
+static_assert(sizeof(Staged) == 16);
+
+static const char *rollback_second(Session &seq) {
+    auto *ws = seq.ws;
+    TRY(cudaMemcpyAsync(ws->recurrent_state, ws->recurrent_state + GDP_BANK,
+                        GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    TRY(cudaMemcpyAsync(ws->history, ws->history + TAP_BANK, TAP_BANK * sizeof(float),
+                        cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    return nullptr;
+}
+
+extern "C" const char *nc_commit_pairs(Engine *e, size_t n, const size_t *slots, const int *counts) {
+    if (!n || n > SLOTS / 2 || n != e->pending)
+        return "no staged verifier batch";
+    for (size_t i = 0; i < n; ++i)
+        if (slots[i] != e->pending_slots[i] || (counts[i] != 1 && counts[i] != 2))
+            return "invalid staged verifier result";
+    e->pending = 0;
+    auto *s = e->s;
+    TRY(cudaMemcpy(s->result.lengths, counts, n * sizeof(int), cudaMemcpyHostToDevice));
+    commit_pairs<true><<<1, n>>>(s);
+    update_lanes<true><<<dim3(BUCKETS, n), 256>>>(s);
+    TRY(cudaGetLastError());
+    for (size_t i = 0; i < n; ++i) {
+        auto &seq = e->sessions[slots[i]];
+        if (counts[i] == 1)
+            if (auto *err = rollback_second(seq))
+                return err;
+    }
+    // Rust can publish a terminal chunk as soon as we return. Surface late
+    // kernel and copy errors before publishing any committed position.
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    for (size_t i = 0; i < n; ++i)
+        e->sessions[slots[i]].pos += counts[i];
+    return nullptr;
+}
+
 extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const uint32_t *tokens,
-                                 const size_t *remaining, uint32_t *out, int *count, int *proposed) {
-    if (!n || n > SLOTS)
+                                 const size_t *remaining, uint32_t *out, int *count, int *proposed,
+                                 Staged *staged, const SparseDraft *drafts) {
+    if (!n || n > e->session_limit || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
-    bool used[SLOTS]{}, dense = true, filtered = false;
-    bool paired =
-        n > 1 && n <= size_t(e->pair_limit) && *std::min_element(remaining, remaining + n) >= 2;
+    bool used[SLOTS]{}, dense = true;
+    Filter filter = Filter::Off;
+    bool paired = (n > 1 || staged) && n <= size_t(e->pair_limit) &&
+                  *std::min_element(remaining, remaining + n) >= 2;
+    if (staged && !paired)
+        return "invalid staged verifier batch";
+    if (drafts && !staged)
+        return "sparse proposals require staged pairs";
+    if (drafts)
+        for (size_t i = 0; i < n; ++i)
+            if (!valid_draft(drafts[i]))
+                return "invalid sparse proposal";
     *proposed = paired ? int(n) : 0;
     for (size_t i = 0; i < n; ++i) {
         size_t id = slots[i];
-        if (id >= SLOTS || used[id] || tokens[i] >= VOCAB || !remaining[i])
+        if (id >= e->session_limit || used[id] || tokens[i] >= VOCAB || !remaining[i])
             return "invalid decode slot or token";
         used[id] = true;
         auto &seq = e->sessions[id];
-        if (!seq.ready || remaining[i] > size_t(CONTEXT - seq.pos))
+        if (!seq.ready || seq.pos < 1 || remaining[i] > size_t(CONTEXT - seq.pos))
             return "invalid decode position";
-        int width = n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : paired ? 2 : 1;
+        int width = paired ? 2 : n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : 1;
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
         dense &= seq.pos + width <= WINDOW;
-        filtered |= seq.filtered;
+        filter = std::max(filter, seq.filter);
         int row = paired ? i * 2 : i;
         step.lanes[row] = seq.lane();
         step.ids[row] = tokens[i];
@@ -1546,7 +2099,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     }
     e->mode = Mtp;
     std::fill_n(count, n, 1);
-    if (n == 1) {
+    if (n == 1 && !staged) {
         auto &seq = e->sessions[slots[0]];
         e->bind(seq, dense);
         if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
@@ -1573,22 +2126,29 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         for (size_t i = 0; i < n; ++i) {
             auto &seq = e->sessions[slots[i]];
             e->bind(seq, dense);
-            if (!e->graph[DRAFT_GRAPH])
-                if (auto *err = solo_graphs(e, DRAFT_GRAPH))
+            bool sparse = drafts && drafts[i].count;
+            int graph = sparse ? SPARSE_DRAFT_GRAPH : DRAFT_GRAPH;
+            if (!e->graph[graph])
+                if (auto *err = solo_graphs(e, graph))
                     return err;
+            if (sparse)
+                TRY(cudaMemcpy(&seq.ws->sparse, drafts + i, sizeof(SparseDraft),
+                               cudaMemcpyHostToDevice));
             Workspace::Step first{{tokens[i]}, seq.pos, {seq.pos - 1}};
             TRY(cudaMemcpy(&seq.ws->step, &first, offsetof(Workspace::Step, lanes),
                            cudaMemcpyHostToDevice));
             TRY(cudaMemsetAsync(&seq.ws->errors, 0, sizeof(seq.ws->errors), cudaStreamPerThread));
-            TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH], cudaStreamPerThread));
+            TRY(cudaGraphLaunch(e->graph[graph], cudaStreamPerThread));
+            if (staged)
+                staged[i].sparse = graph == SPARSE_DRAFT_GRAPH;
         }
     }
     // The primary workspace supplies scratch buffers, never the positions,
     // state, history, causal cache or EOS policy for other rows.
     e->bind(e->sessions[0], dense);
     // Slot zero provides scratch, but it may not participate in this batch.
-    e->filtered = filtered;
-    int key = paired ? SLOTS + int(n) : int(n);
+    e->filter = filter;
+    int key = (staged ? DEFERRED : paired ? SLOTS : 0) + int(n);
     if (auto *err = batch_graph(e, key))
         return err;
     auto *s = e->s;
@@ -1597,6 +2157,16 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     TRY(cudaGraphLaunch(e->multi[e->graph_set()][key], cudaStreamPerThread));
     Workspace::Result result;
     TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
+    if (staged) {
+        for (size_t i = 0; i < n; ++i) {
+            staged[i].proposal = result.proposals[i];
+            staged[i].first = result.token[2 * i];
+            staged[i].second = result.token[2 * i + 1];
+            e->pending_slots[i] = slots[i];
+        }
+        e->pending = n;
+        return nullptr;
+    }
     int cursor = 0;
     for (size_t i = 0; i < n; ++i) {
         auto &seq = e->sessions[slots[i]];
@@ -1604,14 +2174,9 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             count[i] = result.lengths[i];
             if (count[i] != 1 && count[i] != 2)
                 return "invalid accepted pair";
-            if (count[i] == 1) {
-                auto *ws = seq.ws;
-                TRY(cudaMemcpyAsync(ws->recurrent_state, ws->recurrent_state + GDP_BANK,
-                                    GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice,
-                                    cudaStreamPerThread));
-                TRY(cudaMemcpyAsync(ws->history, ws->history + TAP_BANK, TAP_BANK * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-            }
+            if (count[i] == 1)
+                if (auto *err = rollback_second(seq))
+                    return err;
         }
         for (int j = 0; j < count[i]; j++) {
             int id = result.token[(paired ? i * 2 : i) + j];
@@ -1647,21 +2212,23 @@ extern "C" const char *nc_sampler_fixture(Engine **handle, uint32_t token) {
     return nullptr;
 }
 
-// A single-step prefill or decode has put its target logits in the bound
-// workspace. Apply the per-request GPU mask before returning a token to the
-// scheduler. In an unpaired batch the rows are contiguous in call order.
+// The bound workspace retains target logits throughout selection. A staged
+// batch interleaves two target rows per slot; otherwise use one per slot.
 extern "C" const char *nc_select(Engine *e, size_t row, advanced::Options options,
                                  const uint32_t *mask, const float *bias, const uint32_t *history,
-                                 advanced::Result *out) {
+                                 advanced::Result *out, bool partial, uint64_t *upload_ns) {
     static_assert(sizeof(advanced::Options) == 64 && sizeof(advanced::Result) == 172);
     if (row >= SLOTS || !e->s || !out)
         return "invalid sampling row";
     return advanced::select(e->scratch, SCRATCH_BYTES, e->s->logits + row * VOCAB, options,
-                            mask, bias, history, out);
+                            mask, bias, history, out, partial, upload_ns);
 }
 extern "C" void nc_close(Engine *e) {
     if (!e)
         return;
+#ifdef NANO_PAGED_CONTEXT
+    cudaStreamSynchronize(cudaStreamPerThread);
+#endif
     for (auto &set : e->multi)
         for (auto g : set)
             if (g)
@@ -1669,7 +2236,9 @@ extern "C" void nc_close(Engine *e) {
     for (auto &seq : e->sessions) {
         release_graphs(seq);
         cudaFree(seq.saved);
+#ifndef NANO_PAGED_CONTEXT
         cudaFree(seq.data);
+#endif
         cudaFree(seq.ws);
     }
     if (e->handle)

@@ -1,0 +1,14 @@
+# Usage: docker compose -f compose.yaml -f compose.clients.yaml up -d
+# A directory bind keeps atomic rename visible without restarting the server.
+services:
+  nano:
+    environment:
+      NANO_API_KEY_FILE: ""
+      NANO_CLIENT_KEYS_FILE: /run/secrets/api-key/clients.json
+    volumes:
+      - type: bind
+        source: ${NANO_CLIENT_KEYS_DIR:?Set NANO_CLIENT_KEYS_DIR to a private directory containing clients.json}
+        target: /run/secrets/api-key
+        read_only: true
+        bind:
+          create_host_path: false

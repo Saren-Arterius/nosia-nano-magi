@@ -3,13 +3,43 @@
 #include "fp4.cuh"
 #include <cstddef>
 #include <cublas_v2.h>
+#include <iterator>
 #include <type_traits>
 
-// Consecutive complete windows can share the same expert weight reads.
-// The first dense attention window and the final tail remain independent.
+// Checkpoint placement always follows the original window boundaries.
 constexpr int CHUNK = 2 * WINDOW;
 constexpr int prefill_span(int start, int left) {
     return start && left >= CHUNK ? CHUNK : std::min(left, WINDOW);
+}
+
+constexpr bool valid_prefill_end(int start, int n, int end, bool scores) {
+    return end == start + prefill_span(start, n - start) ||
+           (!start && !scores && n >= CHUNK && n / WINDOW % 2 == 0 && end == CHUNK);
+}
+
+// If an original checkpoint falls inside a joined block, take the three
+// unfiltered taps from the projection while that buffer is still live.
+__global__ void save_taps(const BF *proj, float *history, int width) {
+    int channel = blockIdx.x * 256 + threadIdx.x;
+    history[blockIdx.y * CONV + channel] = float(proj[(WINDOW - 3 + blockIdx.y) * width + channel]);
+}
+
+inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
+                                      const GdpCoefficients *coeff, float *state, float *out, int n,
+                                      float *mid, cudaStream_t stream) {
+    if (mid) {
+        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, WINDOW);
+        if (auto rc = cudaMemcpyAsync(mid, state, GDP_SIZE * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream))
+            return rc;
+        input += WINDOW * 24;
+        coeff += WINDOW * 24;
+        v += WINDOW * V;
+        out += WINDOW * 1536;
+        n -= WINDOW;
+    }
+    prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, n);
+    return cudaSuccess;
 }
 
 // Only the recurrence runs off the main stream. It consumes the convolution
@@ -36,12 +66,13 @@ struct GdpStream {
         return cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
-                      float *state, float *out, int n) {
+                      float *state, float *out, int n, float *mid = nullptr) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, n);
+        if (auto rc = prefill_recurrence(input, v, coeff, state, out, n, mid, stream))
+            return rc;
         return cudaEventRecord(done, stream);
     }
     cudaError_t join() { return cudaStreamWaitEvent(cudaStreamPerThread, done); }
@@ -49,11 +80,30 @@ struct GdpStream {
 
 // Each lane owns the same coordinates as norm<D>. Feed the next projection
 // from registers after rounding all three updated residuals to BF16.
+template <bool Pack = false>
 __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, const BF *update,
                               const BF *extra, const BF *read, const BF *weight, BF *input, bool mx,
-                              const BF *route_read, const BF *route_weight, BF *shortcut) {
+                              const BF *route_read, const BF *route_weight, BF *shortcut,
+                              Nvfp4 low = {}) {
     int row = blockIdx.x;
     streams += row * 3 * D;
+    // These logits are layer weights, independent of the coordinate. Read
+    // them before writing streams so aliasing cannot force repeated sigmoids
+    // in the unrolled loop. Only the two reader coefficients round to BF16.
+    struct Gates {
+        float write, keep, read, route;
+    };
+    auto coefficients = [&](int s) {
+        return Gates{2 * sigmoid(float(write[s])), 1 - 0.1f * sigmoid(-float(keep[s])),
+                     read ? bf(sigmoid(float(read[s]))) : 0.f,
+                     route_read ? bf(sigmoid(float(route_read[s]))) : 0.f};
+    };
+    Gates gates[3];
+    if constexpr (Pack) {
+#pragma unroll
+        for (int s = 0; s < 3; s++)
+            gates[s] = coefficients(s);
+    }
     float x[D / 256], y[D / 256], sum = 0, route_sum = 0;
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {
@@ -62,13 +112,13 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         float value = 0, route = 0;
 #pragma unroll
         for (int s = 0; s < 3; s++) {
-            float a = 2 * sigmoid(float(write[s])), b = 1 - 0.1f * sigmoid(-float(keep[s]));
-            float v = bf(fmaf(u, a, b * float(streams[s * D + i])));
+            auto c = Pack ? gates[s] : coefficients(s);
+            float v = bf(fmaf(u, c.write, c.keep * float(streams[s * D + i])));
             streams[s * D + i] = BF(v);
             if (read)
-                value = fmaf(bf(sigmoid(float(read[s]))), v, value);
+                value = fmaf(c.read, v, value);
             if (route_read)
-                route = fmaf(bf(sigmoid(float(route_read[s]))), v, route);
+                route = fmaf(c.route, v, route);
         }
         x[j] = bf(value);
         sum = fmaf(x[j], x[j], sum);
@@ -81,14 +131,46 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         return;
     float inv = rsqrtf(reduce(sum) / D + 1.e-5f);
     float route_inv = route_read ? rsqrtf(reduce(route_sum) / D + 1.e-5f) : 0.f;
+    __shared__ __align__(16) BF normalized[D];
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {
         int i = j * 256 + threadIdx.x;
         float result = bf(x[j] * inv * float(weight[i]));
-        input[row * D + i] = BF(mx ? warp_mx(result) : result);
+        BF v = BF(mx ? warp_mx(result) : result);
+        if constexpr (Pack)
+            normalized[i] = v;
+        if (!Pack || input)
+            input[row * D + i] = v;
         if (route_read)
             shortcut[row * D + i] = BF(y[j] * route_inv * float(route_weight[i]));
     }
+    if constexpr (Pack) {
+        // Keep the BF16 boundary, then give one lane each consecutive group
+        // of 16. Use the same scale swizzle and FP4 conversion as pack_fp4.
+        static_assert(D % 256 == 0 && D / 16 <= 256);
+        __syncthreads();
+        int t = threadIdx.x;
+        if (t < D / 16)
+            pack_fp4_block<4, false, false>(normalized + 16 * t, low, D, row * (D / 16) + t);
+    }
+}
+
+// Supplying low prepares the next D-wide FP4 projection. Mixer gates and
+// attention K/V also consume the BF16 row; the two FFN kinds need only FP4.
+inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF *keep,
+                                   const BF *update, const BF *extra, const BF *read,
+                                   const BF *weight, BF *input, char next, const BF *route_read,
+                                   const BF *route_weight, BF *shortcut, uint8_t *low = nullptr) {
+    if (low && read) {
+        auto out = fp4_layout(low, n, D);
+        BF *side = next == 'E' || next == '-' ? nullptr : input;
+        prompt_stream<true><<<n, 256>>>(streams, write, keep, update, extra, read, weight, side,
+                                        next != 'M', route_read, route_weight, shortcut, out);
+        return out;
+    }
+    prompt_stream<<<n, 256>>>(streams, write, keep, update, extra, read, weight, input, next != 'M',
+                              route_read, route_weight, shortcut);
+    return {};
 }
 
 // Dense and shared FFNs go directly from one GEMM buffer to the next.
@@ -114,9 +196,11 @@ __global__ void prompt_conv(const BF *proj, float *out, float *history, const BF
 }
 
 // Each pair of tensor-core tiles consumes up to 16 assignments to the same expert.
-// The first assignment to a new expert can cost one tile; every subsequent
-// pair for that expert requires sixteen more assignments.
-constexpr int group_limit(int n) { return 10 * n <= 512 ? 10 * n : 512 + (10 * n - 512) / 16; }
+// A new expert can cost one tile. Each additional tile for that expert
+// requires another full group of assignments.
+constexpr int group_limit(int n, int width = 16) {
+    return 10 * n <= 512 ? 10 * n : 512 + (10 * n - 512) / width;
+}
 struct Group {
     int expert, begin, count;
 };
@@ -126,7 +210,8 @@ struct Groups {
     int size;
 };
 
-__global__ void group_routes(const Route *routes, Groups *g, int n) {
+template <int Width = 16> __global__ void group_routes(const Route *routes, Groups *g, int n) {
+    static_assert(Width == 16 || Width == 32);
     __shared__ int counts[512], starts[512], tile[512];
     int t = threadIdx.x;
     counts[t] = 0;
@@ -135,7 +220,7 @@ __global__ void group_routes(const Route *routes, Groups *g, int n) {
         atomicAdd(&counts[routes[i / 10].id[i % 10]], 1);
     __syncthreads();
     // Prefix sum of the number of assignments and the number of tiles.
-    int a = counts[t], b = (a + 15) / 16;
+    int a = counts[t], b = (a + Width - 1) / Width;
     starts[t] = a;
     tile[t] = b;
     __syncthreads();
@@ -151,9 +236,9 @@ __global__ void group_routes(const Route *routes, Groups *g, int n) {
     }
     if (t == 511)
         g->size = b;
-    int offset = a - counts[t], first = b - (counts[t] + 15) / 16;
-    for (int j = 0; j < counts[t]; j += 16)
-        g->tiles[first + j / 16] = {t, offset + j, min(16, counts[t] - j)};
+    int offset = a - counts[t], first = b - (counts[t] + Width - 1) / Width;
+    for (int j = 0; j < counts[t]; j += Width)
+        g->tiles[first + j / Width] = {t, offset + j, min(Width, counts[t] - j)};
     starts[t] = offset;
     __syncthreads();
     for (int i = t; i < 10 * n; i += 512) {
@@ -286,40 +371,56 @@ __device__ inline uint4 expert_fragment(const uint8_t *ptr) {
     return p;
 }
 
-template <bool Second>
+template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false>
 __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8_t *x,
                             const Groups *groups, std::conditional_t<Second, BF, uint8_t> *out,
                             int rows, int cols) {
+    if constexpr (Fixed) {
+        rows = Second ? 768 : 4096;
+        cols = Second ? 4096 : 768;
+    }
     if (blockIdx.y >= groups->size)
         return;
     Group g = groups->tiles[blockIdx.y];
     int lane = threadIdx.x % 32, sub = lane % 4, r = lane / 4;
-    int tile = Second ? blockIdx.x : blockIdx.z * gridDim.x + blockIdx.x;
+    int tile = blockIdx.z * gridDim.x + blockIdx.x;
     int row = tile * 64 + (threadIdx.x / 32) * 16 + r;
     int index = g.expert * rows + row;
-    const uint8_t *inputs[2];
+    static_assert(width == 16 || width == 32);
+    const uint8_t *inputs[width / 8];
 #pragma unroll
-    for (int j = 0; j < 2; j++) {
-        int slot = r + 8 * j < g.count ? groups->slots[g.begin + r + 8 * j] : 0;
+    for (int j = 0; j < width / 8; j++) {
+        // W1 can store the packed intermediate in expert order. W2 then
+        // streams consecutive rows; only its final output needs scattering.
+        int offset = g.begin + r + 8 * j;
+        int slot = r + 8 * j < g.count ? (Second && Linear ? offset : groups->slots[offset]) : 0;
         inputs[j] = x + (Second ? slot : slot / 10) * expert_pitch(cols);
     }
     w += size_t(index - r) * (cols / 2) + r * 64;
     scales += (index - r) * (cols / 32) + r * 4;
-    float v[2][4] = {};
+    float v[width / 8][4] = {};
 #pragma unroll 2
     for (int i = 0; i < cols; i += 128) {
         int q = i * 4 + sub * 16;
         // Lanes 0 and 1 supply the low/high eight weight rows respectively.
         unsigned sa;
-        memcpy(&sa, scales + i / 4 + (sub % 2) * 8 * (cols / 32), 4);
+        const auto *factor = scales + i / 4 + (sub % 2) * 8 * (cols / 32);
+        // Aligned panels contain four UE8M0 scales per 128-column stripe.
+        if constexpr (Fixed)
+            memcpy(&sa, __builtin_assume_aligned(factor, 4), 4);
+        else
+            memcpy(&sa, factor, 4);
         auto a = expert_fragment(w + q), b = expert_fragment(w + q + 4 * cols);
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < width / 8; j++) {
             uint4 u;
             unsigned sb;
             const uint8_t *in = inputs[j];
             memcpy(&u, __builtin_assume_aligned(in + i / 2 + sub * 16, 16), 16);
-            memcpy(&sb, in + cols / 2 + i / 32, 4);
+            if constexpr (Fixed)
+                memcpy(&sb, __builtin_assume_aligned(in + cols / 2 + i / 32, 4), 4);
+            else
+                memcpy(&sb, in + cols / 2 + i / 32, 4);
             asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
                 "e2m1.f32.ue8m0 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
@@ -332,49 +433,64 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
                 : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
         }
     }
-    if constexpr (!Second) {
-        // A CTA produces 16 assignments x 64 output channels. Transpose the
-        // fragments in shared memory and pack W2 inputs before leaving the SM.
-        __shared__ BF temp[16][72];
+    if constexpr (!Second || Vector) {
+        // Transpose the fragments in shared memory for either W1 packing
+        // or contiguous 16-byte writes to the original W2 routing slots.
+        __shared__ __align__(16) BF temp[width][72];
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < width / 8; j++) {
 #pragma unroll
             for (int k = 0; k < 2; k++) {
                 int assignment = 8 * j + 2 * sub + k;
-                temp[assignment][row % 64] = expert_output<false>(v[j][k]);
-                temp[assignment][row % 64 + 8] = expert_output<false>(v[j][k + 2]);
+                temp[assignment][row % 64] = expert_output<Second>(v[j][k]);
+                temp[assignment][row % 64 + 8] = expert_output<Second>(v[j][k + 2]);
             }
         }
         __syncthreads();
-        int assign = threadIdx.x / 8;
-        if (assign >= g.count)
-            return;
-        int l = threadIdx.x % 8;
-        float data[8], peak = 0;
+        if constexpr (Second) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            data[i] = float(temp[assign][l * 8 + i]);
-            peak = fmaxf(peak, data[i]);
-        }
-        unsigned mask = 0xfu << (lane & ~3);
-        for (int b = 2; b; b /= 2)
-            peak = fmaxf(peak, __shfl_xor_sync(mask, peak, b));
-        unsigned e = (__float_as_uint(peak / 6.f) + 0x7fffffU) >> 23;
-        float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
-        unsigned bits = 0;
+            for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
+                if (assign >= g.count)
+                    return;
+                int col = threadIdx.x % 8 * 8;
+                int dst = groups->slots[g.begin + assign] * rows + tile * 64 + col;
+                memcpy(__builtin_assume_aligned(out + dst, 16),
+                       __builtin_assume_aligned(temp[assign] + col, 16), 16);
+            }
+        } else {
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            auto pair = make_float2(data[2 * i] * inv, data[2 * i + 1] * inv);
-            bits |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (i * 8);
+            for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
+                if (assign >= g.count)
+                    return;
+                int l = threadIdx.x % 8;
+                float data[8], peak = 0;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    data[i] = float(temp[assign][l * 8 + i]);
+                    peak = fmaxf(peak, data[i]);
+                }
+                unsigned mask = 0xfu << (lane & ~3);
+                for (int b = 2; b; b /= 2)
+                    peak = fmaxf(peak, __shfl_xor_sync(mask, peak, b));
+                unsigned e = (__float_as_uint(peak / 6.f) + 0x7fffffU) >> 23;
+                float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+                unsigned bits = 0;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    auto pair = make_float2(data[2 * i] * inv, data[2 * i + 1] * inv);
+                    bits |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (i * 8);
+                }
+                int slot = Linear ? g.begin + assign : groups->slots[g.begin + assign];
+                uint8_t *base = out + slot * expert_pitch(rows);
+                if (!(l % 4))
+                    base[rows / 2 + tile * 2 + l / 4] = e;
+                int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
+                memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
+            }
         }
-        uint8_t *base = out + groups->slots[g.begin + assign] * expert_pitch(rows);
-        if (!(l % 4))
-            base[rows / 2 + tile * 2 + l / 4] = e;
-        int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
-        memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
     } else {
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < width / 8; j++) {
 #pragma unroll
             for (int k = 0; k < 2; k++) {
                 int assignment = 8 * j + 2 * sub + k;
@@ -387,6 +503,43 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
         }
     }
 }
+
+// The benchmark and the engine use the same dispatch. Keep the original
+// grid and runtime dimensions for variant zero. Width 32 is synthetic only.
+namespace prefill_trial {
+constexpr int grid[] = {4, 8, 16, 8, 16, 32, 64, 16, 16, 16};
+constexpr int width(int v) { return v == 3 || v == 4 ? 32 : 16; }
+constexpr bool linear(int v) { return v == 7 || v == 9; }
+constexpr bool vector(int v) { return v == 8 || v == 9; }
+
+inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
+                    const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid,
+                    BF *y) {
+    int a = grid[v], tiles = group_limit(n, width(v));
+    dim3 up(a, tiles, 64 / a), down(12, tiles);
+    auto pair = [&](auto fixed, auto count, auto ordered, auto packed) {
+        grouped_fp4<false, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value>
+            <<<up, 128>>>(w1, s1, x, groups, mid, 4096, 768);
+        grouped_fp4<true, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value,
+                    decltype(packed)::value><<<down, 128>>>(w2, s2, mid, groups, y, 768, 4096);
+    };
+    constexpr std::false_type off;
+    constexpr std::true_type on;
+    constexpr std::integral_constant<int, 16> normal;
+    if (!v)
+        pair(off, normal, off, off);
+    else if (width(v) == 32)
+        pair(on, std::integral_constant<int, 32>{}, off, off);
+    else if (linear(v) && vector(v))
+        pair(on, normal, on, on);
+    else if (linear(v))
+        pair(on, normal, on, off);
+    else if (vector(v))
+        pair(on, normal, off, on);
+    else
+        pair(on, normal, off, off);
+}
+} // namespace prefill_trial
 
 template <int N> struct alignas(16) Rows {
     // Residuals have already been rounded to BF16 by write_stream.

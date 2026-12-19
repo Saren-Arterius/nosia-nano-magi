@@ -1,4 +1,7 @@
-use crate::weights::{Layer, Plan};
+use crate::{
+    generation::SparseDraft,
+    weights::{Layer, Plan},
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +14,16 @@ use std::{
 pub const SLOTS: usize = 8;
 pub const VERIFY: usize = 6;
 pub(crate) type Checkpoints = [usize; 6];
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Staged {
+    pub proposal: u32,
+    pub first: i32,
+    pub second: i32,
+    pub sparse: i32,
+}
+const _: () = assert!(size_of::<Staged>() == 16);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoding {
@@ -83,7 +96,49 @@ unsafe extern "C" {
         top: *const u64,
         context: usize,
         reserved: usize,
+        banks: i32,
+        fast_top_k: bool,
+        fused_prefill: bool,
+        native_expert: bool,
+        gb10_kernels: bool,
+        shared_int4: bool,
+        gb10_pipeline: bool,
+        gb10_fusion: bool,
+        gb10_projections: bool,
+        gb10_decode_attention: bool,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_trials(
+        handle: *mut c_void,
+        fast_top_k: bool,
+        fused_prefill: bool,
+        native_expert: bool,
+        gb10_kernels: bool,
+        shared_int4: bool,
+        gb10_pipeline: bool,
+        gb10_fusion: bool,
+        gb10_projections: bool,
+        gb10_decode_attention: bool,
+    ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
+    #[cfg(test)]
+    fn nc_suffix_trial(handle: *mut c_void, parallel: bool) -> *const c_char;
+    #[cfg(test)]
+    fn nc_prefill_logits(handle: *mut c_void, out: *mut u32, count: usize) -> *const c_char;
+    fn nc_snapshot_bytes() -> usize;
+    #[cfg(feature = "paged-context")]
+    fn nc_paged_bytes() -> usize;
+    #[cfg(feature = "paged-context")]
+    fn nc_memory_budget(
+        bytes: u64,
+        layers: *const Layer,
+        sessions: usize,
+        banks: i32,
+        out: *mut MemoryBudget,
+    ) -> *const c_char;
+    #[cfg(feature = "paged-context")]
+    fn nc_reclaim(handle: *mut c_void, slot: usize, cached: bool) -> *const c_char;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
     #[cfg(test)]
@@ -135,6 +190,7 @@ unsafe extern "C" {
         seed: u64,
         top_k: i32,
         top_p: f64,
+        stop: usize,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -142,6 +198,7 @@ unsafe extern "C" {
         to: usize,
         length: usize,
         n: usize,
+        ms: *mut f32,
     ) -> *const c_char;
     fn nc_checkpoints(
         handle: *mut c_void,
@@ -160,6 +217,14 @@ unsafe extern "C" {
         output: *mut u32,
         count: *mut i32,
         proposed: *mut i32,
+        staged: *mut Staged,
+        drafts: *const SparseDraft,
+    ) -> *const c_char;
+    fn nc_commit_pairs(
+        handle: *mut c_void,
+        size: usize,
+        slots: *const usize,
+        counts: *const i32,
     ) -> *const c_char;
     fn nc_close(handle: *mut c_void);
     #[cfg(test)]
@@ -172,6 +237,8 @@ unsafe extern "C" {
         bias: *const f32,
         history: *const u32,
         result: *mut crate::generation::Selection,
+        partial: bool,
+        upload_ns: *mut u64,
     ) -> *const c_char;
 }
 
@@ -224,7 +291,48 @@ fn check(error: *const c_char) -> Result<()> {
     Ok(())
 }
 
-pub struct Engine(*mut c_void);
+pub struct Engine(*mut c_void, bool);
+
+pub fn snapshot_bytes() -> usize {
+    // Size of the CUDA struct including any padding in this build.
+    unsafe { nc_snapshot_bytes() }
+}
+
+#[cfg(feature = "paged-context")]
+#[repr(C)]
+#[derive(Default, Serialize)]
+pub struct MemoryBudget {
+    pub fixed_bytes: u64,
+    pub session_bytes: u64,
+    pub cache_bytes: u64,
+    pub margin_bytes: u64,
+    pub required_bytes: u64,
+}
+
+#[cfg(feature = "paged-context")]
+pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
+    ensure!(
+        plan.layers.len() == 74 && size_of::<Layer>() == 168,
+        "invalid GPU descriptors"
+    );
+    let mut budget = MemoryBudget::default();
+    unsafe {
+        check(nc_memory_budget(
+            plan.bytes,
+            plan.layers.as_ptr(),
+            sessions,
+            crate::tuning().banks() as i32,
+            &mut budget,
+        ))?;
+    }
+    Ok(budget)
+}
+
+#[cfg(feature = "paged-context")]
+pub fn paged_bytes() -> usize {
+    // This counter belongs to the process; metrics never access the engine.
+    unsafe { nc_paged_bytes() }
+}
 
 #[cfg(test)]
 pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
@@ -240,9 +348,54 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    #[cfg(feature = "paged-context")]
+    pub fn reclaim(&mut self, slot: usize, cached: bool) -> Result<()> {
+        unsafe { check(nc_reclaim(self.0, slot, cached)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_trial(&mut self, variant: i32) -> Result<()> {
+        unsafe { check(nc_group_trial(self.0, variant)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_suffix_trial(&mut self, parallel: bool) -> Result<()> {
+        unsafe { check(nc_suffix_trial(self.0, parallel)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_logits(&mut self) -> Result<Vec<u32>> {
+        let mut bits = vec![0; 262144];
+        unsafe { check(nc_prefill_logits(self.0, bits.as_mut_ptr(), bits.len()))? };
+        Ok(bits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trials(&mut self, settings: crate::Tuning) -> Result<()> {
+        unsafe {
+            check(nc_trials(
+                self.0,
+                settings.fast_top_k,
+                settings.fused_prefill,
+                settings.native_expert,
+                settings.gb10_kernels,
+                settings.shared_int4,
+                settings.gb10_pipeline,
+                settings.gb10_fusion,
+                settings.gb10_projections,
+                settings.gb10_decode_attention,
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_partial(&mut self, enabled: bool) {
+        self.1 = enabled;
+    }
+
     #[cfg(test)]
     pub fn sampler_fixture() -> Result<Self> {
-        let mut engine = Self(ptr::null_mut());
+        let mut engine = Self(ptr::null_mut(), false);
         engine.prefer_token(2)?;
         Ok(engine)
     }
@@ -269,6 +422,7 @@ impl Engine {
             "invalid sampler buffers"
         );
         let mut result = crate::generation::Selection::default();
+        let mut upload_ns = 0;
         // The target row belongs to the immediately preceding engine call.
         // nc_select consumes all input buffers and returns the selected ID synchronously.
         unsafe {
@@ -280,7 +434,12 @@ impl Engine {
                 bias.map_or(ptr::null(), <[f32]>::as_ptr),
                 history.map_or(ptr::null(), <[u32]>::as_ptr),
                 &mut result,
+                self.1,
+                &mut upload_ns,
             ))?;
+        }
+        if mask.is_some() || bias.is_some() || history.is_some() {
+            crate::metrics::CUDA_UPLOAD.observe(upload_ns);
         }
         Ok(result)
     }
@@ -319,7 +478,7 @@ impl Engine {
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
         );
-        let mut engine = Self(ptr::null_mut());
+        let mut engine = Self(ptr::null_mut(), crate::tuning().partial);
         // nc_open copies the host descriptors. nc_copy consumes the borrowed
         // staging buffer synchronously, including on the last chunk.
         unsafe {
@@ -330,6 +489,16 @@ impl Engine {
                 plan.model.as_ptr(),
                 crate::CONTEXT,
                 reserved,
+                crate::tuning().banks() as i32,
+                crate::tuning().fast_top_k,
+                crate::tuning().fused_prefill,
+                crate::tuning().native_expert,
+                crate::tuning().gb10_kernels,
+                crate::tuning().shared_int4,
+                crate::tuning().gb10_pipeline,
+                crate::tuning().gb10_fusion,
+                crate::tuning().gb10_projections,
+                crate::tuning().gb10_decode_attention,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
@@ -346,7 +515,12 @@ impl Engine {
         length: usize,
         n: usize,
     ) -> Result<()> {
-        unsafe { check(nc_clone_prefix(self.0, from, to, length, n)) }
+        let mut ms = 0.0;
+        unsafe {
+            check(nc_clone_prefix(self.0, from, to, length, n, &mut ms))?;
+        }
+        crate::metrics::PREFIX_COPY.observe((ms as f64 * 1_000_000.0) as u64);
+        Ok(())
     }
 
     pub(crate) fn checkpoints(&self, slot: usize) -> Result<Checkpoints> {
@@ -362,12 +536,28 @@ impl Engine {
         Ok(lengths)
     }
 
+    // Reference path for GPU tests that iterate the original block plan.
+    #[cfg(test)]
     pub fn prefill_part(
         &mut self,
         slot: usize,
         ids: &[u32],
         decoding: Decoding,
         start: usize,
+        resume: bool,
+        scores: &mut [f32],
+    ) -> Result<Option<u32>> {
+        ensure!(start <= ids.len(), "invalid prefix offset");
+        let end = crate::scheduler::prefill_end(start, ids.len());
+        self.prefill_segment(slot, ids, decoding, start..end, resume, scores)
+    }
+
+    pub(crate) fn prefill_segment(
+        &mut self,
+        slot: usize,
+        ids: &[u32],
+        decoding: Decoding,
+        segment: std::ops::Range<usize>,
         resume: bool,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
@@ -386,7 +576,7 @@ impl Engine {
                 ids.as_ptr(),
                 ids.len(),
                 decoding.min_tokens,
-                start,
+                segment.start,
                 resume.into(),
                 if scores.is_empty() {
                     ptr::null_mut()
@@ -398,6 +588,7 @@ impl Engine {
                 decoding.seed,
                 decoding.top_k,
                 decoding.top_p,
+                segment.end,
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))
@@ -411,6 +602,55 @@ impl Engine {
         remaining: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         Ok(self.decode_measured(slots, tokens, remaining)?.0)
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        drafts: &[SparseDraft],
+    ) -> Result<Vec<Staged>> {
+        let n = slots.len();
+        ensure!(
+            (1..=SLOTS / 2).contains(&n)
+                && n == tokens.len()
+                && (drafts.is_empty() || drafts.len() == n),
+            "invalid verifier width"
+        );
+        let mut rows = vec![Staged::default(); n];
+        // nc_decode computes two target rows per slot; nc_commit_pairs must
+        // follow before the next engine step. Only nc_select may intervene.
+        unsafe {
+            check(nc_decode(
+                self.0,
+                n,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                [2; SLOTS].as_ptr(),
+                ptr::null_mut(),
+                [0; SLOTS].as_mut_ptr(),
+                &mut 0,
+                rows.as_mut_ptr(),
+                if drafts.is_empty() {
+                    ptr::null()
+                } else {
+                    drafts.as_ptr()
+                },
+            ))?;
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn commit_pairs(&mut self, slots: &[usize], counts: &[i32]) -> Result<()> {
+        ensure!(slots.len() == counts.len(), "missing verifier lengths");
+        unsafe {
+            check(nc_commit_pairs(
+                self.0,
+                slots.len(),
+                slots.as_ptr(),
+                counts.as_ptr(),
+            ))
+        }
     }
 
     pub fn decode_measured(
@@ -438,6 +678,8 @@ impl Engine {
                 out.as_mut_ptr(),
                 counts.as_mut_ptr(),
                 &mut proposed,
+                ptr::null_mut(),
+                ptr::null(),
             ))?;
         }
         let mut groups = Vec::with_capacity(n);

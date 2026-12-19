@@ -1,12 +1,13 @@
-# Nosia Nano 7.3.0
+# Nosia Nano 8.0.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
 OpenAI-compatible API and a CLI. It supports streamed function calls,
 [structured output](#structured-output), [CUDA sampling](#temperature-and-seeds) and two
-context profiles: 270,336 tokens with up to eight sessions for the standard
+established context profiles: 270,336 tokens with up to eight sessions for the standard
 native build, or [524,288 tokens with up to four sessions](#512k-context)
-by default in Docker.
+by default in Docker. The [experimental 1M profile](#experimental-1m-context)
+requires a separate build and an isolated GB10 for qualification.
 Choose a native executable or [Docker Compose](#docker-compose). Neither
 runtime requires Python, PyTorch or vLLM.
 
@@ -18,8 +19,8 @@ and [roadmap to 8.0](ROADMAP.md).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-7.3.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-7.3.0-source.tar.gz` — both build profiles and Docker Compose.
+- `nosia-nano-8.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-8.0.0-source.tar.gz` — all three build profiles and Docker Compose.
 
 From the project directory, install and start the standard native build:
 
@@ -151,7 +152,7 @@ and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
 before the API. Do not expose this service directly to the Internet.
 
 `docker compose logs -f nano` shows load time and session count. The public
-`GET /health` checks HTTP readiness after model load; it does not generate
+`GET /health` checks HTTP liveness after model load; it does not generate
 tokens. `restart: unless-stopped` restarts the container on process exit
 or daemon restart. An unhealthy status alone does not restart it.
 `docker compose down` stops and removes the service but keeps the weights,
@@ -180,6 +181,35 @@ reserving 8,192 output tokens leaves 516,096 input tokens in the 512K build.
 HTTP requests are limited to 16 MiB. For large inputs use HTTP or `batch`
 with token IDs; CLI text prompts are limited to 64 KiB.
 
+### Experimental 1M context
+
+The `paged-context` build permits 1,048,576 tokens including output, with
+`NANO_SESSIONS=1` or `2` (default 2). It needs a GB10 driver with CUDA virtual
+memory management. Build it from source with `cargo build --release --frozen
+--features paged-context`, separately from `long-context`, or use Docker:
+
+```bash
+NANO_PROFILE=1m-experimental docker compose build nano
+MODEL_DIR="$MODEL_DIR" bash tests/paged.sh
+```
+
+The smoke test checks Compose, inspects the local checkpoint metadata and
+rejects three sessions before loading weights. It leaves the running API
+alone. See [the qualification protocol](BENCHMARK.md#80-experimental-context)
+before running inference. Keep production on a previously qualified build.
+
+Each session reserves a fixed 11.25 GiB virtual address range. K/V and DSA
+storage grows in blocks of 8,192 positions on the GB10. At idle, Nano frees
+complete blocks beyond the saved prompt. The startup check still budgets for
+full occupancy. `inspect` prints a JSON estimate for each session count.
+Other processes may allocate memory later, so admission cannot guarantee
+that every future allocation will succeed.
+
+If a failed request leaves unusable mappings, Nano resets that session.
+Failed cleanup is retried once before retiring the slot. When all sessions
+are retired, `/ready` and generation return HTTP 503. Check the memory and
+driver logs before restarting the experimental server.
+
 ## CLI and API
 
 ```bash
@@ -198,7 +228,7 @@ tokens. Increase it if generation ends during reasoning.
 
 The HTTP server exposes `GET /v1/models`, `POST /tokenize`,
 `POST /v1/completions`, `POST /v1/chat/completions` and `POST /v1/responses`. It implements a
-subset of the OpenAI API, with one completion per request (`n: 1`).
+subset of the OpenAI API, with [up to four choices](#multiple-choices).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
@@ -337,7 +367,7 @@ prompt, with a null score at position zero and no prompt alternatives.
 Prompt scoring requires non-streaming text completions. Omit stop strings
 when requesting token scores.
 
-Grammars, active penalties, bias, active `min_p` and generated logprobs use
+By default, grammars, active penalties, bias, active `min_p` and generated logprobs use
 one target step per token. Mixed batches also advance one token at a time
 while such a request is decoding. Ordinary FP4 requests, including standard
 automatic tools, keep speculative decoding when the batch allows it.
@@ -348,13 +378,87 @@ two simultaneous requests. Each request still uses `n: 1`. The tested
 collector fixes `top_p` at `1`. To try both filters, use the
 [quick start request](#quick-start).
 
+### Multiple choices
+
+Chat Completions and Completions accept `n` from 1 to the smaller of 4 and
+the configured session count. Choice zero uses the original seed. Each
+subsequent choice adds `0x9e3779b97f4a7c15` modulo 2⁶⁴. Greedy choices can
+be identical. Each choice has independent grammar, sampling and stop state.
+Responses remains stateless with a single output.
+
+The server reserves quota and queues all choices together. The scheduler
+assigns GPU sessions as they become available. Each choice consumes one request and its
+full prompt plus output limit in a scoped client's budget. The sum of the
+output limits must fit one context. Echo and prompt scoring count the input
+length for every choice toward this bound. Buffered logprob limits apply
+to all alternatives combined. A disconnect cancels all remaining choices.
+
+Buffered results are ordered by index. For SSE, group deltas by `index`;
+each choice emits one finish reason. With `stream_options.include_usage`
+the server sends one final usage event before `[DONE]`. Usage counts the
+prompt once and sums all outputs and reasoning. The common cached count
+excludes reuse between choices in the same request. Prometheus measures
+each scheduled choice independently.
+
+### Agent performance options
+
+The following variables are read at startup and passed through by Compose.
+The default settings preserve the 7.3 selection algorithms. Compare one
+change at a time on the same machine before using it for inference.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
+| `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
+| `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
+| `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
+| `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
+| `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
+| `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
+| `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
+| `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
+| `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
+| `NANO_GB10_FUSION` | `0` | Test fused mixer gate and latent normalization, parallel expert grouping and paired shortcut reads. Exported as `nosia_gb10_fusion_enabled`. |
+| `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
+| `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
+| `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
+| `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
+| `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
+
+The grammar cache uses the complete serialized schema as its key, including
+property order. Schemas can contain private literals; leave the cache off
+when these must disappear after each request. The budget limits estimated
+retained cost. It includes a parser and validator allowance, expanded nodes,
+regex limits and lexer tables. Live parser copies, concurrent compilations,
+allocator overhead and shared tokenizer state also contribute to RSS.
+Each request owns its lexer, generated bytes, counts and random cursor.
+
+Constrained MTP requires one to four sessions, at least one grammar and
+at least two tokens remaining for every row. Each advanced row must have a
+grammar without active history penalties or generated logprobs. Other
+combinations use the reference path. The second row is sampled only after
+the first masked target matches the proposal and is not EOS. The server
+commits the chosen prefix before publishing either token. Ordinary tools
+in automatic mode continue to use normal MTP unless strict mode is requested.
+
+The sparse draft scores just the current grammar's candidates with the Q8
+draft classifier, using the target's position, seed and vocabulary IDs for
+sampling. This proposal omits the suffix bonus and probability cutoffs.
+The target applies all requested filters and checks all logits. Plain rows,
+larger masks, empty masks after the minimum-length rule, and active logit
+bias use the original proposal. The draft never consumes a grammar token.
+For mask cardinalities, use `NANO_SCHEMA_REPORT=ref.json TEKKEN_JSON=... cargo
+test --locked replay_schema_masks -- --ignored --nocapture` with a completed
+`tests/performance.py` report. The test re-encodes the JSON bytes with Tekken;
+several sequences of vocabulary IDs can represent the same bytes.
+
 ### Authentication
 
 The native server defaults to loopback. `NANO_BIND` accepts an IPv4
-address. All non-loopback binds require `NANO_API_KEY_FILE`; setting it
+address. All non-loopback binds require a key file. Setting `NANO_API_KEY_FILE`
 also enables authentication on loopback. Use one random key of 32–256
 printable ASCII characters without spaces. The server reads it once
-at startup. All API requests except `GET /health` require
+at startup. All API requests except `GET /health` and `GET /ready` require
 `Authorization: Bearer <key>` when enabled. Example for a trusted LAN:
 
 ```bash
@@ -363,11 +467,75 @@ NANO_BIND=192.0.2.10 NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key" \
   nosia-nano serve 8888
 ```
 
+#### Shared access and rotation
+
+For separate inference and monitoring credentials, set `NANO_CLIENT_KEYS_FILE`
+instead of `NANO_API_KEY_FILE`. This is opt-in. The file is a JSON object,
+at most 64 KiB, containing 1–64 entries. Here is an example of creating a
+private directory with two new random keys, without printing either key:
+
+```bash
+export NANO_CLIENT_KEYS_DIR="$HOME/.config/nosia-nano/clients"
+install -d -m 700 "$NANO_CLIENT_KEYS_DIR"
+python3 - <<'PY'
+import json, os, pathlib, secrets
+path = pathlib.Path(os.environ["NANO_CLIENT_KEYS_DIR"]) / "clients.json"
+os.umask(0o077)
+with path.open("x") as f:
+    json.dump({"clients": [
+        {"id": "editor", "key": secrets.token_hex(32), "scopes": ["inference"],
+         "interactive": True, "max_requests": 2, "max_tokens": 524288},
+        {"id": "monitor", "key": secrets.token_hex(32), "scopes": ["metrics"]}
+    ]}, f)
+PY
+docker compose -f compose.yaml -f compose.clients.yaml up -d
+```
+
+Give each client just its own key through a secure channel. `inference`
+allows models, tokenization and generation, `metrics` allows `/metrics`
+and either scope allows `/version`. Wrong keys return 401; missing scope
+returns 403. Use unique IDs of 1–64 ASCII letters, digits, dots, underscores
+or hyphens. **An ID owns its prefix cache and budget.** Keep it when
+rotating a key, and never recycle it for a different client. Cache reuse
+also requires matching `cache_salt` and token IDs. Leave the optional
+process-wide grammar cache disabled if schemas contain sensitive literals.
+
+Use Linux `openat2`, no symlinks, and mode 0400 or 0600. The file must
+belong to root or the server UID and be readable by the server. Keep the
+directory private. Write a complete replacement with the same permissions,
+then atomically rename it over `clients.json` in that directory. The server
+reloads it for each protected request, including requests after a revocation.
+Invalid or missing configuration returns 503; admitted streams can finish.
+The single-key mode reads the file at startup and requires a restart to rotate.
+
+`max_requests` (default 4) and `max_tokens` (default one full context)
+limit queued and running work per ID. Each reservation covers the prompt
+and maximum output. Exhaustion returns 429 before any SSE event. A full
+global queue returns 503. Set `interactive` (default false) to prioritize
+short requests among clients with the same number of active sessions.
+After at most eight short admissions, the scheduler advances a long prefill
+or admits the oldest queued request when a slot is free.
+
+For remote access, terminate TLS at a trusted reverse proxy and keep the
+backend on loopback. Forward `Authorization`, disable response buffering
+for SSE and redact credentials and request bodies from logs. Limit client
+body size to 16 MiB and restrict the monitoring route to the collector.
+
+#### Shutdown
+
+On SIGTERM or SIGINT the server enters drain mode. `/ready` and new work
+return 503. `/health` remains available, and protected `/metrics` exposes
+`nosia_draining` and the aggregate `nosia_quota_rejections_total`. Open
+streams have `NANO_DRAIN_SECONDS` (0–600, default 30) to finish. Expiry
+closes remaining sockets and cancels jobs at the next scheduler boundary.
+An in-flight CUDA call must return before process exit. Set Compose
+`NANO_STOP_GRACE` (default `45s`) longer than this interval.
+
 ### Prometheus and sparkDash
 
 Both server profiles expose `GET /metrics` (Prometheus text 0.0.4) and
-`GET /version` (JSON) at the root of the HTTP service. They use the same
-authentication as `/v1/models`. Scrapes never start inference. For Compose:
+`GET /version` (JSON) at the root of the HTTP service. Scrapes never start
+inference. For Compose with one key:
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" |
@@ -377,7 +545,7 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" 
 The `vllm:` series follow the interface used by sparkDash's OpenAI-compatible
 collector. Its backend label can therefore read `vllm`; `/version` identifies
 the actual engine as Nosia Nano. The exporter does not configure sparkDash
-or persist any samples. A collector using the server key also has inference
+or persist any samples. A collector using the single server key also has inference
 access. Keep that key in a protected credentials file. Example Prometheus
 job for a collector sharing the host network:
 
@@ -408,7 +576,15 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `vllm:request_decode_time_seconds`, `vllm:request_time_per_output_token_seconds` | First-to-last token time and its per-token average, for completed multi-token jobs. |
 | `vllm:spec_decode_num_draft_tokens_total`, `vllm:spec_decode_num_accepted_tokens_total` | MTP proposals submitted for verification and accepted draft tokens, excluding the target token. |
 | `nosia_context_tokens`, `nosia_sessions`, `nosia_kv_cache_used_tokens` | Per-session context, configured slots and logical KV positions used by active requests and retained prompts. |
+| `nosia_grammar_compile_seconds`, `nosia_grammar_mask_seconds` | Summary `_sum` and `_count` of actual compilation and mask computation, including failed attempts. Parallel durations can overlap. |
+| `nosia_grammar_cache_{hits,misses,evictions,oversized}_total` | Aggregate template cache activity. Disabled lookups do not count as misses. |
+| `nosia_cuda_upload_seconds` | Summary of host time in mask, history and bias uploads per successful sampler call with uploads. |
+| `nosia_prefix_copy_seconds` | CUDA event time for cross-session K/V, index and snapshot copies; excludes allocation and host ID copying. |
+| `nosia_prefix_snapshots_per_session`, `nosia_prefix_snapshot_bytes_per_session` | Configured bank count and combined snapshot bytes per allocated slot. |
+| `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
+| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled` | Process settings, 0 or 1. |
 | `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
+| `nosia_paged_cache_mapped_bytes`, `nosia_paged_cache_retired_sessions` | Physical cache mappings in bytes and slots withdrawn after cleanup failure. Experimental 1M build only. |
 
 Optional integration check: on an idle loopback server, set `NANO_BASE_URL`
 and `NANO_API_KEY_FILE` as below, then run
@@ -454,7 +630,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 7.3.0",
+          "name": "Nosia Nano 8.0.0",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -530,12 +706,291 @@ sessions, and verifies the exact limit and rejection of an extra token.
 Python 3 is used by the developer checks. Set `MODEL_DIR` for `check.sh`
 if your checkpoint is outside the standard cache. To run the full-model
 tests, stop the server, export `NANO_TEST_DIR` pointing to the checkpoint
-and run `cargo test --release --locked gpu_tests:: -- --ignored --test-threads=1`.
+and run `NANO_ISOLATED_GPU=1 cargo test --release --locked gpu_tests:: -- --ignored --test-threads=1`.
+
+The `scheduler::gpu_tests::constrained_ids_match_single_step` test loads
+the checkpoint and compares raw IDs at fixed seeds across single-step,
+paired, cached and mixed runs. Only run this with exclusive use of the GPU.
+For a CPU-only grammar stress test, set `TEKKEN_JSON` to `tekken.json`,
+unset `NANO_GRAMMAR_CACHE_MIB` and run `NANO_GRAMMAR_SOAK_SECONDS=60 cargo
+test --release --locked grammar_soak -- --ignored --nocapture`. This tests
+four concurrent parser clients and compares every mask with a fresh parser.
+
+The test-only MXFP4 prefill experiment uses the original grid, fixed
+dimensions with different W1 launch grids, contiguous expert intermediates
+and vectorized W2 writes. The server stays on the original grid. The
+standalone sweep compares every packed byte, scale and BF16 result. It
+rotates ten variants ten times for each length. For the full checkpoint,
+keep groups of 16 assignments and choose the variant with the largest
+minimum speedup across 2048 and 4096 rows. This choice is fixed before
+timing the full model. Use an isolated GB10 and the same 7.3.0 HTTP
+reference as `tests/performance.py`:
+
+```sh
+NANO_BENCH_GROUPS=1 target/test_grouped > grids.log
+python3 tests/grouped.py --grids grids.log > grids.json
+export NANO_GROUP_TRIAL=$(python3 -c 'import json; print(json.load(open("grids.json"))["selected"])')
+NANO_ISOLATED_GPU=1 cargo test --release --frozen --features long-context \
+  gpu_tests::gpu_grouped_prefill -- --ignored --exact --nocapture \
+  --test-threads=1 > prefill.log 2>&1
+python3 tests/grouped.py --grids grids.log --log prefill.log --reference baseline.json
+```
+
+Set `NANO_TEST_DIR` to the checkpoint directory first. The Rust test
+measures two series in opposite order: original, fused packing, grid
+alone and grid with fused packing. Each series starts with an untimed
+round and includes five timed repetitions. It checks all 262144 FP32
+logits of the first token bit for bit and eight continuation IDs against
+the original. Reading back logits and decoding are outside the timer.
+The Python report also verifies the prompt IDs and output text against
+the HTTP baseline. These engine-only runs do not qualify a server setting.
+
+The GB10 kernel trial keeps the weight formats, score precision, reduction
+order and original launch paths. In FP4 prefill it assigns a warp to each
+router row and two or four threads per 16 activation values for attention
+or FFN packing, respectively, starting at 2048 rows. Sparse attention uses
+four warps and alternates the shared value tiles. During compressed decode,
+one warp reads a BF16 weight row for all inputs (two groups of four for a
+batch of eight). Router selection uses 512 threads, including in the draft.
+
+To compare the direct engine with the pinned HTTP reference on the same
+isolated 512K test system, set `NANO_TEST_DIR`, then run:
+
+```sh
+NANO_ISOLATED_GPU=1 NANO_GB10_REFERENCE=baseline.json \
+  cargo test --release --frozen --features long-context \
+  scheduler::gpu_tests::constrained_ids_match_single_step \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+This checks the two prefill prompts and the three text prompts in six
+configurations (reference, pipeline, gb10, gb10-int4, throughput, back to reference).
+All 262144 first-token logits must match bit for bit. It also checks each
+continuation ID, the original text, proposed and accepted counts, and
+constrained outputs with and without prefix reuse. The mixed batch checks
+compare MTP acceptance for the same cache state and proposal algorithm.
+The fourth prompt requires two prefill calls on a cold cache. Without the reference
+file the test only runs the constrained and mixed batches.
+
+The standalone suffix search experiment compares the original scan with
+128 parallel blocks and a final reduction. The engine comparison is only
+available to the test binary and keeps the model, draft thresholds, prefix
+state and vocabulary unchanged. On an isolated GB10 with `NANO_TEST_DIR`
+set, run:
+
+```sh
+NANO_ISOLATED_GPU=1 cargo test --frozen --release --features long-context \
+  gpu_tests::gpu_suffix_history -- --ignored --exact --nocapture \
+  --test-threads=1 > suffix-history.log 2>&1
+python3 tests/suffix_history.py --log suffix-history.log \
+  --speed speed-baseline.json --prefix adaptive.json
+```
+
+The test reuses the 32K and 500K prompts from the two HTTP measurements.
+Each length has one cold prefill. Both modes restore that exact prefix and
+compare all 262144 logits before timing 63 decode intervals. Each series
+alternates the two modes for a warmup and five timed pairs. The first
+mode is reversed for series two. The 32K reference contains eight tokens;
+the 500K reference contains 64. Check both texts and require identical
+64-token continuations and per-step MTP counts across all runs. To check
+only the input digests, set `TEKKEN_JSON` and use the ignored test
+`gpu_tests::suffix_prompt_ids` and the analyzer's `--prompts-only` flag.
+
+For HTTP comparisons use an idle loopback server and the test environment
+above. Run `python3 tests/agents.py --mode reference --output ref.json` with
+all optimizations off, then restart with one option enabled. Use
+`--mode cache` (32 MiB), `pairs`, `parallel`, `partial`, `fast-top-k`,
+`native-expert` or `fused-prefill` and a new output file. `combined`
+enables these options together except for parallel masks. `kernels` sets
+only `NANO_GB10_KERNELS=1`. `gb10` adds that switch to `combined`.
+Use `shared-int4` for `NANO_SHARED_INT4=1` alone and `gb10-int4` on top
+of `gb10`. The switch applies to the shared 3072 → 4096 → 3072 path.
+At 3–5 rows each 32-term integer dot is split in half and added before
+scaling. At 6–8 rows it uses a single accumulation chain. The main and
+draft classifiers, attention, dense layers, routed experts, and batches
+of one or two use their existing paths. `cuda/test_shared_int4.cu`
+checks both projections through the activation and Q8 quantization.
+Use `sparse-draft` separately with just `NANO_CONSTRAINED_MTP=1` and
+`NANO_SPARSE_DRAFT=1`. Compare this mode against `pairs` to isolate the
+effect of the smaller proposal vocabulary.
+
+`pipeline` enables only `NANO_GB10_PIPELINE=1`. For unpruned sparse prompt
+blocks ending at or below 32768 keys, it retains the scores in registers
+for three radix passes. Blocks of eight rows or fewer keep the decode path.
+Sparse query staging is limited to blocks ending at or below 4096 keys.
+The compressed decoder combines the optional squared ReLU, two MXFP8 groups
+and one Q8 scale in the same kernel. The ordinary drafter searches long
+prefixes with 128 blocks and a final reduction. Short dense graphs retain
+the original search. The target vocabulary and all sampling rules are unchanged.
+
+`throughput` adds `pipeline` to `gb10-int4`. `throughput-sparse` also sets
+`NANO_SPARSE_DRAFT=1`. Compare the two against the same 7.3.0 receipt, and
+compare the sparse proposal counters separately on the strict schema, named
+tool and concurrent streams. All switches default to off.
+
+`fusion` sets only `NANO_GB10_FUSION=1`. `throughput-fused` and
+`throughput-fused-sparse` add this switch to `throughput` and
+`throughput-sparse`, respectively. On FP4 prompt blocks of at least
+256 rows, the mixer feeds NVFP4 directly and the ten routed expert
+outputs are combined and normalized in one kernel. Blocks of at least
+1024 rows also group the routes in parallel on the original 16-row grid.
+The compressed decoder reads both residuals before a paired mixer and
+uses the same order of expert products and BF16 roundings as the reference.
+The drafter also uses the fused latent normalization.
+
+`projections` enables `NANO_GB10_PROJECTIONS=1` alone. The flag defaults to
+off. `throughput-projected` and `throughput-projected-sparse` add it to
+`throughput-fused` and `throughput-fused-sparse`. Check
+`nosia_gb10_projections_enabled` on the authenticated metrics endpoint.
+The compressed decoder uses the [grouped mixer](tests/mixer_decode.md)
+when all four INT4 projections are enabled. It keeps the original bucket
+selection and [rescores the candidates](tests/head_projection.md) in
+groups of four at width one and two at widths two through five. At larger
+widths it uses the original head. The partial winners reuse the sampling
+buffer before the next draw. Prompt projections and the Q8 path are unchanged.
+The isolated kernel timings cover individual operations. Measure generation
+and HTTP throughput separately.
+
+`first-pair` sets only `NANO_GB10_FIRST_PAIR=1`. `throughput-joined` and
+`throughput-joined-sparse` add it to the corresponding projected builds.
+When a cold prompt contains an even number of complete 2048-token windows,
+the server runs the first 4096 tokens together. This saves one pass over
+the routed expert weights. Attention stays dense for the first 2048 tokens
+and uses causal DSA selection for the next 2048. The original prefix plan
+is retained: at an interior checkpoint, save the recurrent state, the
+three raw convolution taps and the last normalized hidden row. A partial
+tail, resumed prefix or prompt log-probability request keeps its original
+execution path. The scheduler also retains the first 2048-token boundary
+when another request is already active or pending. A client arriving after
+the block starts still waits for the entire block. On the [512K test
+server](BENCHMARK.md#74-gb10-results), grouping saved about 13% of HTTP
+time for a single cold 4K prompt. A 46-token code prompt arriving during
+that block took about 347 ms longer. Leave grouping off when concurrent
+latency takes priority.
+
+`decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
+`throughput-attention` and `throughput-attention-sparse` add it to the
+corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
+measure the scorer and mixer together. The new path uses the original
+FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
+It reuses the same dense and mixed graph sets, with live positions read
+on the GPU. Prompt attention and DSA selection are unchanged.
+The [GB10 results](BENCHMARK.md#74-gb10-results) use the 512K test server.
+For the paged build, [the boundary check](BENCHMARK.md#80-experimental-context)
+compares both attention paths after remapping the last cache pages. It
+uses synthetic inputs and requires no model weights.
+
+`check.sh` compares W1 bytes, W2 outputs, intermediate BF16 values,
+NVFP4 scales and replayed CUDA graphs. For isolated kernel timing use
+`NANO_BENCH_GATE=1`, `NANO_BENCH_ROUTE_TILES=1` or `NANO_BENCH_LATENT=1`
+with the matching `test_gate_packing`, `test_route_tiles` or `test_latent`
+executable. Pass each log to `python3 tests/<name>.py --log FILE`, omitting
+the `test_` prefix. Run the server trials separately.
+
+Run `python3 tests/agents.py --compare ref.json candidate.json` to check
+SSE output and token counts. First content time starts before the HTTP
+request and ignores empty role frames. Scheduler TTFT starts at enqueue.
+For cold prefill at 4K and 32K and seeded decode, code, prose and strict
+JSON, use `python3 tests/performance.py --help`. Run the same script
+against 7.3.0 and each candidate. It checks the observed switches,
+speculative activity, usage and output hashes for two sets of five trials.
+Require at least 3% higher median throughput on each target and at most
+2% regression elsewhere in each set before changing a default.
+For the 500K test, run `python3 tests/prefix_bench.py --policy last-only
+--output last.json` with `NANO_PREFIX_POLICY=last`, then `--policy adaptive
+--output adaptive.json` on the default 512K server. Compare via
+`python3 tests/prefix_bench.py --compare last.json adaptive.json`. This
+test performs several long cold prefills. Use `--gpu-pid` to select the
+host inference PID if other processes also have GPU allocations.
 Maintainers can run `./scripts/package.sh` from a clean Git checkout with
 Rust documentation, GNU tar, gzip and binutils installed. It creates both
 archives and a checksum list in `dist/`.
 
+### Agent tasks
+
+Run `python3 tests/agent_tasks.py --self-test` offline with Python 3.11+.
+For a live evaluation set `NANO_BASE_URL` to an isolated loopback `/v1`
+endpoint and `NANO_API_KEY_FILE` to the key file. Use a new result path:
+
+```sh
+python3 tests/agent_tasks.py --live --repeats 5 --output agent-tasks.json
+python3 tests/agent_tasks.py --validate agent-tasks.json --verify-payloads
+```
+
+Each repeat runs lookup, invoice and truncation recovery in sequence on
+both Chat and Responses, with greedy decoding and fresh synthetic data.
+Tools return local fixture data only after a complete call matches the
+expected name and arguments. Recovery retries the same prompt with a
+larger output budget and checks the truncated prefix. The final JSON
+must have the expected fields, types and values.
+
+Reports include synthetic challenges, expected answers, local tool results,
+response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
+nonempty argument or answer delta. Missing usage suppresses throughput.
+The client exits 1 if any task fails. Keep failed runs for analysis.
+`--validate` accepts only successful reports. It checks all six groups,
+reconstructs the expected answers from the synthetic tool results and
+recalculates token counts and timing summaries offline. The client discards
+raw model payloads. The reader reports how many lengths and SHA-256 digests
+match the expected JSON (compact, Python's default, or two/four-space
+indentation, either field order). Truncated calls must match the corresponding
+retry prefix. `--verify-payloads` requires all these matches; other legal
+whitespace or escapes may be unverifiable. Retain an independent checksum
+of the original report to detect changes to the report itself.
+
+To check the HTTP protocol locally, set `TEKKEN_JSON` to the checkpoint's
+`tekken.json` and run the following command. Append `,long-context` or
+`,paged-context` to the feature list for the other builds.
+
+```sh
+cargo test --frozen --features sdk-tests server::sdk_tests::agent_protocol_loopback \
+    -- --ignored --exact --nocapture --test-threads=1
+```
+
+This uses a temporary key, a real loopback server and scripted tokens. It
+exercises agent tasks, endurance streams and authenticated metrics. Model
+accuracy, throughput and 24-hour stability require separate live runs.
+
+### Four-client endurance
+
+Reserve an isolated GB10 and a loopback server with at least four sessions,
+adaptive prefix checkpoints and sufficient quota. Set `NANO_BASE_URL`,
+`NANO_API_KEY_FILE` and, for separate metrics access, `NANO_METRICS_KEY_FILE`.
+Supply the host PID of the inference process as `GPU_PID` and choose a new
+output directory for every run. Only `--duration` starts traffic.
+
+```sh
+python3 tests/endurance.py --self-test
+python3 tests/endurance.py --duration 120 --smoke --gpu-pid "$GPU_PID" --output short-run
+python3 tests/endurance.py --duration 86400 --gpu-pid "$GPU_PID" --output full-run
+python3 tests/endurance.py --validate full-run
+```
+
+Four clients generate code, prose, tool calls and strict JSON. The prose
+client also submits cold, repeated and edited long prompts. The full run
+reserves 14 min 24 s beyond the first day for gaps between requests, then
+drains outstanding work. Validation requires 24 h of simultaneous requests
+in flight, measured from the intersection of the four clients' intervals.
+It checks prompt reuse and reconciles intermediate and final server counters.
+The client also checks SSE response identity, terminal usage, the end of
+each stream, MTP acceptance bounds and equal output for a cold prompt
+and its exact replay.
+
+Keep `raw.jsonl` and `report.json` together. The report includes latency
+and first-content percentiles, aggregate throughput, MTP acceptance, peak
+and change in process memory, and measured board joules per generated token.
+Power is device-wide. A full run refuses other GPU processes, and missing
+power or memory samples prevent qualification. `--smoke` can exercise the
+collector on a shared board with an explicit `--gpu-pid`; in that case
+the energy estimate is omitted.
+
 ## Performance and licensing
+
+The [SparkModelBench instructions](tests/sparkmodelbench.md) cover the
+seven benchmark lanes, the pinned runner and offline receipt validation.
+Use a new directory per run. Only `--live` contacts a server and runs the
+upstream benchmark, which executes model-generated programs in containers.
+The offline self-test uses synthetic data.
 
 With `temperature: 0.7`, `top_k: 40` and `top_p: 0.9`, the 7.2.2 Docker 512K
 server decoded **67.18 tokens/s** for one stream and **96.98 tokens/s**

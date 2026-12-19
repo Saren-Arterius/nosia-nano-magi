@@ -102,6 +102,7 @@ unsafe extern "C" {
         native_expert: bool,
         gb10_kernels: bool,
         shared_int4: bool,
+        gb10_pipeline: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -111,6 +112,7 @@ unsafe extern "C" {
         native_expert: bool,
         gb10_kernels: bool,
         shared_int4: bool,
+        gb10_pipeline: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
@@ -309,22 +311,16 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_trials(
-        &mut self,
-        fast_top_k: bool,
-        fused_prefill: bool,
-        native_expert: bool,
-        gb10_kernels: bool,
-        shared_int4: bool,
-    ) -> Result<()> {
+    pub(crate) fn set_trials(&mut self, settings: crate::Tuning) -> Result<()> {
         unsafe {
             check(nc_trials(
                 self.0,
-                fast_top_k,
-                fused_prefill,
-                native_expert,
-                gb10_kernels,
-                shared_int4,
+                settings.fast_top_k,
+                settings.fused_prefill,
+                settings.native_expert,
+                settings.gb10_kernels,
+                settings.shared_int4,
+                settings.gb10_pipeline,
             ))
         }
     }
@@ -436,6 +432,7 @@ impl Engine {
                 crate::tuning().native_expert,
                 crate::tuning().gb10_kernels,
                 crate::tuning().shared_int4,
+                crate::tuning().gb10_pipeline,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

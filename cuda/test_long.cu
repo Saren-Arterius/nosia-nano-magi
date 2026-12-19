@@ -72,6 +72,19 @@ int main() {
     assert(g.status == CUBLAS_STATUS_SUCCESS);
     assert(!memcmp(ref, p->input, bytes));
     puts("Sparse attention: 65 rows identical with double buffering");
+    static_assert(!stage_queries(false, 4096));
+    static_assert(stage_queries(true, 4096));
+    static_assert(!stage_queries(true, 4097));
+    static_assert(!stage_queries(true, WINDOW));
+    for (bool pv : {false, true}) {
+        assert(cudaMemset(p->input, 0xff, bytes) == cudaSuccess);
+        assert(cudaMemset(p->rows.mixed, 0xff, 4096 * n * sizeof(float)) == cudaSuccess);
+        fast_attend(g, compact, indices, pv, true);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(g.status == CUBLAS_STATUS_SUCCESS);
+        assert(!memcmp(ref, p->input, bytes));
+    }
+    puts("Sparse attention: staged queries exact on both PV paths");
     cudaFree(ref);
     cudaFree(compact);
     auto logit = allocate<float>(n * VOCAB);

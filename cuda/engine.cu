@@ -3,6 +3,7 @@
 #include "sparse_draft.cuh"
 #include "prefill.cuh"
 #include "q8.cuh"
+#include "fused_q8.cuh"
 #include "low.cuh"
 #include "shared_int4.cuh"
 #include "head.cuh"
@@ -297,6 +298,7 @@ struct Engine {
     bool native_expert = false;
     bool gb10_kernels = false;
     bool shared_int4 = false;
+    bool pipeline = false;
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -436,9 +438,26 @@ struct Engine {
         argmax<true><<<dim3(1, Batch), 256>>>(s);
     }
 
-    template <int Batch = 1>
-    void compressed_mv(Packed matrix, const float *x, float *y, int rows, int width) {
-        quant_q8(x, s->input, s->scales, width * Batch, cudaStreamPerThread);
+    // The compressed down projections consume only the packed representation.
+    // Keep both original MXFP8 groups and the single FP32 scale per 64 values.
+    template <bool Activate> void mx_input(float *x, int size) {
+        if (pipeline)
+            fused_q8::launch<Activate>(Activate ? 3 : 1, x, s->input, s->scales, size);
+        else {
+            if constexpr (Activate)
+                relu2<false><<<size / 256, 256>>>(x);
+            dynamic_mx<<<size / 128, 128>>>(x);
+            quant_q8(x, s->input, s->scales, size, cudaStreamPerThread);
+        }
+    }
+
+    template <int Batch = 1, bool MX = false, bool Activate = false>
+    void compressed_mv(Packed matrix, float *x, float *y, int rows, int width) {
+        static_assert(!Activate || MX);
+        if constexpr (MX)
+            mx_input<Activate>(x, width * Batch);
+        else
+            quant_q8(x, s->input, s->scales, width * Batch, cudaStreamPerThread);
         gemv_q8<false, Batch>(matrix.data, matrix.peaks, s->input, s->scales, y, rows, width,
                               cudaStreamPerThread);
     }
@@ -479,7 +498,7 @@ struct Engine {
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
         select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position, index,
-                   lanes, slot);
+                   lanes, slot, pipeline && Capacity == CHUNK);
     }
 
     cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
@@ -506,8 +525,8 @@ struct Engine {
         Gemm gemm{handle, prompt, n};
         join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
                                    r->ff);
-        dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
         if constexpr (Capacity == CHUNK) {
+            dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
             gemm.input(r->ff, 2 * D);
             gemm.project(weight(top[6]), nullptr, D, 2 * D);
             index_rows(gemm, r, prompt->result, w, 8, index, query);
@@ -515,7 +534,7 @@ struct Engine {
             gemm.project(weight(w[5]), r->k, 256, D);
             gemm.project(weight(w[6]), r->v, 256, D);
         } else {
-            compressed_mv<Batch>(fusion, r->ff, r->streams, D, 2 * D);
+            compressed_mv<Batch, true>(fusion, r->ff, r->streams, D, 2 * D);
             index_rows(gemm, r, r->streams, w, 8, index, query, lanes);
             norm<D, true><<<n, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
             matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
@@ -577,18 +596,14 @@ struct Engine {
         compressed_mv(packed[72][4], r->x, r->q, 4096, D);
         decode_attention(r->q, cache + kv_offset(8, capacity), r->mixed, prompt->scores, 1, 0, index,
                          dsa->selected);
-        dynamic_mx<<<4096 / 128, 128>>>(r->mixed);
-        compressed_mv(packed[72][7], r->mixed, r->update, D, 4096);
+        compressed_mv<1, true>(packed[72][7], r->mixed, r->update, D, 4096);
 
         auto *w = layer[73].w;
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
         add_residual<<<D / 256, 256>>>(r->streams, r->update);
         norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
-        dynamic_mx<<<D / 128, 128>>>(r->x);
-        compressed_mv(packed[73][4], r->x, r->ff, 4096, D);
-        relu2<false><<<16, 256>>>(r->ff);
-        dynamic_mx<<<4096 / 128, 128>>>(r->ff);
-        compressed_mv(packed[73][5], r->ff, r->update, D, 4096);
+        compressed_mv<1, true>(packed[73][4], r->x, r->ff, 4096, D);
+        compressed_mv<1, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<1>(w, r, &s->errors.draft, gb10_kernels);
         expert_pair(w, r->route, r->latent, r->intermediate, r->bank, 1, true);
         combine<<<3, 256>>>(r->bank, r->route, r->latent);
@@ -709,7 +724,17 @@ struct Engine {
             const auto *w = l.w;
             const float *src = nullptr;
             int width = 0;
-            auto input = [&](float *x, int k, bool mx = false) {
+            auto input = [&](float *x, int k, bool mx = false, bool activate = false) {
+                if (!block && compressed && mx && packed[i][l.kind == '*' ? 7 : 5].data) {
+                    width = k;
+                    if (activate)
+                        mx_input<true>(x, Batch * k);
+                    else
+                        mx_input<false>(x, Batch * k);
+                    return;
+                }
+                if (activate)
+                    relu2<false><<<n * k / 256, 256>>>(x);
                 if (mx)
                     dynamic_mx<<<n * k / 128, 128>>>(x);
                 src = x;
@@ -839,7 +864,8 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     if (position)
-                        fast_attend(gemm, kv, dsa->selected, gb10_kernels);
+                        fast_attend(gemm, kv, dsa->selected, gb10_kernels,
+                                    stage_queries(pipeline, position + n));
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
@@ -873,8 +899,7 @@ struct Engine {
                     project(5, r->update, D);
                 } else {
                     project(4, r->ff, hidden);
-                    relu2<false><<<n * hidden / 256, 256>>>(r->ff);
-                    input(r->ff, hidden, true);
+                    input(r->ff, hidden, true, true);
                     project(5, r->update, D);
                 }
                 if (l.kind == 'E') {
@@ -938,7 +963,7 @@ extern "C" size_t nc_snapshot_bytes() { return sizeof(Snapshot); }
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
-                               bool gb10_kernels, bool shared_int4) {
+                               bool gb10_kernels, bool shared_int4, bool pipeline) {
     if (context != CONTEXT || !reserved || reserved > SLOTS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
@@ -956,6 +981,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->native_expert = native_expert;
     e->gb10_kernels = gb10_kernels;
     e->shared_int4 = shared_int4;
+    e->pipeline = e->parallel_suffix = pipeline;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1121,18 +1147,20 @@ extern "C" const char *nc_prefill_logits(Engine *e, uint32_t *out, size_t count)
 // Offline comparison only, between complete, cold sets of requests.
 extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
-                                 bool gb10_kernels, bool shared_int4) {
+                                 bool gb10_kernels, bool shared_int4, bool pipeline) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
     e->fast_top_k = fast_top_k;
     e->fused_prefill = fused_prefill;
     if (e->native_expert != native_expert || e->gb10_kernels != gb10_kernels ||
-        e->shared_int4 != shared_int4) {
+        e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
+        e->parallel_suffix != pipeline) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
         e->shared_int4 = shared_int4;
+        e->pipeline = e->parallel_suffix = pipeline;
         return nc_configure(e, e->variant);
     }
     return nullptr;

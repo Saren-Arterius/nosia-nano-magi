@@ -975,7 +975,7 @@ mod gpu_tests {
         for n in [1, 2, 4].into_iter().filter(|&n| n <= width) {
             for temp in [0., 0.7] {
                 let mut s = Scheduler::new(width);
-                engine.set_trials(false, false, false, false, false)?;
+                engine.set_trials(Default::default())?;
                 let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
                 if n == width && temp > 0. {
                     for (fast, fused, native) in [
@@ -984,7 +984,12 @@ mod gpu_tests {
                         (false, false, true),
                         (true, true, true),
                     ] {
-                        engine.set_trials(fast, fused, native, false, false)?;
+                        engine.set_trials(crate::Tuning {
+                            fast_top_k: fast,
+                            fused_prefill: fused,
+                            native_expert: native,
+                            ..Default::default()
+                        })?;
                         let (ids, _, _) = run_cases(
                             &mut Scheduler::new(width),
                             &mut engine,
@@ -998,7 +1003,7 @@ mod gpu_tests {
                             "ordinary top-k={fast}, fused prefill={fused}, native expert={native}"
                         );
                     }
-                    engine.set_trials(false, false, false, false, false)?;
+                    engine.set_trials(Default::default())?;
                     // The preceding runs replaced the physical prefix banks.
                     s = Scheduler::new(width);
                     assert_eq!(
@@ -1032,45 +1037,64 @@ mod gpu_tests {
                 let mut sparse = Scheduler::new(width);
                 sparse.tuning.pairs = true;
                 sparse.tuning.sparse_draft = true;
+                let mut sparse_counts = [None; 2];
                 for hit in [false, true] {
                     let (ids, draft, kept) =
                         run_cases(&mut sparse, &mut engine, &tok, n, temp, hit)?;
                     assert_eq!(ids, reference, "sparse width {n} T={temp} cached={hit}");
                     assert!(draft > 0 && kept <= draft);
+                    sparse_counts[usize::from(hit)] = Some((draft, kept));
                     if n == 4 {
                         assert!(sparse.mixed_pair);
                     }
                     eprintln!("sparse width {n}, T={temp}, cached={hit}: {kept}/{draft} accepted");
                 }
                 sparse_corrected |= sparse.continued_correction;
-                // Compare shared INT4 alone and on top of the GB10 setting.
                 // Compare proposal counts only within the same cache state:
                 // the fourth cold prompt spans two prefill calls.
                 let mut control = [None; 2];
-                for (combined, tiles) in [(false, true), (true, false), (true, true)] {
-                    engine.set_trials(combined, combined, combined, combined, tiles)?;
-                    engine.set_partial(combined);
+                for (name, shared_int4, gb10_pipeline, sparse_draft) in [
+                    ("gb10", false, false, false),
+                    ("gb10-int4", true, false, false),
+                    ("throughput", true, true, false),
+                    ("throughput-sparse", true, true, true),
+                ] {
+                    engine.set_trials(crate::Tuning {
+                        fast_top_k: true,
+                        fused_prefill: true,
+                        native_expert: true,
+                        gb10_kernels: true,
+                        shared_int4,
+                        gb10_pipeline,
+                        ..Default::default()
+                    })?;
+                    engine.set_partial(true);
                     let mut trial = Scheduler::new(width);
-                    trial.tuning.pairs = combined;
-                    let tokenizer = if combined { &cached } else { &tok };
+                    trial.tuning.pairs = true;
+                    trial.tuning.sparse_draft = sparse_draft;
                     for hit in [false, true] {
                         let (ids, draft, good) =
-                            run_cases(&mut trial, &mut engine, tokenizer, n, temp, hit)?;
-                        assert_eq!(
-                            ids, reference,
-                            "batch {n} T={temp} combined={combined} tiles={tiles} cached={hit}"
-                        );
-                        if combined {
-                            assert!(draft > 0);
-                            if tiles {
-                                assert_eq!(control[usize::from(hit)], Some((draft, good)));
-                                eprintln!(
-                                    "gb10-int4 width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
-                                );
+                            run_cases(&mut trial, &mut engine, &cached, n, temp, hit)?;
+                        assert_eq!(ids, reference, "{name} width {n} T={temp} cached={hit}");
+                        assert!(draft > 0 && good <= draft);
+                        let at = usize::from(hit);
+                        if !shared_int4 {
+                            control[at] = Some((draft, good));
+                        } else {
+                            let expected = if sparse_draft {
+                                sparse_counts[at]
                             } else {
-                                control[usize::from(hit)] = Some((draft, good));
-                            }
+                                control[at]
+                            };
+                            assert_eq!(
+                                expected,
+                                Some((draft, good)),
+                                "{name} width {n} T={temp} cached={hit}"
+                            );
                         }
+                        eprintln!(
+                            "{name} width {n}, T={temp}, cached={hit}: {good}/{draft} accepted"
+                        );
                     }
                 }
                 engine.set_partial(false);

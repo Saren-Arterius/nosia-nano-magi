@@ -365,6 +365,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
 | `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
 | `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
+| `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
 
@@ -641,11 +642,13 @@ NANO_ISOLATED_GPU=1 NANO_GB10_REFERENCE=baseline.json \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
-This checks the two prefill prompts and the three text prompts in five
-configurations (reference, shared-int4, gb10, gb10-int4, back to reference).
+This checks the two prefill prompts and the three text prompts in six
+configurations (reference, pipeline, gb10, gb10-int4, throughput, back to reference).
 All 262144 first-token logits must match bit for bit. It also checks each
 continuation ID, the original text, proposed and accepted counts, and
-constrained outputs with and without prefix reuse. Without the reference
+constrained outputs with and without prefix reuse. The mixed batch checks
+compare MTP acceptance for the same cache state and proposal algorithm.
+The fourth prompt requires two prefill calls on a cold cache. Without the reference
 file the test only runs the constrained and mixed batches.
 
 The standalone suffix search experiment compares the original scan with
@@ -689,6 +692,21 @@ checks both projections through the activation and Q8 quantization.
 Use `sparse-draft` separately with just `NANO_CONSTRAINED_MTP=1` and
 `NANO_SPARSE_DRAFT=1`. Compare this mode against `pairs` to isolate the
 effect of the smaller proposal vocabulary.
+
+`pipeline` enables only `NANO_GB10_PIPELINE=1`. For unpruned sparse prompt
+blocks ending at or below 32768 keys, it retains the scores in registers
+for three radix passes. Blocks of eight rows or fewer keep the decode path.
+Sparse query staging is limited to blocks ending at or below 4096 keys.
+The compressed decoder combines the optional squared ReLU, two MXFP8 groups
+and one Q8 scale in the same kernel. The ordinary drafter searches long
+prefixes with 128 blocks and a final reduction. Short dense graphs retain
+the original search. The target vocabulary and all sampling rules are unchanged.
+
+`throughput` adds `pipeline` to `gb10-int4`. `throughput-sparse` also sets
+`NANO_SPARSE_DRAFT=1`. Compare the two against the same 7.3.0 receipt, and
+compare the sparse proposal counters separately on the strict schema, named
+tool and concurrent streams. All switches default to off.
+
 Run `python3 tests/agents.py --compare ref.json candidate.json` to check
 SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.

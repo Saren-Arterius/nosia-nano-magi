@@ -204,13 +204,14 @@ def summary(runs):
 
 
 def compare(reference, candidate):
-    assert (reference["mode"] == "reference" and candidate["mode"] != "reference") or (
-        reference["mode"] == "pairs" and candidate["mode"] == "sparse-draft"
-    )
+    assert (reference["mode"] == "reference" and candidate["mode"] in VARIANTS) or (
+        reference["mode"],
+        candidate["mode"],
+    ) in {("pairs", "sparse-draft"), ("throughput", "throughput-sparse")}
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
     for name, base in reference["cases"].items():
-        if candidate["mode"] == "sparse-draft":
+        if VARIANTS[candidate["mode"]].get("nosia_sparse_draft_enabled"):
             metrics = candidate["metrics"][name]
             assert type(metrics["sparse_proposed"]) is int
             assert 0 < metrics["sparse_proposed"] <= metrics["proposed"]
@@ -230,10 +231,24 @@ def compare(reference, candidate):
 def self_test():
     from performance import REQUIRED
 
-    for mode in ("kernels", "gb10", "combined", "shared-int4", "gb10-int4"):
+    for mode in (
+        "kernels",
+        "gb10",
+        "combined",
+        "shared-int4",
+        "gb10-int4",
+        "pipeline",
+        "throughput",
+        "throughput-sparse",
+    ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
-        for flag in ("nosia_gb10_kernels_enabled", "nosia_shared_int4_enabled"):
+        for flag in (
+            "nosia_gb10_kernels_enabled",
+            "nosia_shared_int4_enabled",
+            "nosia_gb10_pipeline_enabled",
+            "nosia_sparse_draft_enabled",
+        ):
             for value in (1 - trial.get(flag, 0), 0.5):
                 try:
                     check_settings(mode, {**trial, flag: value})
@@ -277,6 +292,21 @@ def self_test():
         "metrics": {"schema": {"sparse_proposed": 5, "proposed": 6}},
     }
     compare(pairs, sparse)
+    fast = {**base, "mode": "throughput"}
+    short = {**sparse, "mode": "throughput-sparse"}
+    compare(fast, short)
+    for wrong in (False, 0, 7):
+        try:
+            compare(
+                fast,
+                {
+                    **short,
+                    "metrics": {"schema": {"sparse_proposed": wrong, "proposed": 6}},
+                },
+            )
+        except AssertionError:
+            continue
+        raise AssertionError("incorrect throughput metrics accepted")
     for bad in (
         candidate,
         {**sparse, "metrics": {"schema": {"sparse_proposed": 0, "proposed": 6}}},

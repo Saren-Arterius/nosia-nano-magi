@@ -142,6 +142,15 @@ struct Test {
         check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
         select_dsa(q, k, w, out, scratch, n, start, nullptr);
         verify(n, start);
+        std::vector<int> control(result.begin(), result.begin() + n * WINDOW);
+        check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
+        select_dsa(q, k, w, out, scratch, n, start, nullptr, nullptr, 0, true);
+        check(cudaGetLastError());
+        check(cudaMemcpy(result.data(), out, n * WINDOW * sizeof(int), cudaMemcpyDeviceToHost));
+        if (!std::equal(control.begin(), control.end(), result.begin())) {
+            fprintf(stderr, "DSA cached threshold mismatch n=%d start=%d\n", n, start);
+            std::exit(1);
+        }
     }
 
     cudaGraphExec_t capture(int n) {
@@ -274,6 +283,12 @@ int main(int argc, char **argv) {
         t.prefill(1, 2048);
         t.prefill(33, 4096);
         t.prefill(513, 8192);
+        for (int end : {2048, 4096, 8192, 16384, 32768}) {
+            t.prefill(9, end - 9);
+            t.prefill(17, end - 8);
+            t.prefill(529, end - 512);
+        }
+        puts("DSA prefill: exact at threshold boundaries and fallback");
         for (int n = 1; n <= 8; n++)
             t.decode(n, {2044, 2047, 2048, 8193, 4095});
         t.decode(8, {CONTEXT - 8, 2048});

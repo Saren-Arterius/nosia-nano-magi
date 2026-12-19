@@ -186,6 +186,9 @@ VARIANTS["sparse-draft"] = {
     **VARIANTS["pairs"],
     "nosia_sparse_draft_enabled": 1,
 }
+VARIANTS["pipeline"] = {"nosia_gb10_pipeline_enabled": 1}
+VARIANTS["throughput"] = {**VARIANTS["gb10-int4"], **VARIANTS["pipeline"]}
+VARIANTS["throughput-sparse"] = {**VARIANTS["throughput"], **VARIANTS["sparse-draft"]}
 
 
 def verify_switches(version, switches, variant):
@@ -580,7 +583,10 @@ def validate(report, salts):
                 type(sparse) is int
                 and 0 <= sparse <= metrics["proposed"]
                 and (sparse > 0)
-                == (name == "schema" and report["variant"] == "sparse-draft"),
+                == (
+                    name == "schema"
+                    and bool(report["switches"].get("nosia_sparse_draft_enabled"))
+                ),
                 f"{name}: inconsistent sparse proposal count",
             )
             require(
@@ -925,6 +931,25 @@ def self_test():
     for batch in [sparse["warmup"], *sparse["series"][0], *sparse["series"][1]]:
         batch["schema"]["sparse_proposed"] = 24
     test.assertEqual(compare(ref, sparse, variant="sparse-draft")["verdict"], "pass")
+    for mode, control in (
+        ("pipeline", new),
+        ("throughput", declared),
+        ("throughput-sparse", sparse),
+    ):
+        trial = deepcopy(control)
+        trial["variant"] = mode
+        if mode != "pipeline":
+            trial["switches"].update(VARIANTS["gb10-int4"])
+        trial["switches"]["nosia_gb10_pipeline_enabled"] = 1
+        test.assertEqual(compare(ref, trial, variant=mode)["verdict"], "pass")
+        for flag, value in trial["switches"].items():
+            if value:
+                off = dict(trial, switches={**trial["switches"], flag: 0})
+                with test.assertRaises(ValueError):
+                    compare(ref, off, variant=mode)
+        trial["warmup"]["schema"]["sparse_proposed"] = int(mode != "throughput-sparse")
+        with test.assertRaisesRegex(ValueError, "sparse"):
+            compare(ref, trial, variant=mode)
     for count in (False, 0, 26, 1.0):
         bad = deepcopy(sparse)
         bad["series"][1][4]["schema"]["sparse_proposed"] = count

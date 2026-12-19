@@ -1,4 +1,5 @@
 #include "shared_int4.cuh"
+#include "fused_q8.cuh"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -56,10 +57,10 @@ struct Test {
         static_assert(!low::shared_mode<Batch>(true, 'E', 4, D, H));
         static_assert(!low::shared_mode<Batch>(true, 'E', 5, H, D));
         auto stream = cudaStreamPerThread;
-        cudaGraphExec_t exec[2];
+        cudaGraphExec_t exec[3];
         auto *mid = out + 4;
         auto *result = mid + Batch * H;
-        for (int mode = 0; mode < 2; ++mode) {
+        for (int mode = 0; mode < 3; ++mode) {
             cudaGraph_t graph;
             assert(!cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             quant_q8(x, q, scales, Batch * D, stream);
@@ -67,9 +68,13 @@ struct Test {
                 low::decode<Batch>(true, 'E', 4, up, q, scales, mid, H, D);
             else
                 low::gemv<false, Batch>(up, q, scales, mid, H, D);
-            relu2<false><<<Batch * H / 256, 256>>>(mid);
-            dynamic_mx<<<Batch * H / 128, 128>>>(mid);
-            quant_q8(mid, q, scales, Batch * H, stream);
+            if (mode == 2)
+                fused_q8::launch<true>(3, mid, q, scales, Batch * H);
+            else {
+                relu2<false><<<Batch * H / 256, 256>>>(mid);
+                dynamic_mx<<<Batch * H / 128, 128>>>(mid);
+                quant_q8(mid, q, scales, Batch * H, stream);
+            }
             if (mode)
                 low::decode<Batch>(true, 'E', 5, down, q, scales, result, D, H);
             else
@@ -84,7 +89,7 @@ struct Test {
             init<<<2048, 256>>>(up, down, x, seed);
             assert(!cudaGetLastError());
             std::vector<float> control, got(count + 8);
-            for (int mode = 0; mode < 2; ++mode) {
+            for (int mode = 0; mode < 3; ++mode) {
                 unsigned sentinel = mode ? 0xfafafafa : 0xffffffff;
                 assert(!cudaMemset(out, mode ? 0xfa : 0xff, (count + 8) * sizeof(float)));
                 assert(!cudaGraphLaunch(exec[mode], stream));
@@ -96,7 +101,12 @@ struct Test {
                 }
                 for (int i = 4; i < count + 4; ++i)
                     assert(std::isfinite(got[i]));
-                if (mode) {
+                if (mode == 2) {
+                    // The fused variant only materializes the quantized intermediate.
+                    assert(!memcmp(control.data() + 4 + Batch * H, got.data() + 4 + Batch * H,
+                                   Batch * D * sizeof(float)));
+                    checked += Batch * D;
+                } else if (mode) {
                     assert(!memcmp(control.data() + 4, got.data() + 4, count * sizeof(float)));
                     checked += count;
                 } else
@@ -124,7 +134,7 @@ struct Test {
 int main() {
     Test t;
     t.test<1>();
-    assert(t.checked == 3 * 36 * (H + D));
+    assert(t.checked == 3 * 36 * (H + 2 * D));
     printf("Shared INT4: %d values exact through activation, MX rounding and Q8, graph replay OK\n",
            t.checked);
 }

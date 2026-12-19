@@ -68,4 +68,6 @@ erronés. Le cache des requêtes texte garde ses règles existantes.
   courant, le port, la clé, les archives et les réglages de l’autre machine.
   Si la qualification complète nécessite de libérer le GPU, prévoir une
   fenêtre autorisée sans client ni benchmark, avec restauration de la V9.
-  Le déploiement, la fusion dans `main` et la publication sont hors périmètre.
+  Après validation, basculer le service 512K sur la nouvelle image, vérifier
+  les deux adresses et OpenCode, et conserver la V9 en repli. Aucun changement
+  de `main` ni publication distante.

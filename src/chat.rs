@@ -218,6 +218,20 @@ impl Chat {
         self.messages.is_some()
     }
 
+    pub fn contains_text(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        self.messages.iter().flatten().any(|msg| match &msg.content {
+            Value::String(s) => s.contains(needle),
+            Value::Array(chunks) => chunks
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .any(|t| t.contains(needle)),
+            _ => false,
+        })
+    }
+
     pub fn has_tool_options(&self) -> bool {
         self.tools.is_some() || self.tool_choice.is_some() || self.parallel_tool_calls.is_some()
     }

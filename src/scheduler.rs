@@ -65,6 +65,7 @@ pub struct Prompt {
     pub cache_salt: Option<Arc<str>>,
     // Supplied only by the authenticated queue, never by the request body.
     pub client: Option<String>,
+    pub pinned: bool,
 }
 
 impl Prompt {
@@ -756,6 +757,7 @@ struct Choice {
 
 struct Scheduler {
     tuning: crate::Tuning,
+    pin_reserved: bool,
     #[cfg(test)]
     mixed_pair: bool,
     #[cfg(test)]
@@ -783,9 +785,14 @@ impl Default for Scheduler {
 
 impl Scheduler {
     fn new(sessions: usize) -> Self {
+        Self::new_with_pin(sessions, sessions >= 2 && crate::pin_prompt().is_some())
+    }
+
+    fn new_with_pin(sessions: usize, pin_reserved: bool) -> Self {
         assert!((1..=SLOTS).contains(&sessions));
         Self {
             tuning: crate::tuning(),
+            pin_reserved: pin_reserved && sessions >= 2,
             #[cfg(test)]
             mixed_pair: false,
             #[cfg(test)]
@@ -801,6 +808,66 @@ impl Scheduler {
     }
 
     fn choose(&self, request: &Request) -> Option<Choice> {
+        if self.pin_reserved {
+            if !request.prompt.pinned {
+                let (idle, _) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, s)| s.usable() && s.active.is_none())
+                    .min_by_key(|(_, s)| s.eviction_key())?;
+                let (source, cached) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, s)| s.usable())
+                    .map(|(i, s)| (i, s.hit(request)))
+                    .min_by_key(|&(i, hit)| {
+                        let s = &self.slots[i];
+                        (Reverse(hit), s.active.is_some(), s.eviction_key())
+                    })?;
+                let slot = if self.slots[source].active.is_some() {
+                    idle
+                } else {
+                    source
+                };
+                return Some(Choice {
+                    slot,
+                    source,
+                    cached,
+                });
+            }
+            let (source, cached) = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.usable())
+                .map(|(i, s)| (i, s.hit(request)))
+                .min_by_key(|&(i, hit)| {
+                    let s = &self.slots[i];
+                    (Reverse(hit), s.active.is_some(), i != 0, s.eviction_key())
+                })?;
+            let slot = if self.slots[0].usable() && self.slots[0].active.is_none() {
+                0
+            } else if self.slots[source].active.is_none() {
+                source
+            } else {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, s)| s.usable() && s.active.is_none())
+                    .min_by_key(|(_, s)| s.eviction_key())?
+                    .0
+            };
+            return Some(Choice {
+                slot,
+                source,
+                cached,
+            });
+        }
         let (idle, _) = self
             .slots
             .iter()
@@ -833,7 +900,9 @@ impl Scheduler {
         let mut shortest = None;
         let mut best = (usize::MAX, true, usize::MAX);
         for (index, job) in self.pending.iter().enumerate() {
-            let choice = self.choose(&job.request)?;
+            let Some(choice) = self.choose(&job.request) else {
+                continue;
+            };
             let cost = job.request.prompt.ids.len() - choice.cached;
             if cost > BLOCK {
                 continue;
@@ -1295,10 +1364,13 @@ impl Scheduler {
         }
         if !decoding || self.decode_due == 0 {
             if partial.is_none()
-                && let Some(job) = self.pending.first()
-                && let Some(choice) = self.choose(&job.request)
+                && let Some((index, choice)) = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, job)| self.choose(&job.request).map(|c| (i, c)))
             {
-                partial = Some(self.admit(0, choice));
+                partial = Some(self.admit(index, choice));
             }
             if let Some(slot) = partial {
                 self.short_burst = 0;
@@ -1354,6 +1426,7 @@ mod gpu_tests {
                 images: None,
                 cache_salt: Some(format!("test{i}").into()),
                 client: None,
+                pinned: false,
             },
             decoding,
             generation,
@@ -1449,6 +1522,7 @@ mod gpu_tests {
                         .into(),
                     cache_salt: None,
                     client: None,
+                    pinned: false,
                 },
                 decoding,
                 generation: None,
@@ -1723,6 +1797,7 @@ mod tests {
             images: None,
             cache_salt: salt.map(Arc::from),
             client: None,
+            pinned: false,
         }
     }
 
@@ -3672,5 +3747,45 @@ mod tests {
         let last = output.rx.try_recv().unwrap().unwrap();
         assert_eq!(last.ids, [EOS, EOS]);
         assert!(last.finished);
+    }
+
+    #[test]
+    fn reserved_pin_slot_protects_cache_and_avoids_hol_blocking() {
+        let mut s = Scheduler::new_with_pin(4, true);
+        let mut ha = request(42, BLOCK, 1);
+        ha.prompt.pinned = true;
+
+        // First HA request lands in slot 0.
+        let c = s.choose(&ha).unwrap();
+        assert_eq!(c.slot, 0);
+        let mut cached_ha = prompt(vec![42; BLOCK], None); cached_ha.pinned = true; s.slots[0].cache = Some(cached_ha);
+        s.slots[0].checkpoints = [BLOCK; 6];
+
+        // Non-pinned requests only ever get slots 1..3 and never evict slot 0.
+        for id in 100..110u32 {
+            let r = request(id, BLOCK, 1);
+            let c = s.choose(&r).unwrap();
+            assert_ne!(c.slot, 0);
+            s.slots[c.slot].cache = Some(r.prompt);
+            s.slots[c.slot].checkpoints = [BLOCK; 6];
+            s.slots[c.slot].last_used = id as u64;
+        }
+
+        // HA still gets a full prefix hit in slot 0.
+        let c = s.choose(&ha).unwrap();
+        assert_eq!((c.slot, c.source, c.cached), (0, 0, BLOCK));
+
+        // Fill slots 1..3 as active: non-pinned must wait (None), while HA still gets slot 0.
+        let (q, inc) = queue_for(4);
+        for i in 1..4 {
+            let _ = q.submit(request(i as u32, 10, 1));
+            s.pending.extend(inc.try_recv().unwrap());
+            let choice = s.choose(&s.pending[0].request).unwrap();
+            assert_ne!(choice.slot, 0);
+            s.admit(0, choice);
+        }
+        assert!(s.choose(&request(99, 10, 1)).is_none());
+        let c = s.choose(&ha).unwrap();
+        assert_eq!((c.slot, c.source, c.cached), (0, 0, BLOCK));
     }
 }

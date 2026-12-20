@@ -87,7 +87,7 @@ impl Access {
                 );
                 Keys::Single(key.to_owned())
             }
-            None if bind.is_loopback() => Keys::Local,
+            None if bind.is_loopback() || env::var_os("NANO_ALLOW_OPEN_BIND").is_some_and(|v| v == "1") => Keys::Local,
             None => bail!("set NANO_API_KEY_FILE or NANO_CLIENT_KEYS_FILE for network access"),
         };
         Ok(Self { bind, keys })

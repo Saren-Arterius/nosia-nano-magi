@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+const MODEL: &str = "qwen";
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: u64 = 32 * 1024;
 const HTTP_WORKERS: usize = SLOTS * 4;
@@ -42,6 +42,11 @@ pub fn serve(
     let grace = crate::drain::install()?;
     let listener = TcpListener::bind((access.bind, port))?;
     eprintln!("Serving {MODEL} on http://{}", listener.local_addr()?);
+    if let Some(pin) = crate::pin_prompt()
+        && sessions >= 2
+    {
+        eprintln!("Reserved slot 0 for prompts containing: {pin}");
+    }
     let (queue, jobs) = scheduler::queue_for(sessions);
     let (connections, sockets) = sync_channel(SLOTS);
     let sockets = Mutex::new(sockets);
@@ -487,6 +492,17 @@ impl Request {
         }
     }
 
+    fn is_pinned(&self, chat: bool) -> bool {
+        let Some(needle) = crate::pin_prompt() else {
+            return false;
+        };
+        if chat {
+            self.chat.contains_text(&needle)
+        } else {
+            matches!(self.prompt.as_ref(), Some(Prompt::Text(t)) if t.contains(&needle))
+        }
+    }
+
     fn score_prompt(&self) -> bool {
         (self.echo && self.logprobs.is_some()) || self.prompt_logprobs.is_some()
     }
@@ -635,6 +651,7 @@ impl Request {
                     images: images.clone().map(scheduler::Attachments::new),
                     cache_salt: salt.clone(),
                     client: None,
+                    pinned: self.is_pinned(chat),
                 },
                 decoding: draw,
                 generation: None,
@@ -1643,6 +1660,7 @@ mod tests {
                             images: None,
                             cache_salt: None,
                             client: None,
+                            pinned: false,
                         },
                         decoding: Decoding::default(),
                         generation: None,
@@ -1819,6 +1837,7 @@ mod tests {
                     images: None,
                     cache_salt: None,
                     client: None,
+                    pinned: false,
                 },
                 decoding: Decoding::default(),
                 generation: None,

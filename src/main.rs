@@ -145,6 +145,12 @@ fn server_sessions(value: Option<&str>) -> Result<usize> {
     Ok(n)
 }
 
+pub(crate) fn pin_prompt() -> Option<String> {
+    env::var("NANO_PIN_PROMPT_INCLUDES")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 fn configured_sessions() -> Result<usize> {
     match env::var("NANO_SESSIONS") {
         Ok(value) => server_sessions(Some(&value)),
